@@ -57,6 +57,12 @@ pub enum ExpanderCommand {
     Backlight(bool),
 }
 
+#[derive(Clone, Copy)]
+pub enum PsramCommand {
+    Info,
+    Test,
+}
+
 pub enum Event {
     BootComplete,
     Tick(u32),
@@ -67,4 +73,5 @@ pub enum Event {
     PowerButtonPressed,
     I2c(I2cCommand),
     Expander(ExpanderCommand),
+    Psram(PsramCommand),
 }

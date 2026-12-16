@@ -1,5 +1,5 @@
 use crate::kernel::{
-    Event, EventBus, ExpanderCommand, I2cCommand, LedAction, LedColor,
+    Event, EventBus, ExpanderCommand, I2cCommand, LedAction, LedColor, PsramCommand,
 };
 use crate::platform::{boot, console, system, timer};
 
@@ -13,7 +13,7 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "help" => {
             console::info!(
                 "shell",
-                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot"
+                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram"
             );
         }
         "info" => {
@@ -68,6 +68,11 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
             Some("on") => bus.emit(Event::Expander(ExpanderCommand::Backlight(true))),
             Some("off") => bus.emit(Event::Expander(ExpanderCommand::Backlight(false))),
             _ => console::warn!("shell", "Uso: bl <on|off>"),
+        },
+        "psram" => match parts.next() {
+            Some("info") => bus.emit(Event::Psram(PsramCommand::Info)),
+            Some("test") => bus.emit(Event::Psram(PsramCommand::Test)),
+            _ => console::warn!("shell", "Uso: psram <info|test>"),
         },
         "reboot" => {
             console::warn!("shell", "Reiniciando ESP32-P4 por software...");

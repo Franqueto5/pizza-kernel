@@ -2,7 +2,7 @@ pub mod bus;
 pub mod event;
 
 pub use bus::{EventBus, Slice};
-pub use event::{Event, ExpanderCommand, I2cCommand, LedAction, LedColor};
+pub use event::{Event, ExpanderCommand, I2cCommand, LedAction, LedColor, PsramCommand};
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;

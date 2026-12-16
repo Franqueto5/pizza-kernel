@@ -20,6 +20,7 @@ use platform::{
     memory::{self, MemoryMonitor},
     system::System,
     timer,
+    psram::PsramManager,
 };
 use services::{
     heartbeat::Heartbeat,
@@ -62,6 +63,7 @@ fn main() -> ! {
         sys.peripherals.GPIO21,
     ));
     kernel.register(Expander::new(sys.peripherals.GPIO14));
+    kernel.register(PsramManager::new(sys.peripherals.PSRAM));
 
     kernel.run();
 }
