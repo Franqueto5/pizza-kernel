@@ -1,12 +1,13 @@
 pub mod master;
 
-pub use master::{I2cError, write, write_read};
+#[allow(unused_imports)]
+pub use master::{Bus, I2cError, write, write_bus, write_read, write_read_bus};
 
 use esp_hal::{
     Blocking,
     gpio::{Input, InputConfig, Pull},
     i2c::master::{Config, I2c},
-    peripherals::{GPIO20, GPIO21, I2C1},
+    peripherals::{GPIO20, GPIO21, GPIO37, GPIO38, I2C0, I2C1},
     time::Rate,
 };
 
@@ -14,46 +15,81 @@ use crate::kernel::{Event, EventBus, I2cCommand, Slice};
 use crate::platform::console;
 
 pub struct I2cBus {
-    /// Guardia RAII: mantiene encendido el clock de I2C1 y el ruteo de GPIO20/GPIO21.
-    _bus: I2c<'static, Blocking>,
+    _i2c0: I2c<'static, Blocking>,
+    _i2c1: I2c<'static, Blocking>,
 }
 
 impl I2cBus {
-    pub fn new(i2c1: I2C1<'static>, mut sda: GPIO20<'static>, mut scl: GPIO21<'static>) -> Self {
-        let sda_high =
-            Input::new(sda.reborrow(), InputConfig::default().with_pull(Pull::None)).is_high();
-        let scl_high =
-            Input::new(scl.reborrow(), InputConfig::default().with_pull(Pull::None)).is_high();
+    pub fn new(
+        i2c0: I2C0<'static>,
+        mut sda0: GPIO37<'static>,
+        mut scl0: GPIO38<'static>,
+        i2c1: I2C1<'static>,
+        mut sda1: GPIO20<'static>,
+        mut scl1: GPIO21<'static>,
+    ) -> Self {
+        let sda0_hi =
+            Input::new(sda0.reborrow(), InputConfig::default().with_pull(Pull::None)).is_high();
+        let scl0_hi =
+            Input::new(scl0.reborrow(), InputConfig::default().with_pull(Pull::None)).is_high();
         console::info!(
             "i2c",
-            "Lineas en reposo -> SDA(GPIO20): {}, SCL(GPIO21): {}",
-            if sda_high { "HIGH" } else { "LOW" },
-            if scl_high { "HIGH" } else { "LOW" },
+            "I2C0 reposo -> SDA(GPIO37): {}, SCL(GPIO38): {}",
+            if sda0_hi { "HIGH" } else { "LOW" },
+            if scl0_hi { "HIGH" } else { "LOW" },
+        );
+
+        let sda1_hi =
+            Input::new(sda1.reborrow(), InputConfig::default().with_pull(Pull::None)).is_high();
+        let scl1_hi =
+            Input::new(scl1.reborrow(), InputConfig::default().with_pull(Pull::None)).is_high();
+        console::info!(
+            "i2c",
+            "I2C1 reposo -> SDA(GPIO20): {}, SCL(GPIO21): {}",
+            if sda1_hi { "HIGH" } else { "LOW" },
+            if scl1_hi { "HIGH" } else { "LOW" },
         );
 
         let config = Config::default().with_frequency(Rate::from_khz(100));
-        let bus = I2c::new(i2c1, config)
+        let bus0 = I2c::new(i2c0, config)
+            .expect("error al iniciar I2C0")
+            .with_sda(sda0)
+            .with_scl(scl0);
+        master::mark_ready(Bus::I2c0);
+
+        let bus1 = I2c::new(i2c1, config)
             .expect("error al iniciar I2C1")
-            .with_sda(sda)
-            .with_scl(scl);
+            .with_sda(sda1)
+            .with_scl(scl1);
+        master::mark_ready(Bus::I2c1);
 
-        master::mark_ready();
-
-        Self { _bus: bus }
+        Self {
+            _i2c0: bus0,
+            _i2c1: bus1,
+        }
     }
 
-    fn scan(&self) {
-        console::info!("i2c", "Escaneando bus I2C1 (0x08..=0x77)...");
+    fn scan(&self, bus: Bus) {
+        let label = match bus {
+            Bus::I2c0 => "I2C0",
+            Bus::I2c1 => "I2C1",
+        };
+        console::info!("i2c", "Escaneando bus {} (0x08..=0x77)...", label);
         let mut found: u8 = 0;
 
         for addr in 0x08..=0x77 {
-            if write(addr, &[]).is_ok() {
-                console::info!("i2c", "  -> 0x{:02X} ({})", addr, known_device(addr));
+            if write_bus(bus, addr, &[]).is_ok() {
+                console::info!(
+                    "i2c",
+                    "  -> 0x{:02X} ({})",
+                    addr,
+                    known_device(bus, addr)
+                );
                 found += 1;
             }
         }
 
-        console::info!("i2c", "Escaneo completo: {} dispositivo(s)", found);
+        console::info!("i2c", "Escaneo {} completo: {} dispositivo(s)", label, found);
     }
 
     fn whoami(&self) {
@@ -80,13 +116,18 @@ impl I2cBus {
     }
 }
 
-fn known_device(addr: u8) -> &'static str {
-    match addr {
-        0x18 => "ES8311 Audio Codec",
-        0x20 => "PCA9535 GPIO Expander",
-        0x40 => "ES7210 Audio ADC",
-        0x51 => "PCF8563 RTC",
-        0x6A => "LSM6DS3TR-C IMU 6-DoF",
+fn known_device(bus: Bus, addr: u8) -> &'static str {
+    match (bus, addr) {
+        (Bus::I2c0, 0x10 | 0x26) => "Camera Sensor",
+        (Bus::I2c0, 0x14 | 0x5D) => "GT911 Touch Controller",
+        (Bus::I2c0, 0x15) => "CST Touch Controller",
+        (Bus::I2c0, 0x38) => "FT5x06/FT6x36 Touch Controller",
+        (Bus::I2c0, 0x40) => "LCD Touch Controller",
+        (Bus::I2c1, 0x18) => "ES8311 Audio Codec",
+        (Bus::I2c1, 0x20) => "PCA9535 GPIO Expander",
+        (Bus::I2c1, 0x40) => "ES7210 Audio ADC",
+        (Bus::I2c1, 0x51) => "PCF8563 RTC",
+        (Bus::I2c1, 0x6A) => "LSM6DS3TR-C IMU 6-DoF",
         _ => "Desconocido",
     }
 }
@@ -99,10 +140,11 @@ impl Slice for I2cBus {
     fn on_event(&mut self, event: &Event, _bus: &mut EventBus) {
         match event {
             Event::BootComplete => {
-                console::info!("i2c", "Bus I2C1 activo en GPIO20(SDA)/GPIO21(SCL) a 100 kHz");
+                console::info!("i2c", "Buses I2C0 (GPIO37/38) e I2C1 (GPIO20/21) activos a 100 kHz");
             }
             &Event::I2c(cmd) => match cmd {
-                I2cCommand::Scan => self.scan(),
+                I2cCommand::Scan(0) => self.scan(Bus::I2c0),
+                I2cCommand::Scan(_) => self.scan(Bus::I2c1),
                 I2cCommand::WhoAmI => self.whoami(),
             },
             _ => {}

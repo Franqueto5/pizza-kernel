@@ -1,5 +1,5 @@
 use crate::kernel::{
-    Event, EventBus, ExpanderCommand, I2cCommand, LedAction, LedColor, PsramCommand,
+    DateTime, Event, EventBus, ExpanderCommand, ImuCommand, I2cCommand, LedAction, LedColor, PowerCommand , PsramCommand, RtcCommand,
 };
 use crate::platform::{boot, console, system, timer};
 
@@ -13,9 +13,9 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "help" => {
             console::info!(
                 "shell",
-                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram"
+                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power"
             );
-        }
+        },
         "info" => {
             console::info!(
                 "shell",
@@ -23,10 +23,10 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
                 boot::project_name(),
                 boot::version()
             );
-        }
+        },
         "mem" => {
             bus.emit(Event::MemoryReportRequested);
-        }
+        },
         "uptime" => {
             console::info!(
                 "shell",
@@ -34,10 +34,10 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
                 system::uptime_ms(),
                 timer::ticks()
             );
-        }
+        },
         "hb" => {
             bus.emit(Event::ToggleHeartbeat);
-        }
+        },
         "led" => match parts.next() {
             Some("off") => bus.emit(Event::Led(LedAction::Set(LedColor::Off))),
             Some("on") => bus.emit(Event::Led(LedAction::Set(LedColor::White))),
@@ -56,13 +56,24 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
             ),
         },
         "i2c" => match parts.next() {
-            Some("scan") => bus.emit(Event::I2c(I2cCommand::Scan)),
+            Some("scan") => {
+                let bus_id = match parts.next() {
+                    Some("0") => 0,
+                    _ => 1,
+                };
+                bus.emit(Event::I2c(I2cCommand::Scan(bus_id)));
+            }
             Some("whoami") => bus.emit(Event::I2c(I2cCommand::WhoAmI)),
-            _ => console::warn!("shell", "Uso: i2c <scan|whoami>"),
+            _ => console::warn!("shell", "Uso: i2c <scan [0|1]|whoami>"),
         },
         "exp" => match parts.next() {
             Some("status") => bus.emit(Event::Expander(ExpanderCommand::Status)),
-            _ => console::warn!("shell", "Uso: exp status"),
+            Some("lcd") => match parts.next() {
+                Some("on") => bus.emit(Event::Expander(ExpanderCommand::LcdPower(true))),
+                Some("off") => bus.emit(Event::Expander(ExpanderCommand::LcdPower(false))),
+                _ => console::warn!("shell", "Uso: exp lcd <on|off>"),
+            },
+            _ => console::warn!("shell", "Uso: exp <status|lcd on|lcd off>"),
         },
         "bl" => match parts.next() {
             Some("on") => bus.emit(Event::Expander(ExpanderCommand::Backlight(true))),
@@ -77,7 +88,27 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "reboot" => {
             console::warn!("shell", "Reiniciando ESP32-P4 por software...");
             system::reboot();
-        }
+        },
+        "rtc" => match parts.next() {
+            None | Some("get") => bus.emit(Event::Rtc(RtcCommand::Get)),
+            Some("set") => {
+                let parsed = parts
+                    .next()
+                    .zip(parts.next())
+                    .and_then(|(date, time)| parse_datetime(date, time));
+                match parsed {
+                    Some(dt) => bus.emit(Event::Rtc(RtcCommand::Set(dt))),
+                    None => console::warn!("shell", "Uso: rtc set YYYY-MM-DD HH:MM:SS"),
+                }
+            }
+            _ => console::warn!("shell", "Uso: rtc [get | set YYYY-MM-DD HH:MM:SS]"),
+        },
+        "imu" => match parts.next() {
+            None | Some("read") => bus.emit(Event::Imu(ImuCommand::Read)),
+            Some("live") => bus.emit(Event::Imu(ImuCommand::ToggleLive)),
+            _ => console::warn!("shell", "Uso: imu [read | live]"),
+        },
+        "power" | "bat" => bus.emit(Event::Power(PowerCommand::Status)),
         _ => {
             console::warn!(
                 "shell",
@@ -86,4 +117,35 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
             );
         }
     }
+}
+
+fn parse_datetime(date: &str, time: &str) -> Option<DateTime> {
+    let mut d = date.split('-');
+    let year: u16 = d.next()?.parse().ok()?;
+    let month: u8 = d.next()?.parse().ok()?;
+    let day: u8 = d.next()?.parse().ok()?;
+
+    let mut t = time.split(':');
+    let hour: u8 = t.next()?.parse().ok()?;
+    let min: u8 = t.next()?.parse().ok()?;
+    let sec: u8 = t.next()?.parse().ok()?;
+
+    if !(2000..=2099).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 59
+    {
+        return None;
+    }
+
+    Some(DateTime {
+        year,
+        month,
+        day,
+        hour,
+        min,
+        sec,
+    })
 }

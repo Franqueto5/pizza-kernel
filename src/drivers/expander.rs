@@ -2,7 +2,7 @@ use esp_hal::gpio::{Level, Output, OutputConfig, OutputPin};
 
 use crate::drivers::i2c::{self, I2cError};
 use crate::kernel::{Event, EventBus, ExpanderCommand, Slice};
-use crate::platform::console;
+use crate::platform::{console, system};
 
 const PCA9535_ADDR: u8 = 0x20;
 const REG_INPUT_0: u8 = 0x00;
@@ -122,6 +122,29 @@ impl Expander {
             Err(e) => console::warn!("exp", "Error controlando backlight: {:?}", e),
         }
     }
+
+        fn set_lcd_power(&self, on: bool) {
+        let res = if on {
+            set_output(ExpPin::TpRst, false)
+                .and_then(|()| set_output(ExpPin::LcdPwrEn, true))
+                .and_then(|()| {
+                    system::delay_ms(20);
+                    set_output(ExpPin::TpRst, true)
+                })
+                .map(|()| system::delay_ms(60))
+        } else {
+            set_output(ExpPin::TpRst, false).and_then(|()| set_output(ExpPin::LcdPwrEn, false))
+        };
+
+        match res {
+            Ok(()) => console::info!(
+                "exp",
+                "LCD_3V3 + Touch Reset -> {}",
+                if on { "ON" } else { "OFF" }
+            ),
+            Err(e) => console::warn!("exp", "Error controlando LCD_3V3: {:?}", e),
+        }
+    }
 }
 
 impl Slice for Expander {
@@ -137,6 +160,7 @@ impl Slice for Expander {
             &Event::Expander(cmd) => match cmd {
                 ExpanderCommand::Status => self.dump_status(),
                 ExpanderCommand::Backlight(on) => self.set_backlight(on),
+                ExpanderCommand::LcdPower(on) => self.set_lcd_power(on),
             },
             _ => {}
         }

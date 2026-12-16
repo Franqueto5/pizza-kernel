@@ -47,7 +47,7 @@ pub enum LedAction {
 
 #[derive(Clone, Copy)]
 pub enum I2cCommand {
-    Scan,
+    Scan(u8),
     WhoAmI,
 }
 
@@ -55,12 +55,40 @@ pub enum I2cCommand {
 pub enum ExpanderCommand {
     Status,
     Backlight(bool),
+    LcdPower(bool),
 }
 
 #[derive(Clone, Copy)]
 pub enum PsramCommand {
     Info,
     Test,
+}
+
+#[derive(Clone, Copy)]
+pub struct DateTime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub min: u8,
+    pub sec: u8,
+}
+
+#[derive(Clone, Copy)]
+pub enum RtcCommand {
+    Get,
+    Set(DateTime),
+}
+
+#[derive(Clone, Copy)]
+pub enum ImuCommand {
+    Read,
+    ToggleLive,
+}
+
+#[derive(Clone, Copy)]
+pub enum PowerCommand {
+    Status,
 }
 
 pub enum Event {
@@ -74,4 +102,7 @@ pub enum Event {
     I2c(I2cCommand),
     Expander(ExpanderCommand),
     Psram(PsramCommand),
+    Rtc(RtcCommand),
+    Imu(ImuCommand),
+    Power(PowerCommand),
 }

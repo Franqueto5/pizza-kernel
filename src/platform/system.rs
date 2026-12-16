@@ -1,4 +1,4 @@
-use esp_hal::{delay::Delay, peripherals::Peripherals, time::Instant};
+use esp_hal::{clock::CpuClock, delay::Delay, peripherals::Peripherals, time::Instant};
 
 pub struct System {
     pub peripherals: Peripherals,
@@ -8,7 +8,8 @@ pub struct System {
 
 impl System {
     pub fn init() -> Self {
-        let peripherals = esp_hal::init(esp_hal::Config::default());
+        let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
+        let peripherals = esp_hal::init(config);
         let delay = Delay::new();
 
         Self { peripherals, delay }
@@ -32,4 +33,8 @@ pub fn wait_for_interrupt() {
 
 pub fn reboot() -> ! {
     esp_hal::system::software_reset()
+}
+
+pub fn delay_ms(ms: u32) {
+    Delay::new().delay_millis(ms);
 }

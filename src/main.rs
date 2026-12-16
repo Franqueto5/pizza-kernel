@@ -12,6 +12,7 @@ use drivers::{
     expander::Expander,
     gpio::{self, PowerButton, RgbLed},
     i2c::I2cBus,
+    sensors::{Imu, Power, Rtc},
 };
 use kernel::Kernel;
 use platform::{
@@ -58,11 +59,22 @@ fn main() -> ! {
     ));
     kernel.register(PowerButton::new());
     kernel.register(I2cBus::new(
+        sys.peripherals.I2C0,
+        sys.peripherals.GPIO37,
+        sys.peripherals.GPIO38,
         sys.peripherals.I2C1,
         sys.peripherals.GPIO20,
         sys.peripherals.GPIO21,
     ));
+    kernel.register(Rtc);
+    kernel.register(Imu::new());
     kernel.register(Expander::new(sys.peripherals.GPIO14));
+    kernel.register(Power::new(
+        sys.peripherals.GPIO17,
+        sys.peripherals.GPIO18,
+        sys.peripherals.GPIO4,
+        sys.peripherals.GPIO15,
+    ));
     kernel.register(PsramManager::new(sys.peripherals.PSRAM));
 
     kernel.run();

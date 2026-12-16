@@ -1,13 +1,20 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use esp_hal::peripherals::I2C1;
+use esp_hal::peripherals::{I2C0, I2C1};
 
 use crate::platform::system;
 
 const TX_FIFO_SIZE: usize = 32;
 const RX_FIFO_SIZE: usize = 32;
 
-static I2C1_READY: AtomicBool = AtomicBool::new(false);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Bus {
+    I2c0 = 0,
+    I2c1 = 1,
+}
+
+static READY: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum I2cError {
@@ -18,25 +25,35 @@ pub enum I2cError {
     Timeout,
 }
 
-pub(super) fn mark_ready() {
+pub(super) fn mark_ready(bus: Bus) {
+    let regs = match bus {
+        Bus::I2c0 => I2C0::regs(),
+        Bus::I2c1 => I2C1::regs(),
+    };
     // Bug #1 de esp-hal-p4-pre-v3: sincronizar registros APB -> I2C_SCLK
-    I2C1::regs().ctr().modify(|_, w| w.conf_upgate().set_bit());
-    I2C1_READY.store(true, Ordering::Release);
+    regs.ctr().modify(|_, w| w.conf_upgate().set_bit());
+    READY[bus as usize].store(true, Ordering::Release);
 }
 
-/// Empuja 1 byte al TX FIFO de I2C1 por el registro DATA (`base + 0x1C`).
-/// Workaround Bug #2 de esp-hal-p4-pre-v3 (escribía en `base + 0x100`).
-fn write_tx_fifo(byte: u8) {
-    let data_reg = (I2C1::PTR as usize + 0x1C) as *mut u32;
+/// Empuja 1 byte al TX FIFO por el registro DATA (`base + 0x1C`).
+fn write_tx_fifo(bus: Bus, byte: u8) {
+    let base = match bus {
+        Bus::I2c0 => I2C0::PTR as usize,
+        Bus::I2c1 => I2C1::PTR as usize,
+    };
+    let data_reg = (base + 0x1C) as *mut u32;
     unsafe { data_reg.write_volatile(byte as u32) };
 }
 
-fn prepare_bus() -> Result<(), I2cError> {
-    if !I2C1_READY.load(Ordering::Acquire) {
+fn prepare_bus(bus: Bus) -> Result<(), I2cError> {
+    if !READY[bus as usize].load(Ordering::Acquire) {
         return Err(I2cError::NotInitialized);
     }
 
-    let regs = I2C1::regs();
+    let regs = match bus {
+        Bus::I2c0 => I2C0::regs(),
+        Bus::I2c1 => I2C1::regs(),
+    };
     regs.int_clr().write(|w| unsafe { w.bits(0x3FFFF) });
     regs.fifo_conf()
         .modify(|_, w| w.tx_fifo_rst().set_bit().rx_fifo_rst().set_bit());
@@ -49,8 +66,11 @@ fn prepare_bus() -> Result<(), I2cError> {
     Ok(())
 }
 
-fn wait_done() -> Result<(), I2cError> {
-    let regs = I2C1::regs();
+fn wait_done(bus: Bus) -> Result<(), I2cError> {
+    let regs = match bus {
+        Bus::I2c0 => I2C0::regs(),
+        Bus::I2c1 => I2C1::regs(),
+    };
     let start = system::uptime_ms();
 
     loop {
@@ -66,23 +86,23 @@ fn wait_done() -> Result<(), I2cError> {
         if raw.trans_complete().bit_is_set() {
             return Ok(());
         }
-        if raw.time_out().bit_is_set()
-            || system::uptime_ms().saturating_sub(start) >= 10
-        {
+        if raw.time_out().bit_is_set() || system::uptime_ms().saturating_sub(start) >= 10 {
             regs.ctr().modify(|_, w| w.fsm_rst().set_bit());
             return Err(I2cError::Timeout);
         }
     }
 }
 
-/// Escribe `bytes` al dispositivo en `addr` (0..=31 bytes). Con `&[]` hace probe de dirección.
-pub fn write(addr: u8, bytes: &[u8]) -> Result<(), I2cError> {
+pub fn write_bus(bus: Bus, addr: u8, bytes: &[u8]) -> Result<(), I2cError> {
     if bytes.len() >= TX_FIFO_SIZE {
         return Err(I2cError::InvalidLen);
     }
-    prepare_bus()?;
+    prepare_bus(bus)?;
 
-    let regs = I2C1::regs();
+    let regs = match bus {
+        Bus::I2c0 => I2C0::regs(),
+        Bus::I2c1 => I2C1::regs(),
+    };
     regs.comd(0).write(|w| w.opcode().rstart());
     regs.comd(1).write(|w| unsafe {
         w.opcode()
@@ -97,17 +117,21 @@ pub fn write(addr: u8, bytes: &[u8]) -> Result<(), I2cError> {
     regs.comd(2).write(|w| w.opcode().stop());
 
     regs.ctr().modify(|_, w| w.conf_upgate().set_bit());
-    write_tx_fifo(addr << 1);
+    write_tx_fifo(bus, addr << 1);
     for &b in bytes {
-        write_tx_fifo(b);
+        write_tx_fifo(bus, b);
     }
 
     regs.ctr().modify(|_, w| w.trans_start().set_bit());
-    wait_done()
+    wait_done(bus)
 }
 
-/// Escribe `write_buf` (ej. número de registro), hace Repeated START y lee `read_buf`.
-pub fn write_read(addr: u8, write_buf: &[u8], read_buf: &mut [u8]) -> Result<(), I2cError> {
+pub fn write_read_bus(
+    bus: Bus,
+    addr: u8,
+    write_buf: &[u8],
+    read_buf: &mut [u8],
+) -> Result<(), I2cError> {
     if write_buf.is_empty()
         || write_buf.len() + 2 > TX_FIFO_SIZE
         || read_buf.is_empty()
@@ -115,9 +139,12 @@ pub fn write_read(addr: u8, write_buf: &[u8], read_buf: &mut [u8]) -> Result<(),
     {
         return Err(I2cError::InvalidLen);
     }
-    prepare_bus()?;
+    prepare_bus(bus)?;
 
-    let regs = I2C1::regs();
+    let regs = match bus {
+        Bus::I2c0 => I2C0::regs(),
+        Bus::I2c1 => I2C1::regs(),
+    };
     regs.comd(0).write(|w| w.opcode().rstart());
     regs.comd(1).write(|w| unsafe {
         w.opcode()
@@ -146,7 +173,7 @@ pub fn write_read(addr: u8, write_buf: &[u8], read_buf: &mut [u8]) -> Result<(),
             w.opcode()
                 .read()
                 .ack_value()
-                .clear_bit() // ACK en los primeros N-1 bytes
+                .clear_bit()
                 .byte_num()
                 .bits((read_buf.len() - 1) as u8)
         });
@@ -154,7 +181,7 @@ pub fn write_read(addr: u8, write_buf: &[u8], read_buf: &mut [u8]) -> Result<(),
             w.opcode()
                 .read()
                 .ack_value()
-                .set_bit() // NACK en el último byte (estándar I2C)
+                .set_bit()
                 .byte_num()
                 .bits(1)
         });
@@ -164,7 +191,7 @@ pub fn write_read(addr: u8, write_buf: &[u8], read_buf: &mut [u8]) -> Result<(),
             w.opcode()
                 .read()
                 .ack_value()
-                .set_bit() // NACK (único byte)
+                .set_bit()
                 .byte_num()
                 .bits(1)
         });
@@ -172,17 +199,26 @@ pub fn write_read(addr: u8, write_buf: &[u8], read_buf: &mut [u8]) -> Result<(),
     }
 
     regs.ctr().modify(|_, w| w.conf_upgate().set_bit());
-    write_tx_fifo(addr << 1);
+    write_tx_fifo(bus, addr << 1);
     for &b in write_buf {
-        write_tx_fifo(b);
+        write_tx_fifo(bus, b);
     }
-    write_tx_fifo((addr << 1) | 1);
+    write_tx_fifo(bus, (addr << 1) | 1);
 
     regs.ctr().modify(|_, w| w.trans_start().set_bit());
-    wait_done()?;
+    wait_done(bus)?;
 
     for slot in read_buf.iter_mut() {
         *slot = regs.data().read().fifo_rdata().bits();
     }
     Ok(())
+}
+
+/// Atajos para el bus principal de placa (`I2C1`).
+pub fn write(addr: u8, bytes: &[u8]) -> Result<(), I2cError> {
+    write_bus(Bus::I2c1, addr, bytes)
+}
+
+pub fn write_read(addr: u8, write_buf: &[u8], read_buf: &mut [u8]) -> Result<(), I2cError> {
+    write_read_bus(Bus::I2c1, addr, write_buf, read_buf)
 }
