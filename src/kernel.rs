@@ -2,9 +2,28 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use crate::slices::{console, shell, system, timer};
+use crate::slices::{console, gpio, shell, system, timer};
 
 const MAX_QUEUE_LEN: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LedColor {
+    Off,
+    Red,
+    Green,
+    Blue,
+    Yellow,
+    Cyan,
+    Magenta,
+    White,
+}
+
+#[derive(Clone, Copy)]
+pub enum LedAction {
+    Set(LedColor),
+    Toggle,
+    Status,
+}
 
 pub enum Event {
     BootComplete,
@@ -12,6 +31,8 @@ pub enum Event {
     MemoryReportRequested,
     SerialByte(u8),
     ToggleHeartbeat,
+    Led(LedAction),
+    PowerButtonPressed,
 }
 
 pub trait Slice {
@@ -44,6 +65,34 @@ impl EventBus {
 
     fn is_empty(&self) -> bool {
         self.queue.is_empty()
+    }
+}
+
+impl LedColor {
+    pub fn rgb(self) -> (bool, bool, bool) {
+        match self {
+            Self::Off => (false, false, false),
+            Self::Red => (true, false, false),
+            Self::Green => (false, true, false),
+            Self::Blue => (false, false, true),
+            Self::Yellow => (true, true, false),
+            Self::Cyan => (false, true, true),
+            Self::Magenta => (true, false, true),
+            Self::White => (true, true, true),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Red => "RED",
+            Self::Green => "GREEN",
+            Self::Blue => "BLUE",
+            Self::Yellow => "YELLOW",
+            Self::Cyan => "CYAN",
+            Self::Magenta => "MAGENTA",
+            Self::White => "WHITE",
+        }
     }
 }
 
@@ -91,7 +140,11 @@ impl Kernel {
             while let Some(byte) = shell::take_byte() {
                 self.bus.emit(Event::SerialByte(byte));
             }
-            
+
+            if gpio::take_power_button() {
+                self.bus.emit(Event::PowerButtonPressed);
+            }
+
             if !self.bus.is_empty() {
                 self.dispatch_pending();
             } else {

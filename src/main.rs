@@ -10,6 +10,7 @@ use kernel::Kernel;
 use slices::{
     boot,
     console,
+    gpio::{self, PowerButton, RgbLed},
     heartbeat::Heartbeat,
     memory::{self, MemoryMonitor},
     shell::{self, Shell},
@@ -34,12 +35,19 @@ fn main() -> ! {
     console::info!("timer", "Interrupcion periodica de TIMG0 activa (1000 ms)");
 
     shell::init(sys.peripherals.USB_DEVICE);
+    gpio::init_power_button(sys.peripherals.IO_MUX, sys.peripherals.GPIO3);
     console::info!("shell", "Interrupcion RX de USB-Serial-JTAG activa");
 
     let mut kernel = Kernel::new();
     kernel.register(MemoryMonitor);
     kernel.register(Heartbeat::new(5));
     kernel.register(Shell::new());
+        kernel.register(RgbLed::new(
+        sys.peripherals.GPIO22,
+        sys.peripherals.GPIO36,
+        sys.peripherals.GPIO23,
+    ));
+    kernel.register(PowerButton::new());
 
     kernel.run();
 }

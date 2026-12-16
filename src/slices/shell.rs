@@ -9,7 +9,7 @@ use esp_hal::{
     usb::usb_serial_jtag::UsbSerialJtag,
 };
 
-use crate::kernel::{Event, EventBus, Slice};
+use crate::kernel::{Event, EventBus, LedAction, LedColor, Slice};
 use crate::slices::{boot, console, system, timer};
 
 const RX_RING_SIZE: usize = 64;
@@ -97,16 +97,16 @@ impl Shell {
     }
 
     fn execute(&self, bus: &mut EventBus) {
-        let cmd = self.line.trim();
-        if cmd.is_empty() {
+        let mut parts = self.line.split_whitespace();
+        let Some(cmd) = parts.next() else {
             return;
-        }
+        };
 
         match cmd {
             "help" => {
                 console::info!(
                     "shell",
-                    "Comandos: help | info | mem | uptime | hb | reboot"
+                    "Comandos: help | info | mem | uptime | hb | led <on|off|toggle|status> | reboot"
                 );
             }
             "info" => {
@@ -131,6 +131,23 @@ impl Shell {
             "hb" => {
                 bus.emit(Event::ToggleHeartbeat);
             }
+                        "led" => match parts.next() {
+                Some("off") => bus.emit(Event::Led(LedAction::Set(LedColor::Off))),
+                Some("on") => bus.emit(Event::Led(LedAction::Set(LedColor::White))),
+                Some("red") => bus.emit(Event::Led(LedAction::Set(LedColor::Red))),
+                Some("green") => bus.emit(Event::Led(LedAction::Set(LedColor::Green))),
+                Some("blue") => bus.emit(Event::Led(LedAction::Set(LedColor::Blue))),
+                Some("yellow") => bus.emit(Event::Led(LedAction::Set(LedColor::Yellow))),
+                Some("cyan") => bus.emit(Event::Led(LedAction::Set(LedColor::Cyan))),
+                Some("magenta") => bus.emit(Event::Led(LedAction::Set(LedColor::Magenta))),
+                Some("white") => bus.emit(Event::Led(LedAction::Set(LedColor::White))),
+                Some("toggle") => bus.emit(Event::Led(LedAction::Toggle)),
+                Some("status") => bus.emit(Event::Led(LedAction::Status)),
+                _ => console::warn!(
+                    "shell",
+                    "Uso: led <on|off|red|green|blue|yellow|cyan|magenta|white|toggle|status>"
+                ),
+            },
             "reboot" => {
                 console::warn!("shell", "Reiniciando ESP32-P4 por software...");
                 system::reboot();
