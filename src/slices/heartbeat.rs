@@ -3,11 +3,15 @@ use crate::slices::console;
 
 pub struct Heartbeat {
     report_every: u32,
+    enabled: bool,
 }
 
 impl Heartbeat {
     pub fn new(report_every: u32) -> Self {
-        Self { report_every }
+        Self { 
+            report_every,
+            enabled: true,
+        }
     }
 }
 
@@ -25,7 +29,12 @@ impl Slice for Heartbeat {
                     self.report_every
                 );
             }
-            Event::Tick(tick) => {
+            Event::ToggleHeartbeat => {
+                self.enabled = !self.enabled;
+                let estado = if self.enabled { "activado" } else { "silenciado" };
+                console::info!("heartbeat", "Latido {}", estado);
+            }
+            Event::Tick(tick) if self.enabled => {
                 console::info!("heartbeat", "Latido #{}", tick);
                 if self.report_every > 0 && tick % self.report_every == 0 {
                     bus.emit(Event::MemoryReportRequested);

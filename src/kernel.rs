@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use crate::slices::{console, system, timer};
+use crate::slices::{console, shell, system, timer};
 
 const MAX_QUEUE_LEN: usize = 64;
 
@@ -10,6 +10,8 @@ pub enum Event {
     BootComplete,
     Tick(u32),
     MemoryReportRequested,
+    SerialByte(u8),
+    ToggleHeartbeat,
 }
 
 pub trait Slice {
@@ -86,6 +88,10 @@ impl Kernel {
                 self.bus.emit(Event::Tick(timer::ticks()));
             }
 
+            while let Some(byte) = shell::take_byte() {
+                self.bus.emit(Event::SerialByte(byte));
+            }
+            
             if !self.bus.is_empty() {
                 self.dispatch_pending();
             } else {

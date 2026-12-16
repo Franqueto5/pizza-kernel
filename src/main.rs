@@ -12,6 +12,7 @@ use slices::{
     console,
     heartbeat::Heartbeat,
     memory::{self, MemoryMonitor},
+    shell::{self, Shell},
     system::System,
     timer,
 };
@@ -32,9 +33,13 @@ fn main() -> ! {
     timer::init(sys.peripherals.TIMG0, 1000);
     console::info!("timer", "Interrupcion periodica de TIMG0 activa (1000 ms)");
 
+    shell::init(sys.peripherals.USB_DEVICE);
+    console::info!("shell", "Interrupcion RX de USB-Serial-JTAG activa");
+
     let mut kernel = Kernel::new();
     kernel.register(MemoryMonitor);
     kernel.register(Heartbeat::new(5));
+    kernel.register(Shell::new());
 
     kernel.run();
 }

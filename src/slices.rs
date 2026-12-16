@@ -6,6 +6,8 @@ pub mod heartbeat;
 
 pub mod memory;
 
+pub mod shell;
+
 pub mod system;
 
 pub mod timer;

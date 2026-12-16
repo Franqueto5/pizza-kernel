@@ -58,3 +58,7 @@ macro_rules! log_error {
 
 #[allow(unused_imports)]
 pub(crate) use {log_error as error, log_info as info, log_warn as warn};
+
+pub fn write_str(s: &str) {
+    esp_println::print!("{}", s);
+}

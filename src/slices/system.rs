@@ -33,3 +33,7 @@ pub fn wait_for_interrupt() {
         core::arch::asm!("wfi");
     }
 }
+
+pub fn reboot() -> ! {
+    esp_hal::system::software_reset()
+}
