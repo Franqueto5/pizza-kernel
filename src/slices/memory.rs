@@ -1,6 +1,9 @@
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::kernel::{Event, EventBus, Slice};
+use crate::slices::console;
+
 use embedded_alloc::LlffHeap as Heap;
 
 pub const HEAP_SIZE: usize = 64 * 1024;
@@ -42,5 +45,29 @@ pub fn stats() -> MemoryStats {
         total: used + free,
         used,
         free,
+    }
+}
+
+pub struct MemoryMonitor;
+
+impl Slice for MemoryMonitor {
+    fn name(&self) -> &'static str {
+        "memory"
+    }
+
+    fn on_event(&mut self, event: &Event, _bus: &mut EventBus) {
+        match event {
+            Event::BootComplete | Event::MemoryReportRequested => {
+                let s = stats();
+                console::info!(
+                    "memory",
+                    "Heap: {} B usados / {} B libres (total: {} B)",
+                    s.used,
+                    s.free,
+                    s.total
+                );
+            }
+            _ => {}
+        }
     }
 }
