@@ -19,15 +19,15 @@ impl Level {
 }
 
 pub fn log(level: Level, slice: &str, args: Arguments<'_>) {
-    let ms = crate::slices::system::uptime_ms();
+    let ms = crate::platform::system::uptime_ms();
     esp_println::println!("[{:>8} ms][{}][{}] {}", ms, level.tag(), slice, args);
 }
 
 #[allow(unused_macros)]
 macro_rules! log_info {
     ($slice:expr, $($arg:tt)*) => {
-        crate::slices::console::log(
-            crate::slices::console::Level::Info,
+        crate::platform::console::log(
+            crate::platform::console::Level::Info,
             $slice,
             core::format_args!($($arg)*),
         )
@@ -37,8 +37,8 @@ macro_rules! log_info {
 #[allow(unused_macros)]
 macro_rules! log_warn {
     ($slice:expr, $($arg:tt)*) => {
-        crate::slices::console::log(
-            crate::slices::console::Level::Warn,
+        crate::platform::console::log(
+            crate::platform::console::Level::Warn,
             $slice,
             core::format_args!($($arg)*),
         )
@@ -48,8 +48,8 @@ macro_rules! log_warn {
 #[allow(unused_macros)]
 macro_rules! log_error {
     ($slice:expr, $($arg:tt)*) => {
-        crate::slices::console::log(
-            crate::slices::console::Level::Error,
+        crate::platform::console::log(
+            crate::platform::console::Level::Error,
             $slice,
             core::format_args!($($arg)*),
         )

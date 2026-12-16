@@ -1,10 +1,10 @@
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::kernel::{Event, EventBus, Slice};
-use crate::slices::console;
-
 use embedded_alloc::LlffHeap as Heap;
+
+use crate::kernel::{Event, EventBus, Slice};
+use crate::platform::console;
 
 pub const HEAP_SIZE: usize = 64 * 1024;
 
@@ -35,7 +35,6 @@ pub fn init() {
         HEAP.init(start, HEAP_SIZE);
     }
 }
-
 
 pub fn stats() -> MemoryStats {
     let used = HEAP.used();

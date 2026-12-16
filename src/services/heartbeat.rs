@@ -1,5 +1,5 @@
 use crate::kernel::{Event, EventBus, Slice};
-use crate::slices::console;
+use crate::platform::console;
 
 pub struct Heartbeat {
     report_every: u32,
@@ -8,7 +8,7 @@ pub struct Heartbeat {
 
 impl Heartbeat {
     pub fn new(report_every: u32) -> Self {
-        Self { 
+        Self {
             report_every,
             enabled: true,
         }

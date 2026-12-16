@@ -1,0 +1,73 @@
+pub mod commands;
+pub mod rx;
+
+pub use rx::{init, take_byte};
+
+use alloc::string::String;
+
+use crate::kernel::{Event, EventBus, Slice};
+use crate::platform::console;
+
+const MAX_LINE_LEN: usize = 64;
+
+pub struct Shell {
+    line: String,
+    last_was_cr: bool,
+}
+
+impl Shell {
+    pub fn new() -> Self {
+        Self {
+            line: String::with_capacity(MAX_LINE_LEN),
+            last_was_cr: false,
+        }
+    }
+}
+
+impl Slice for Shell {
+    fn name(&self) -> &'static str {
+        "shell"
+    }
+
+    fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
+        match event {
+            Event::BootComplete => {
+                console::info!(
+                    "shell",
+                    "Consola interactiva lista (escribi 'help' + Enter)"
+                );
+            }
+            &Event::SerialByte(byte) => {
+                if byte == b'\n' && self.last_was_cr {
+                    self.last_was_cr = false;
+                    return;
+                }
+                self.last_was_cr = byte == b'\r';
+
+                match byte {
+                    b'\r' | b'\n' => {
+                        console::write_str("\n");
+                        commands::execute(&self.line, bus);
+                        self.line.clear();
+                    }
+                    0x08 | 0x7F => {
+                        if self.line.pop().is_some() {
+                            console::write_str("\x08 \x08");
+                        }
+                    }
+                    0x20..=0x7E => {
+                        if self.line.len() < MAX_LINE_LEN {
+                            self.line.push(byte as char);
+                            let buf = [byte];
+                            if let Ok(s) = core::str::from_utf8(&buf) {
+                                console::write_str(s);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}

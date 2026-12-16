@@ -1,0 +1,70 @@
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LedColor {
+    Off,
+    Red,
+    Green,
+    Blue,
+    Yellow,
+    Cyan,
+    Magenta,
+    White,
+}
+
+impl LedColor {
+    pub fn rgb(self) -> (bool, bool, bool) {
+        match self {
+            Self::Off => (false, false, false),
+            Self::Red => (true, false, false),
+            Self::Green => (false, true, false),
+            Self::Blue => (false, false, true),
+            Self::Yellow => (true, true, false),
+            Self::Cyan => (false, true, true),
+            Self::Magenta => (true, false, true),
+            Self::White => (true, true, true),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Red => "RED",
+            Self::Green => "GREEN",
+            Self::Blue => "BLUE",
+            Self::Yellow => "YELLOW",
+            Self::Cyan => "CYAN",
+            Self::Magenta => "MAGENTA",
+            Self::White => "WHITE",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum LedAction {
+    Set(LedColor),
+    Toggle,
+    Status,
+}
+
+#[derive(Clone, Copy)]
+pub enum I2cCommand {
+    Scan,
+    WhoAmI,
+}
+
+#[derive(Clone, Copy)]
+pub enum ExpanderCommand {
+    Status,
+    Backlight(bool),
+}
+
+pub enum Event {
+    BootComplete,
+    Tick(u32),
+    MemoryReportRequested,
+    SerialByte(u8),
+    ToggleHeartbeat,
+    Led(LedAction),
+    PowerButtonPressed,
+    I2c(I2cCommand),
+    Expander(ExpanderCommand),
+}

@@ -3,21 +3,27 @@
 
 extern crate alloc;
 
+mod drivers;
 mod kernel;
-mod slices;
+mod platform;
+mod services;
 
+use drivers::{
+    expander::Expander,
+    gpio::{self, PowerButton, RgbLed},
+    i2c::I2cBus,
+};
 use kernel::Kernel;
-use slices::{
+use platform::{
     boot,
     console,
-    gpio::{self, PowerButton, RgbLed},
-    heartbeat::Heartbeat,
     memory::{self, MemoryMonitor},
-    shell::{self, Shell},
     system::System,
     timer,
-    i2c::I2cBus,
-    expander::Expander,
+};
+use services::{
+    heartbeat::Heartbeat,
+    shell::{self, Shell},
 };
 
 #[esp_hal::main]

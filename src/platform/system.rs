@@ -1,8 +1,4 @@
-use esp_hal::{
-    delay::Delay,
-    peripherals::Peripherals,
-    time::Instant,
-};
+use esp_hal::{delay::Delay, peripherals::Peripherals, time::Instant};
 
 pub struct System {
     pub peripherals: Peripherals,

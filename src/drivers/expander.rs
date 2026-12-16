@@ -1,10 +1,8 @@
 use esp_hal::gpio::{Level, Output, OutputConfig, OutputPin};
 
+use crate::drivers::i2c::{self, I2cError};
 use crate::kernel::{Event, EventBus, ExpanderCommand, Slice};
-use crate::slices::{
-    console,
-    i2c::{self, I2cError},
-};
+use crate::platform::console;
 
 const PCA9535_ADDR: u8 = 0x20;
 const REG_INPUT_0: u8 = 0x00;
@@ -50,6 +48,7 @@ fn write_reg(reg: u8, val: u8) -> Result<(), I2cError> {
     i2c::write(PCA9535_ADDR, &[reg, val])
 }
 
+/// Configura un pin del PCA9535 como salida en el nivel `high` sin glitch.
 pub fn set_output(pin: ExpPin, high: bool) -> Result<(), I2cError> {
     let (port, mask) = pin.port_and_mask();
     let out_reg = REG_OUTPUT_0 + port;

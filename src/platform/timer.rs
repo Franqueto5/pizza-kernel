@@ -14,7 +14,6 @@ static TICK_TIMER: Mutex<RefCell<Option<PeriodicTimer<'static, Blocking>>>> =
     Mutex::new(RefCell::new(None));
 
 static TICKS: AtomicU32 = AtomicU32::new(0);
-
 static TICK_PENDING: AtomicBool = AtomicBool::new(false);
 
 pub fn init(timg0: TIMG0<'static>, period_ms: u64) {
