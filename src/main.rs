@@ -16,6 +16,7 @@ use slices::{
     shell::{self, Shell},
     system::System,
     timer,
+    i2c::I2cBus,
 };
 
 #[esp_hal::main]
@@ -42,12 +43,17 @@ fn main() -> ! {
     kernel.register(MemoryMonitor);
     kernel.register(Heartbeat::new(5));
     kernel.register(Shell::new());
-        kernel.register(RgbLed::new(
+    kernel.register(RgbLed::new(
         sys.peripherals.GPIO22,
         sys.peripherals.GPIO36,
         sys.peripherals.GPIO23,
     ));
     kernel.register(PowerButton::new());
+        kernel.register(I2cBus::new(
+        sys.peripherals.I2C0,
+        sys.peripherals.GPIO20,
+        sys.peripherals.GPIO21,
+    ));
 
     kernel.run();
 }

@@ -33,6 +33,7 @@ pub enum Event {
     ToggleHeartbeat,
     Led(LedAction),
     PowerButtonPressed,
+    I2cScanRequested,
 }
 
 pub trait Slice {

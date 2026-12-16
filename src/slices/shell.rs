@@ -131,7 +131,7 @@ impl Shell {
             "hb" => {
                 bus.emit(Event::ToggleHeartbeat);
             }
-                        "led" => match parts.next() {
+            "led" => match parts.next() {
                 Some("off") => bus.emit(Event::Led(LedAction::Set(LedColor::Off))),
                 Some("on") => bus.emit(Event::Led(LedAction::Set(LedColor::White))),
                 Some("red") => bus.emit(Event::Led(LedAction::Set(LedColor::Red))),
@@ -152,6 +152,10 @@ impl Shell {
                 console::warn!("shell", "Reiniciando ESP32-P4 por software...");
                 system::reboot();
             }
+            "i2c" => match parts.next() {
+                Some("scan") => bus.emit(Event::I2cScanRequested),
+                _ => console::warn!("shell", "Uso: i2c scan"),
+            },
             _ => {
                 console::warn!(
                     "shell",
