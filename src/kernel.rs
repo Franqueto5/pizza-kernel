@@ -25,6 +25,18 @@ pub enum LedAction {
     Status,
 }
 
+#[derive(Clone, Copy)]
+pub enum I2cCommand {
+    Scan,
+    WhoAmI,
+}
+
+#[derive(Clone, Copy)]
+pub enum ExpanderCommand {
+    Status,
+    Backlight(bool),
+}
+
 pub enum Event {
     BootComplete,
     Tick(u32),
@@ -33,7 +45,8 @@ pub enum Event {
     ToggleHeartbeat,
     Led(LedAction),
     PowerButtonPressed,
-    I2cScanRequested,
+    I2c(I2cCommand),
+    Expander(ExpanderCommand),
 }
 
 pub trait Slice {

@@ -17,6 +17,7 @@ use slices::{
     system::System,
     timer,
     i2c::I2cBus,
+    expander::Expander,
 };
 
 #[esp_hal::main]
@@ -49,11 +50,12 @@ fn main() -> ! {
         sys.peripherals.GPIO23,
     ));
     kernel.register(PowerButton::new());
-        kernel.register(I2cBus::new(
-        sys.peripherals.I2C0,
+    kernel.register(I2cBus::new(
+        sys.peripherals.I2C1,
         sys.peripherals.GPIO20,
         sys.peripherals.GPIO21,
     ));
+    kernel.register(Expander::new(sys.peripherals.GPIO14));
 
     kernel.run();
 }

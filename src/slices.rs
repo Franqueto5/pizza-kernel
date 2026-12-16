@@ -2,6 +2,8 @@ pub mod boot;
 
 pub mod console;
 
+pub mod expander;
+
 pub mod gpio;
 
 pub mod heartbeat;

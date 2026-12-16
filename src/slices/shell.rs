@@ -9,7 +9,7 @@ use esp_hal::{
     usb::usb_serial_jtag::UsbSerialJtag,
 };
 
-use crate::kernel::{Event, EventBus, LedAction, LedColor, Slice};
+use crate::kernel::{Event, EventBus,ExpanderCommand ,I2cCommand, LedAction, LedColor, Slice};
 use crate::slices::{boot, console, system, timer};
 
 const RX_RING_SIZE: usize = 64;
@@ -153,8 +153,18 @@ impl Shell {
                 system::reboot();
             }
             "i2c" => match parts.next() {
-                Some("scan") => bus.emit(Event::I2cScanRequested),
-                _ => console::warn!("shell", "Uso: i2c scan"),
+                Some("scan") => bus.emit(Event::I2c(I2cCommand::Scan)),
+                Some("whoami") => bus.emit(Event::I2c(I2cCommand::WhoAmI)),
+                _ => console::warn!("shell", "Uso: i2c <scan|whoami>"),
+            },
+            "exp" => match parts.next() {
+                Some("status") => bus.emit(Event::Expander(ExpanderCommand::Status)),
+                _ => console::warn!("shell", "Uso: exp status"),
+            },
+            "bl" => match parts.next() {
+                Some("on") => bus.emit(Event::Expander(ExpanderCommand::Backlight(true))),
+                Some("off") => bus.emit(Event::Expander(ExpanderCommand::Backlight(false))),
+                _ => console::warn!("shell", "Uso: bl <on|off>"),
             },
             _ => {
                 console::warn!(
