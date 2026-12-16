@@ -23,6 +23,7 @@ pub fn log(level: Level, slice: &str, args: Arguments<'_>) {
     esp_println::println!("[{:>8} ms][{}][{}] {}", ms, level.tag(), slice, args);
 }
 
+#[allow(unused_macros)]
 macro_rules! log_info {
     ($slice:expr, $($arg:tt)*) => {
         crate::slices::console::log(
@@ -33,6 +34,7 @@ macro_rules! log_info {
     };
 }
 
+#[allow(unused_macros)]
 macro_rules! log_warn {
     ($slice:expr, $($arg:tt)*) => {
         crate::slices::console::log(

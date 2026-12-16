@@ -3,7 +3,12 @@
 
 mod slices;
 
-use slices::{boot, console, system::System};
+use slices::{
+    boot,
+    console,
+    system::{self, System},
+    timer,
+};
 
 #[esp_hal::main]
 fn main() -> ! {
@@ -17,11 +22,14 @@ fn main() -> ! {
     );
     console::info!("system", "Hardware base y SYSTIMER activos");
 
-    let mut tick: u32 = 0;
+    timer::init(sys.peripherals.TIMG0, 1000);
+    console::info!("timer", "Interrupcion periodica de TIMG0 activa (1000 ms)");
 
     loop {
-        console::warn!("kernel", "Tick #{} — todo correcto.", tick);
-        tick = tick.wrapping_add(1);
-        sys.sleep_ms(1000);
+        if timer::take_tick() {
+            console::info!("kernel", "Tick #{} recibido por interrupcion", timer::ticks());
+        }
+
+        system::wait_for_interrupt();
     }
 }
