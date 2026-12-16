@@ -1,5 +1,5 @@
 use crate::kernel::{
-    DateTime, Event, EventBus, ExpanderCommand, ImuCommand, I2cCommand, LedAction, LedColor, PowerCommand , PsramCommand, RtcCommand,
+    DateTime, Event, EventBus, ExpanderCommand, ImuCommand, I2cCommand, LedAction, LedColor, PowerCommand , PsramCommand, RtcCommand, TouchCommand,
 };
 use crate::platform::{boot, console, system, timer};
 
@@ -13,7 +13,7 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "help" => {
             console::info!(
                 "shell",
-                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power"
+                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch "
             );
         },
         "info" => {
@@ -109,6 +109,12 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
             _ => console::warn!("shell", "Uso: imu [read | live]"),
         },
         "power" | "bat" => bus.emit(Event::Power(PowerCommand::Status)),
+        "touch" => match parts.next() {
+            Some("init") => bus.emit(Event::Touch(TouchCommand::Init)),
+            None | Some("read") => bus.emit(Event::Touch(TouchCommand::Read)),
+            Some("live") => bus.emit(Event::Touch(TouchCommand::ToggleLive)),
+            _ => console::warn!("shell", "Uso: touch <init|read|live>"),
+        },
         _ => {
             console::warn!(
                 "shell",

@@ -50,14 +50,15 @@ impl I2cBus {
             if scl1_hi { "HIGH" } else { "LOW" },
         );
 
-        let config = Config::default().with_frequency(Rate::from_khz(100));
-        let bus0 = I2c::new(i2c0, config)
+        let config0 = Config::default().with_frequency(Rate::from_khz(400));
+        let bus0 = I2c::new(i2c0, config0)
             .expect("error al iniciar I2C0")
             .with_sda(sda0)
             .with_scl(scl0);
         master::mark_ready(Bus::I2c0);
 
-        let bus1 = I2c::new(i2c1, config)
+        let config1 = Config::default().with_frequency(Rate::from_khz(100));
+        let bus1 = I2c::new(i2c1, config1)
             .expect("error al iniciar I2C1")
             .with_sda(sda1)
             .with_scl(scl1);
@@ -119,10 +120,11 @@ impl I2cBus {
 fn known_device(bus: Bus, addr: u8) -> &'static str {
     match (bus, addr) {
         (Bus::I2c0, 0x10 | 0x26) => "Camera Sensor",
+        (Bus::I2c0, 0x36) => "SC2356 MIPI-CSI Camera",
         (Bus::I2c0, 0x14 | 0x5D) => "GT911 Touch Controller",
         (Bus::I2c0, 0x15) => "CST Touch Controller",
         (Bus::I2c0, 0x38) => "FT5x06/FT6x36 Touch Controller",
-        (Bus::I2c0, 0x40) => "LCD Touch Controller",
+        (Bus::I2c0, 0x40) => "GSL3670 Touch Controller",
         (Bus::I2c1, 0x18) => "ES8311 Audio Codec",
         (Bus::I2c1, 0x20) => "PCA9535 GPIO Expander",
         (Bus::I2c1, 0x40) => "ES7210 Audio ADC",
@@ -131,7 +133,6 @@ fn known_device(bus: Bus, addr: u8) -> &'static str {
         _ => "Desconocido",
     }
 }
-
 impl Slice for I2cBus {
     fn name(&self) -> &'static str {
         "i2c"
@@ -140,7 +141,10 @@ impl Slice for I2cBus {
     fn on_event(&mut self, event: &Event, _bus: &mut EventBus) {
         match event {
             Event::BootComplete => {
-                console::info!("i2c", "Buses I2C0 (GPIO37/38) e I2C1 (GPIO20/21) activos a 100 kHz");
+                console::info!(
+                    "i2c",
+                    "I2C0 (GPIO37/38, 400 kHz) e I2C1 (GPIO20/21, 100 kHz) activos"
+                );
             }
             &Event::I2c(cmd) => match cmd {
                 I2cCommand::Scan(0) => self.scan(Bus::I2c0),

@@ -13,6 +13,7 @@ use drivers::{
     gpio::{self, PowerButton, RgbLed},
     i2c::I2cBus,
     sensors::{Imu, Power, Rtc},
+    touch::Touch,
 };
 use kernel::Kernel;
 use platform::{
@@ -69,6 +70,7 @@ fn main() -> ! {
     kernel.register(Rtc);
     kernel.register(Imu::new());
     kernel.register(Expander::new(sys.peripherals.GPIO14));
+    kernel.register(Touch::new(sys.peripherals.GPIO16));
     kernel.register(Power::new(
         sys.peripherals.GPIO17,
         sys.peripherals.GPIO18,

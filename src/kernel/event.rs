@@ -91,6 +91,13 @@ pub enum PowerCommand {
     Status,
 }
 
+#[derive(Clone, Copy)]
+pub enum TouchCommand {
+    Init,
+    Read,
+    ToggleLive,
+}
+
 pub enum Event {
     BootComplete,
     Tick(u32),
@@ -105,4 +112,5 @@ pub enum Event {
     Rtc(RtcCommand),
     Imu(ImuCommand),
     Power(PowerCommand),
+    Touch(TouchCommand),
 }
