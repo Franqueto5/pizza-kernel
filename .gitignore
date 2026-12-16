@@ -1,0 +1,21 @@
+﻿# Artefactos de compilación de Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Binarios / dumps temporales de flasheo
+*.bin
+*.elf
+*.map
+
+# Temporales, logs y secretos locales
+*.log
+resultados.txt
+.env
+.env.*
+
+# Editores y sistema operativo
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
