@@ -1,5 +1,5 @@
 use core::hint::black_box;
-use core::sync::atomic::{Ordering, compiler_fence};
+use core::sync::atomic::{AtomicUsize, Ordering, compiler_fence};
 
 use esp_hal::{
     peripherals::PSRAM,
@@ -9,6 +9,18 @@ use esp_hal::{
 use crate::kernel::{Event, EventBus, PsramCommand, Slice};
 use crate::platform::{console, system};
 
+static PSRAM_BASE: AtomicUsize = AtomicUsize::new(0);
+static PSRAM_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+pub unsafe fn slice_at(offset: usize, len: usize) -> Option<&'static mut [u8]> {
+    let base = PSRAM_BASE.load(Ordering::Acquire);
+    let size = PSRAM_SIZE.load(Ordering::Acquire);
+    if base == 0 || offset % 64 != 0 || offset.checked_add(len)? > size {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts_mut((base + offset) as *mut u8, len) })
+}
+
 pub struct PsramManager {
     _psram: Psram,
     base: *mut u8,
@@ -16,9 +28,11 @@ pub struct PsramManager {
 }
 
 impl PsramManager {
-    pub fn new(peri: PSRAM<'static>) -> Self {
+        pub fn new(peri: PSRAM<'static>) -> Self {
         let psram = Psram::new(peri, PsramConfig::default());
         let (base, size) = psram.raw_parts();
+        PSRAM_BASE.store(base as usize, Ordering::Release);
+        PSRAM_SIZE.store(size, Ordering::Release);
         Self {
             _psram: psram,
             base,

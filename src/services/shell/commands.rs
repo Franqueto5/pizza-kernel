@@ -1,5 +1,6 @@
 use crate::kernel::{
-    DateTime, Event, EventBus, ExpanderCommand, ImuCommand, I2cCommand, LedAction, LedColor, PowerCommand , PsramCommand, RtcCommand, TouchCommand,
+    DateTime, DisplayCommand, Event, EventBus, ExpanderCommand, I2cCommand, ImuCommand, LedAction,
+    LedColor, PowerCommand, PsramCommand, RtcCommand, TouchCommand,
 };
 use crate::platform::{boot, console, system, timer};
 
@@ -13,9 +14,9 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "help" => {
             console::info!(
                 "shell",
-                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch "
+                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp"
             );
-        },
+        }
         "info" => {
             console::info!(
                 "shell",
@@ -23,10 +24,10 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
                 boot::project_name(),
                 boot::version()
             );
-        },
+        }
         "mem" => {
             bus.emit(Event::MemoryReportRequested);
-        },
+        }
         "uptime" => {
             console::info!(
                 "shell",
@@ -34,10 +35,10 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
                 system::uptime_ms(),
                 timer::ticks()
             );
-        },
+        }
         "hb" => {
             bus.emit(Event::ToggleHeartbeat);
-        },
+        }
         "led" => match parts.next() {
             Some("off") => bus.emit(Event::Led(LedAction::Set(LedColor::Off))),
             Some("on") => bus.emit(Event::Led(LedAction::Set(LedColor::White))),
@@ -88,7 +89,7 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "reboot" => {
             console::warn!("shell", "Reiniciando ESP32-P4 por software...");
             system::reboot();
-        },
+        }
         "rtc" => match parts.next() {
             None | Some("get") => bus.emit(Event::Rtc(RtcCommand::Get)),
             Some("set") => {
@@ -114,6 +115,26 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
             None | Some("read") => bus.emit(Event::Touch(TouchCommand::Read)),
             Some("live") => bus.emit(Event::Touch(TouchCommand::ToggleLive)),
             _ => console::warn!("shell", "Uso: touch <init|read|live>"),
+        },
+        "disp" => match parts.next() {
+            Some("init") => bus.emit(Event::Display(DisplayCommand::Init)),
+            Some("bist") => bus.emit(Event::Display(DisplayCommand::InitBist)),
+            Some("bars") => bus.emit(Event::Display(DisplayCommand::Bars)),
+            Some("vpg") => bus.emit(Event::Display(DisplayCommand::ToggleVpg)),
+            Some("regs") => bus.emit(Event::Display(DisplayCommand::DumpRegs)),
+            Some("fill") => match parts.next() {
+                Some("red") => bus.emit(Event::Display(DisplayCommand::Fill(0xF800))),
+                Some("green") => bus.emit(Event::Display(DisplayCommand::Fill(0x07E0))),
+                Some("blue") => bus.emit(Event::Display(DisplayCommand::Fill(0x001F))),
+                Some("white") => bus.emit(Event::Display(DisplayCommand::Fill(0xFFFF))),
+                Some("black") => bus.emit(Event::Display(DisplayCommand::Fill(0x0000))),
+                Some("pizza") => bus.emit(Event::Display(DisplayCommand::Fill(0xF460))),
+                _ => console::warn!(
+                    "shell",
+                    "Uso: disp fill <red|green|blue|white|black|pizza>"
+                ),
+            },
+            _ => console::warn!("shell", "Uso: disp <init|bist|bars|vpg|regs|fill color>"),
         },
         _ => {
             console::warn!(

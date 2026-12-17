@@ -1,0 +1,559 @@
+use esp_hal::{
+    clock::ll::{MipiDsiPhyPllRefclkConfig, MipiDsiPhyPllRefclkSclk},
+    mipi_dsi::{
+        Config as DsiConfig, DataLanes, MipiDsi,
+        dpi::{ColorFormat, DpiClockSource, DpiConfig, DsiDpi, FrameTiming},
+    },
+    peripherals::{HP_SYS_CLKRST, MIPI_DSI, MIPI_DSI_BRIDGE, MIPI_DSI_HOST, PMU, VDMA, VDMA_CH0},
+};
+use crate::kernel::{
+    DisplayCommand, Event, EventBus, ExpanderCommand, ExpanderEvent, Slice,
+};
+use crate::platform::{console, psram, system};
+
+pub const WIDTH: usize = 800;
+pub const HEIGHT: usize = 1280;
+const FB_BYTES: usize = WIDTH * HEIGHT * 3; // Framebuffer en PSRAM: RGB888 = 3_072_000 B
+const FB0_OFFSET: usize = 0;
+const FB1_OFFSET: usize = 3 * 1024 * 1024;  // 3 MiB (alineado a 64 B, > 3_072_000 B)
+
+// Relación exacta sin deriva de redondeo entre byte clock y DPI clock:
+// - 1200 Mbps / 8 = 150 MHz byte clock
+// - DPI = 60 MHz (240 / 4 exacto) -> ratio = 150 / 60 = 2.5 exacto
+// - hline = 880 * 2.5 = 2200, hsa = 50, hbp = 50 (cero error fraccional por línea)
+// - Ancho de banda: 2400 Mbps disponibles vs 60 MHz * 24 bpp = 1440 Mbps requeridos.
+const DSI_LANE_BITRATE_MBPS: f32 = 1200.0;
+const DPI_CLOCK_MHZ: f32 = 60.0;
+
+/// Secuencia oficial de inicialización del JD9365DA-H3 (2 lanes, RGB888, Seeed D1001).
+/// Nota: el panel reporta FMT(0x0C) = 0x70 (RGB888) y el Bridge en silicio v1.3 no tiene
+/// conversión `dpi_type` independiente, por lo que entrada y salida van en RGB888 (3 MB/FB).
+const JD9365_INIT_PRE_DISPON: &[(u8, u8, u32)] = &[
+    // (cmd, param, delay_ms)
+    (0xE0, 0x00, 0),   // User page 0
+    (0x36, 0x00, 0),   // MADCTL: orden RGB
+    (0x3A, 0x77, 0),   // COLMOD: RGB888 (coincide con 0x0C = 0x70 reportado por el panel)
+    (0x80, 0x01, 0),   // DSI_INT0: 2 lanes
+    (0x11, 0x00, 500), // SLPOUT (el BSP oficial de Seeed espera 500 ms)
+    (0xE0, 0x00, 0),
+    (0xE1, 0x93, 0),   // Clave vendor JD9365
+    (0xE2, 0x65, 0),
+    (0xE3, 0xF8, 0),
+    (0x80, 0x01, 0),   // Confirmar 2 lanes con password desbloqueado
+];
+
+/// Patrón BIST interno del JD9365 (del driver `esp_lcd_jd9365_8.c` de Seeed).
+const JD9365_BIST_CMDS: &[(u8, u8, u32)] = &[
+    (0x3A, 0x55, 0),
+    (0x83, 0x04, 0),
+    (0xE0, 0x01, 0),
+    (0x4A, 0x35, 0),
+];
+
+const fn rgb565_to_rgb888(c: u16) -> (u8, u8, u8) {
+    let r5 = ((c >> 11) & 0x1F) as u8;
+    let g6 = ((c >> 5) & 0x3F) as u8;
+    let b5 = (c & 0x1F) as u8;
+    ((r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2))
+}
+
+fn fill_solid(fb: &mut [u8], (r, g, b): (u8, u8, u8)) {
+    // 4 píxeles = 12 bytes (3_072_000 es múltiplo exacto de 12)
+    let pat = [b, g, r, b, g, r, b, g, r, b, g, r];
+    for chunk in fb.chunks_exact_mut(12) {
+        chunk.copy_from_slice(&pat);
+    }
+}
+
+fn draw_color_bars(fb: &mut [u8]) {
+    const PALETTE: [(u8, u8, u8); 8] = [
+        (255, 255, 255), // Blanco
+        (255, 220, 0),   // Amarillo
+        (0, 220, 220),   // Cian
+        (0, 200, 60),    // Verde
+        (220, 0, 220),   // Magenta
+        (230, 30, 30),   // Rojo
+        (20, 80, 240),   // Azul
+        (244, 140, 6),   // Naranja pizza-kernel
+    ];
+
+    let band_h = HEIGHT / PALETTE.len();
+    let row_bytes = WIDTH * 3;
+    for (idx, &color) in PALETTE.iter().enumerate() {
+        let start = idx * band_h * row_bytes;
+        let end = start + band_h * row_bytes;
+        fill_solid(&mut fb[start..end], color);
+    }
+}
+
+/// Lee 1..=3 bytes de un registro DCS del JD9365 por BTA con timeout seguro.
+fn read_panel_reg(reg: u8, len: u8) -> Option<[u8; 3]> {
+    let h = MIPI_DSI_HOST::regs();
+    h.mode_cfg().modify(|_, w| w.cmd_video_mode().set_bit());
+    h.pckhdl_cfg().modify(|_, w| w.bta_en().set_bit());
+    h.gen_vcid().modify(|_, w| unsafe { w.rx().bits(0) });
+
+    // SET_MAXIMUM_RETURN_PKT_SIZE = len (DT 0x37)
+    while h.cmd_pkt_status().read().gen_cmd_full().bit_is_set() {}
+    h.gen_hdr().write(|w| unsafe {
+        w.gen_vc().bits(0);
+        w.gen_dt().bits(0x37);
+        w.gen_wc_lsbyte().bits(len);
+        w.gen_wc_msbyte().bits(0)
+    });
+
+    // DCS_READ_0 registro `reg` (DT 0x06)
+    while h.cmd_pkt_status().read().gen_cmd_full().bit_is_set() {}
+    h.gen_hdr().write(|w| unsafe {
+        w.gen_vc().bits(0);
+        w.gen_dt().bits(0x06);
+        w.gen_wc_lsbyte().bits(reg);
+        w.gen_wc_msbyte().bits(0)
+    });
+
+    let t0 = system::uptime_ms();
+    while h.cmd_pkt_status().read().gen_rd_cmd_busy().bit_is_set()
+        || h.cmd_pkt_status().read().gen_pld_r_empty().bit_is_set()
+    {
+        if system::uptime_ms().wrapping_sub(t0) > 50 {
+            h.pckhdl_cfg().modify(|_, w| w.bta_en().clear_bit());
+            return None;
+        }
+    }
+
+    let word = h.gen_pld_data().read().bits();
+    h.pckhdl_cfg().modify(|_, w| w.bta_en().clear_bit());
+    Some([
+        (word & 0xFF) as u8,
+        ((word >> 8) & 0xFF) as u8,
+        ((word >> 16) & 0xFF) as u8,
+    ])
+}
+
+/// Vuelca la configuración real de clocks, Host, Bridge y VDMA para diagnóstico.
+fn dump_dsi_regs() {
+    let clk = HP_SYS_CLKRST::regs();
+    let h = MIPI_DSI_HOST::regs();
+    let b = MIPI_DSI_BRIDGE::regs();
+    let ch = VDMA::regs().ch(0);
+
+    console::info!(
+        "disp",
+        "CLK ctrl02=0x{:08X} ctrl03=0x{:08X} ref0=0x{:08X} ref1=0x{:08X}",
+        clk.peri_clk_ctrl02().read().bits(),
+        clk.peri_clk_ctrl03().read().bits(),
+        clk.ref_clk_ctrl0().read().bits(),
+        clk.ref_clk_ctrl1().read().bits(),
+    );
+    console::info!(
+        "disp",
+        "HOST fmt=0x{:08X} mode=0x{:08X} pkt={} hline={} hsa={} hbp={}",
+        h.dpi_color_coding().read().bits(),
+        h.vid_mode_cfg().read().bits(),
+        h.vid_pkt_size().read().bits(),
+        h.vid_hline_time().read().bits(),
+        h.vid_hsa_time().read().bits(),
+        h.vid_hbp_time().read().bits(),
+    );
+    console::info!(
+        "disp",
+        "HOST v: vsa={} vbp={} vfp={} vact={} st=({:X},{:X})",
+        h.vid_vsa_lines().read().bits(),
+        h.vid_vbp_lines().read().bits(),
+        h.vid_vfp_lines().read().bits(),
+        h.vid_vactive_lines().read().bits(),
+        h.int_st0().read().bits(),
+        h.int_st1().read().bits(),
+    );
+    console::info!(
+        "disp",
+        "BRG px=0x{:08X} misc=0x{:08X} int=0x{:02X} fifo={}",
+        b.pixel_type().read().bits(),
+        b.dpi_misc_config().read().bits(),
+        b.int_raw().read().bits(),
+        b.fifo_flow_status().read().raw_buf_depth().bits(),
+    );
+    console::info!(
+        "disp",
+        "VDMA sar0=0x{:08X} llp0=0x{:08X} ctl0=0x{:08X} bts=0x{:08X}",
+        ch.sar0().read().bits(),
+        ch.llp0().read().bits(),
+        ch.ctl0().read().bits(),
+        ch.block_ts0().read().bits(),
+    );
+    console::info!(
+        "disp",
+        "PHY if=0x{:08X} clkmgr=0x{:08X} st=0x{:08X} mode=0x{:X} pwr=0x{:X}",
+        h.phy_if_cfg().read().bits(),
+        h.clkmgr_cfg().read().bits(),
+        h.phy_status().read().bits(),
+        h.mode_cfg().read().bits(),
+        h.pwr_up().read().bits(),
+    );
+}
+
+enum DisplayState {
+    Idle {
+        dsi: MIPI_DSI<'static>,
+        vdma: VDMA_CH0<'static>,
+    },
+    WaitingPower {
+        dsi: MIPI_DSI<'static>,
+        vdma: VDMA_CH0<'static>,
+        bist_mode: bool,
+    },
+    WaitingReset {
+        dsi_bus: MipiDsi<'static>,
+        bist_mode: bool,
+    },
+    Active(DsiDpi<'static>),
+    Failed,
+}
+
+pub struct Display {
+    state: DisplayState,
+}
+
+impl Display {
+    pub fn new(dsi: MIPI_DSI<'static>, vdma: VDMA_CH0<'static>) -> Self {
+        Self {
+            state: DisplayState::Idle { dsi, vdma },
+        }
+    }
+
+    fn start_init(&mut self, bist_mode: bool, bus: &mut EventBus) {
+        let prev = core::mem::replace(&mut self.state, DisplayState::Failed);
+        let DisplayState::Idle { dsi, vdma } = prev else {
+            self.state = prev;
+            console::warn!("disp", "Pantalla ya inicializada (o en proceso/error)");
+            return;
+        };
+
+        console::info!(
+            "disp",
+            "Iniciando secuencia LCD ({}) vía EventBus...",
+            if bist_mode { "BIST" } else { "DPI RGB888" }
+        );
+        self.state = DisplayState::WaitingPower {
+            dsi,
+            vdma,
+            bist_mode,
+        };
+        bus.emit(Event::Expander(ExpanderCommand::Backlight(false)));
+        bus.emit(Event::Expander(ExpanderCommand::LcdPower(true)));
+    }
+
+    fn on_power_ready(&mut self, ok: bool, bus: &mut EventBus) {
+        let prev = core::mem::replace(&mut self.state, DisplayState::Failed);
+        let DisplayState::WaitingPower {
+            dsi,
+            vdma,
+            bist_mode,
+        } = prev
+        else {
+            self.state = prev;
+            return;
+        };
+
+        if !ok {
+            console::warn!("disp", "Abortando init: Expander reportó fallo en LCD_3V3");
+            self.state = DisplayState::Idle { dsi, vdma };
+            return;
+        }
+
+        console::info!(
+            "disp",
+            "Inicializando MIPI-DSI PHY ({} Mbps, 2 lanes)...",
+            DSI_LANE_BITRATE_MBPS as u32
+        );
+        // Workaround ESP32-P4 v1.3: el D-PHY PLL usa PLL_F20M (20 MHz) fijo e ignora
+        // PERI_CLK_CTRL03[26:16]. Pasar Xtal / 2 (= 20 MHz) hace que esp-hal calcule
+        // M=60, N=1 para lograr 1200 Mbps reales en vez de 600 Mbps.
+        let dsi_cfg = DsiConfig::default()
+            .with_num_data_lanes(DataLanes::_2)
+            .with_lane_bit_rate_mbps(DSI_LANE_BITRATE_MBPS)
+            .with_phy_pll_refclk(MipiDsiPhyPllRefclkConfig::new(
+                MipiDsiPhyPllRefclkSclk::Xtal,
+                1, // div = 2 -> esp-hal ve 40 / 2 = 20 MHz
+            ))
+            .with_force_clock_lane_hs(false);
+
+        let dsi_bus = match MipiDsi::new(dsi, vdma, dsi_cfg) {
+            Ok(b) => b,
+            Err(e) => {
+                console::warn!("disp", "Fallo MipiDsi::new: {:?}", e);
+                return;
+            }
+        };
+
+        self.state = DisplayState::WaitingReset { dsi_bus, bist_mode };
+        bus.emit(Event::Expander(ExpanderCommand::LcdReset));
+    }
+
+    fn on_reset_done(&mut self, ok: bool, bus: &mut EventBus) {
+        let prev = core::mem::replace(&mut self.state, DisplayState::Failed);
+        let DisplayState::WaitingReset {
+            mut dsi_bus,
+            bist_mode,
+        } = prev
+        else {
+            self.state = prev;
+            return;
+        };
+
+        if !ok {
+            console::warn!("disp", "Abortando init: Expander reportó fallo en LCD_RST");
+            return;
+        }
+
+        // 1) Secuencia DBI al controlador JD9365DA-H3
+        {
+            let mut dbi = dsi_bus.dbi(0);
+            MIPI_DSI_HOST::regs()
+                .cmd_mode_cfg()
+                .modify(|_, w| w.ack_rqst_en().clear_bit());
+
+            match read_panel_reg(0x04, 3) {
+                Some(id) => console::info!(
+                    "disp",
+                    "JD9365 ID = {:02X} {:02X} {:02X}",
+                    id[0],
+                    id[1],
+                    id[2]
+                ),
+                None => console::warn!("disp", "Sin respuesta del JD9365 al leer ID 0x04"),
+            }
+
+            for &(cmd, param, delay_ms) in JD9365_INIT_PRE_DISPON {
+                if let Err(e) = dbi.write_cmd(cmd, &[param]) {
+                    console::warn!("disp", "Fallo DBI cmd 0x{:02X}: {:?}", cmd, e);
+                    return;
+                }
+                while !MIPI_DSI_HOST::regs()
+                    .cmd_pkt_status()
+                    .read()
+                    .gen_cmd_empty()
+                    .bit_is_set()
+                {}
+                if delay_ms > 0 {
+                    system::delay_ms(delay_ms);
+                }
+            }
+
+            if bist_mode {
+                console::info!("disp", "Activando patrón BIST interno del JD9365...");
+                for &(cmd, param, delay_ms) in JD9365_BIST_CMDS {
+                    if let Err(e) = dbi.write_cmd(cmd, &[param]) {
+                        console::warn!("disp", "Fallo BIST cmd 0x{:02X}: {:?}", cmd, e);
+                        return;
+                    }
+                    while !MIPI_DSI_HOST::regs()
+                        .cmd_pkt_status()
+                        .read()
+                        .gen_cmd_empty()
+                        .bit_is_set()
+                    {}
+                    if delay_ms > 0 {
+                        system::delay_ms(delay_ms);
+                    }
+                }
+            }
+
+            let _ = dbi.write_cmd(0xE0, &[0x00]);
+            while !MIPI_DSI_HOST::regs()
+                .cmd_pkt_status()
+                .read()
+                .gen_cmd_empty()
+                .bit_is_set()
+            {}
+            let _ = dbi.write_cmd(0x29, &[]);
+            while !MIPI_DSI_HOST::regs()
+                .cmd_pkt_status()
+                .read()
+                .gen_cmd_empty()
+                .bit_is_set()
+            {}
+            system::delay_ms(50);
+
+            let pwr = read_panel_reg(0x0A, 1).map(|b| b[0]);
+            let fmt = read_panel_reg(0x0C, 1).map(|b| b[0]);
+            console::info!(
+                "disp",
+                "JD9365 estado -> PWR(0x0A)={:02X?} FMT(0x0C)={:02X?}",
+                pwr,
+                fmt
+            );
+        }
+
+        // 2) Reservar doble framebuffer en PSRAM (64-byte aligned)
+        let (Some(fb0), Some(fb1)) = (unsafe {
+            (
+                psram::slice_at(FB0_OFFSET, FB_BYTES),
+                psram::slice_at(FB1_OFFSET, FB_BYTES),
+            )
+        }) else {
+            console::warn!("disp", "PSRAM no disponible para framebuffers");
+            return;
+        };
+
+        draw_color_bars(fb0);
+        draw_color_bars(fb1);
+
+        // 3) Workarounds de clocks para ESP32-P4 silicio v1.3
+        PMU::regs().imm_hp_ck_power().write(|w| unsafe {
+            w.tie_high_xpd_pll().bits(0xF);
+            w.tie_high_xpd_pll_i2c().bits(0xF);
+            w.tie_high_global_pll_icg().bits(0xF)
+        });
+        HP_SYS_CLKRST::regs()
+            .ref_clk_ctrl1()
+            .modify(|_, w| w.ref_240m_clk_en().set_bit());
+        HP_SYS_CLKRST::regs()
+            .soc_clk_ctrl0()
+            .modify(|_, w| w.gdma_cpu_clk_en().set_bit());
+
+        // 4) Configurar modo video DPI:
+        //    - in/out_color_format: Rgb888 (3 MB en PSRAM, coincide con FMT(0x0C)=0x70 y silicio v1.3)
+        //    - 1200 Mbps / 60 MHz -> ratio 2.5 exacto (hline=2200, hsa=50, hbp=50)
+        //    - Sin modificar `vid_mode_cfg` después de `dsi_bus.dpi()`
+        let dpi_cfg = DpiConfig {
+            virtual_channel: 0,
+            pixel_clock_mhz: DPI_CLOCK_MHZ,
+            dpi_clk_src: DpiClockSource::PllF240m,
+            in_color_format: ColorFormat::Rgb888,
+            out_color_format: ColorFormat::Rgb888,
+            timing: FrameTiming {
+                h_active: WIDTH as u32,
+                hsw: 20,
+                hbp: 20,
+                hfp: 40,
+                v_active: HEIGHT as u32,
+                vsw: 4,
+                vbp: 30,
+                vfp: 30,
+            },
+        };
+
+        match dsi_bus.dpi(dpi_cfg, &[fb0, fb1]) {
+            Ok(mut dpi) => {
+                let host = MIPI_DSI_HOST::regs();
+
+                // Mantener clock lane en HS continuo (estable para JD9365)
+                host.lpclk_ctrl().modify(|_, w| {
+                    w.auto_clklane_ctrl().clear_bit();
+                    w.phy_txrequestclkhs().set_bit()
+                });
+
+                // Vaciar la caché L2 hacia PSRAM física y conmutar el framebuffer inicial
+                draw_color_bars(dpi.framebuffer_mut());
+                dpi.commit();
+
+                // Limpiar flags iniciales y verificar estado real tras 200 ms
+                let _ = host.int_st0().read().bits();
+                let _ = host.int_st1().read().bits();
+                system::delay_ms(200);
+                let st0 = host.int_st0().read().bits();
+                let st1 = host.int_st1().read().bits();
+                let bridge = MIPI_DSI_BRIDGE::regs();
+                console::info!(
+                    "disp",
+                    "DPI activo ({}Mbps / {}MHz RGB888) -> hline={} st=({:X},{:X}) brg_int=0x{:02X} fifo={}",
+                    DSI_LANE_BITRATE_MBPS as u32,
+                    DPI_CLOCK_MHZ as u32,
+                    host.vid_hline_time().read().bits(),
+                    st0,
+                    st1,
+                    bridge.int_raw().read().bits(),
+                    bridge.fifo_flow_status().read().raw_buf_depth().bits(),
+                );
+
+                self.state = DisplayState::Active(dpi);
+                bus.emit(Event::Expander(ExpanderCommand::Backlight(true)));
+            }
+            Err(e) => {
+                console::warn!("disp", "Fallo DsiDpi::new: {:?}", e);
+            }
+        }
+    }
+
+    fn redraw_bars(&mut self) {
+        let DisplayState::Active(dpi) = &mut self.state else {
+            console::warn!("disp", "Pantalla no iniciada (usa 'disp init')");
+            return;
+        };
+        let t0 = system::uptime_ms();
+        draw_color_bars(dpi.framebuffer_mut());
+        dpi.commit();
+        console::info!(
+            "disp",
+            "Barras de color dibujadas + commit en {} ms",
+            system::uptime_ms().saturating_sub(t0)
+        );
+    }
+
+    fn redraw_fill(&mut self, color: u16) {
+        let DisplayState::Active(dpi) = &mut self.state else {
+            console::warn!("disp", "Pantalla no iniciada (usa 'disp init')");
+            return;
+        };
+        let t0 = system::uptime_ms();
+        fill_solid(dpi.framebuffer_mut(), rgb565_to_rgb888(color));
+        dpi.commit();
+        console::info!(
+            "disp",
+            "Relleno 0x{:04X} + commit en {} ms",
+            color,
+            system::uptime_ms().saturating_sub(t0)
+        );
+    }
+
+    /// Alterna el generador interno de barras del DSI Host (VID_MODE_CFG bit 16: `vpg_en`).
+    fn toggle_vpg(&self) {
+        if !matches!(self.state, DisplayState::Active(_)) {
+            console::warn!("disp", "Pantalla no iniciada (usa 'disp init')");
+            return;
+        }
+        let host = MIPI_DSI_HOST::regs();
+        let mut enabled = false;
+        host.vid_mode_cfg().modify(|r, w| unsafe {
+            let next = r.bits() ^ (1 << 16);
+            enabled = (next & (1 << 16)) != 0;
+            w.bits(next)
+        });
+        console::info!(
+            "disp",
+            "DSI Host VPG (color bars por hardware) -> {}",
+            if enabled { "ON" } else { "OFF" }
+        );
+    }
+}
+
+impl Slice for Display {
+    fn name(&self) -> &'static str {
+        "display"
+    }
+
+    fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
+        match event {
+            Event::BootComplete => {
+                console::info!(
+                    "disp",
+                    "Driver JD9365 MIPI-DSI registrado (usa 'disp init' o 'disp bist')"
+                );
+            }
+            &Event::Display(cmd) => match cmd {
+                DisplayCommand::Init => self.start_init(false, bus),
+                DisplayCommand::InitBist => self.start_init(true, bus),
+                DisplayCommand::Bars => self.redraw_bars(),
+                DisplayCommand::Fill(color) => self.redraw_fill(color),
+                DisplayCommand::ToggleVpg => self.toggle_vpg(),
+                DisplayCommand::DumpRegs => dump_dsi_regs(),
+            },
+            &Event::ExpanderEvent(ev) => match ev {
+                ExpanderEvent::LcdPowerReady(ok) => self.on_power_ready(ok, bus),
+                ExpanderEvent::LcdResetDone(ok) => self.on_reset_done(ok, bus),
+            },
+            _ => {}
+        }
+    }
+}

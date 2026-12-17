@@ -9,6 +9,7 @@ mod platform;
 mod services;
 
 use drivers::{
+    display::Display,
     expander::Expander,
     gpio::{self, PowerButton, RgbLed},
     i2c::I2cBus,
@@ -78,6 +79,9 @@ fn main() -> ! {
         sys.peripherals.GPIO15,
     ));
     kernel.register(PsramManager::new(sys.peripherals.PSRAM));
-
+    kernel.register(Display::new(
+        sys.peripherals.MIPI_DSI,
+        sys.peripherals.VDMA_CH0,
+    ));
     kernel.run();
 }

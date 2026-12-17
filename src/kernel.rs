@@ -3,8 +3,8 @@ pub mod event;
 
 pub use bus::{EventBus, Slice};
 pub use event::{
-    DateTime, Event, ExpanderCommand, I2cCommand, ImuCommand, LedAction, LedColor, PowerCommand,
-    PsramCommand, RtcCommand, TouchCommand,
+    DateTime, DisplayCommand, Event, ExpanderCommand, ExpanderEvent, I2cCommand, ImuCommand,
+    LedAction, LedColor, PowerCommand, PsramCommand, RtcCommand, TouchCommand,
 };
 
 use alloc::boxed::Box;

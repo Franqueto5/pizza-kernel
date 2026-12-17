@@ -56,6 +56,13 @@ pub enum ExpanderCommand {
     Status,
     Backlight(bool),
     LcdPower(bool),
+    LcdReset,
+}
+
+#[derive(Clone, Copy)]
+pub enum ExpanderEvent {
+    LcdPowerReady(bool),
+    LcdResetDone(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +105,16 @@ pub enum TouchCommand {
     ToggleLive,
 }
 
+#[derive(Clone, Copy)]
+pub enum DisplayCommand {
+    Init,
+    InitBist,
+    Bars,
+    Fill(u16),
+    ToggleVpg,
+    DumpRegs,
+}
+
 pub enum Event {
     BootComplete,
     Tick(u32),
@@ -108,9 +125,11 @@ pub enum Event {
     PowerButtonPressed,
     I2c(I2cCommand),
     Expander(ExpanderCommand),
+    ExpanderEvent(ExpanderEvent),
     Psram(PsramCommand),
     Rtc(RtcCommand),
     Imu(ImuCommand),
     Power(PowerCommand),
     Touch(TouchCommand),
+    Display(DisplayCommand),
 }

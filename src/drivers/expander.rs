@@ -1,7 +1,7 @@
 use esp_hal::gpio::{Level, Output, OutputConfig, OutputPin};
 
 use crate::drivers::i2c::{self, I2cError};
-use crate::kernel::{Event, EventBus, ExpanderCommand, Slice};
+use crate::kernel::{Event, EventBus, ExpanderCommand, ExpanderEvent, Slice};
 use crate::platform::{console, system};
 
 const PCA9535_ADDR: u8 = 0x20;
@@ -123,7 +123,7 @@ impl Expander {
         }
     }
 
-        fn set_lcd_power(&self, on: bool) {
+    fn set_lcd_power(&self, on: bool, bus: &mut EventBus) {
         let res = if on {
             set_output(ExpPin::TpRst, false)
                 .and_then(|()| set_output(ExpPin::LcdPwrEn, true))
@@ -131,18 +131,54 @@ impl Expander {
                     system::delay_ms(20);
                     set_output(ExpPin::TpRst, true)
                 })
-                .map(|()| system::delay_ms(60))
+                .map(|()| system::delay_ms(50))
         } else {
             set_output(ExpPin::TpRst, false).and_then(|()| set_output(ExpPin::LcdPwrEn, false))
         };
 
         match res {
-            Ok(()) => console::info!(
-                "exp",
-                "LCD_3V3 + Touch Reset -> {}",
-                if on { "ON" } else { "OFF" }
-            ),
-            Err(e) => console::warn!("exp", "Error controlando LCD_3V3: {:?}", e),
+            Ok(()) => {
+                console::info!(
+                    "exp",
+                    "LCD_3V3 + Touch Reset -> {}",
+                    if on { "ON" } else { "OFF" }
+                );
+                if on {
+                    bus.emit(Event::ExpanderEvent(ExpanderEvent::LcdPowerReady(true)));
+                }
+            }
+            Err(e) => {
+                console::warn!("exp", "Error controlando LCD_3V3: {:?}", e);
+                if on {
+                    bus.emit(Event::ExpanderEvent(ExpanderEvent::LcdPowerReady(false)));
+                }
+            }
+        }
+    }
+
+    /// Pulso de reset físico del JD9365 (activo bajo en EXP_GPO2), invocado por evento
+    /// después de que el D-PHY MIPI-DSI dejó las lanes en estado LP-11.
+    fn reset_lcd(&self, bus: &mut EventBus) {
+        let res = set_output(ExpPin::LcdRst, true)
+            .and_then(|()| {
+                system::delay_ms(5);
+                set_output(ExpPin::LcdRst, false)
+            })
+            .and_then(|()| {
+                system::delay_ms(20);
+                set_output(ExpPin::LcdRst, true)
+            })
+            .map(|()| system::delay_ms(120));
+
+        match res {
+            Ok(()) => {
+                console::info!("exp", "Reset físico LCD_RST completado");
+                bus.emit(Event::ExpanderEvent(ExpanderEvent::LcdResetDone(true)));
+            }
+            Err(e) => {
+                console::warn!("exp", "Error en reset LCD_RST: {:?}", e);
+                bus.emit(Event::ExpanderEvent(ExpanderEvent::LcdResetDone(false)));
+            }
         }
     }
 }
@@ -152,7 +188,7 @@ impl Slice for Expander {
         "expander"
     }
 
-    fn on_event(&mut self, event: &Event, _bus: &mut EventBus) {
+    fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::BootComplete => {
                 console::info!("exp", "Expansor PCA9535 (0x20) + Backlight (GPIO14) listos");
@@ -160,7 +196,8 @@ impl Slice for Expander {
             &Event::Expander(cmd) => match cmd {
                 ExpanderCommand::Status => self.dump_status(),
                 ExpanderCommand::Backlight(on) => self.set_backlight(on),
-                ExpanderCommand::LcdPower(on) => self.set_lcd_power(on),
+                ExpanderCommand::LcdPower(on) => self.set_lcd_power(on, bus),
+                ExpanderCommand::LcdReset => self.reset_lcd(bus),
             },
             _ => {}
         }
