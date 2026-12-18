@@ -3,8 +3,9 @@ pub mod event;
 
 pub use bus::{EventBus, Slice};
 pub use event::{
-    DateTime, DisplayCommand, Event, ExpanderCommand, ExpanderEvent, I2cCommand, ImuCommand,
-    LedAction, LedColor, PowerCommand, PsramCommand, RtcCommand, TouchCommand,
+    CommandLine, DashboardCommand, DashboardData, DateTime, DisplayCommand, DisplayEvent, Event, ExpanderCommand,
+    ExpanderEvent, I2cCommand, ImuCommand, ImuData, KbdState, LedAction, LedColor, Orientation,
+    PowerCommand, PowerSample, PsramCommand, RtcCommand, Telemetry, TerminalCommand, TouchCommand, TouchFrame, TouchPoint,
 };
 
 use alloc::boxed::Box;
@@ -51,6 +52,10 @@ impl Kernel {
         self.dispatch_pending();
 
         loop {
+            if timer::take_fast_tick() {
+                self.bus.emit(Event::FastTick);
+            }
+
             if timer::take_tick() {
                 self.bus.emit(Event::Tick(timer::ticks()));
             }

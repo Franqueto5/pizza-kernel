@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod drivers;
+mod gfx;
 mod kernel;
 mod platform;
 mod services;
@@ -26,8 +27,11 @@ use platform::{
     psram::PsramManager,
 };
 use services::{
+    dashboard::Dashboard,
     heartbeat::Heartbeat,
+    screen::ScreenManager,
     shell::{self, Shell},
+    terminal::Terminal,
 };
 
 #[esp_hal::main]
@@ -42,9 +46,8 @@ fn main() -> ! {
         boot::version()
     );
     console::info!("system", "Hardware base y SYSTIMER activos");
-
-    timer::init(sys.peripherals.TIMG0, 1000);
-    console::info!("timer", "Interrupcion periodica de TIMG0 activa (1000 ms)");
+    timer::init(sys.peripherals.TIMG0, 25);
+    console::info!("timer", "TIMG0 activo (tick rapido 25 ms / 1 Hz)");
 
     shell::init(sys.peripherals.USB_DEVICE);
     gpio::init_power_button(sys.peripherals.IO_MUX, sys.peripherals.GPIO3);
@@ -83,5 +86,8 @@ fn main() -> ! {
         sys.peripherals.MIPI_DSI,
         sys.peripherals.VDMA_CH0,
     ));
+    kernel.register(Dashboard::new());
+    kernel.register(ScreenManager::new());
+    kernel.register(Terminal::new());
     kernel.run();
 }

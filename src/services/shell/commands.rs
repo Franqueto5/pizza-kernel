@@ -1,6 +1,6 @@
 use crate::kernel::{
-    DateTime, DisplayCommand, Event, EventBus, ExpanderCommand, I2cCommand, ImuCommand, LedAction,
-    LedColor, PowerCommand, PsramCommand, RtcCommand, TouchCommand,
+    DashboardCommand, DateTime, DisplayCommand, Event, EventBus, ExpanderCommand, I2cCommand, ImuCommand, LedAction,
+    LedColor, Orientation, PowerCommand, PsramCommand, RtcCommand, TerminalCommand, TouchCommand,
 };
 use crate::platform::{boot, console, system, timer};
 
@@ -14,7 +14,7 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "help" => {
             console::info!(
                 "shell",
-                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp"
+                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term"
             );
         }
         "info" => {
@@ -120,8 +120,24 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
             Some("init") => bus.emit(Event::Display(DisplayCommand::Init)),
             Some("bist") => bus.emit(Event::Display(DisplayCommand::InitBist)),
             Some("bars") => bus.emit(Event::Display(DisplayCommand::Bars)),
+            Some("demo") => bus.emit(Event::Display(DisplayCommand::Demo)),
             Some("vpg") => bus.emit(Event::Display(DisplayCommand::ToggleVpg)),
             Some("regs") => bus.emit(Event::Display(DisplayCommand::DumpRegs)),
+                        Some("rot") => match parts.next() {
+                Some("0") => bus.emit(Event::Display(DisplayCommand::SetOrientation(
+                    Orientation::Portrait0,
+                ))),
+                Some("90") => bus.emit(Event::Display(DisplayCommand::SetOrientation(
+                    Orientation::Landscape90,
+                ))),
+                Some("180") => bus.emit(Event::Display(DisplayCommand::SetOrientation(
+                    Orientation::Portrait180,
+                ))),
+                Some("270") => bus.emit(Event::Display(DisplayCommand::SetOrientation(
+                    Orientation::Landscape270,
+                ))),
+                _ => console::warn!("shell", "Uso: disp rot <0|90|180|270>"),
+            },
             Some("fill") => match parts.next() {
                 Some("red") => bus.emit(Event::Display(DisplayCommand::Fill(0xF800))),
                 Some("green") => bus.emit(Event::Display(DisplayCommand::Fill(0x07E0))),
@@ -131,10 +147,22 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
                 Some("pizza") => bus.emit(Event::Display(DisplayCommand::Fill(0xF460))),
                 _ => console::warn!(
                     "shell",
-                    "Uso: disp fill <red|green|blue|white|black|pizza>"
+                    "Uso: disp fill red-green-blue-white-black-pizza>"
                 ),
             },
-            _ => console::warn!("shell", "Uso: disp <init|bist|bars|vpg|regs|fill color>"),
+            _ => console::warn!("shell", "Uso: disp <init|bist|bars|demo|rot 0, 90, 180, 270|vpg|regs|fill red-green-blue-white-black-pizza>"),
+        },
+        "dash" => match parts.next() {
+            Some("on") => bus.emit(Event::Dashboard(DashboardCommand::On)),
+            Some("off") => bus.emit(Event::Dashboard(DashboardCommand::Off)),
+            None | Some("toggle") => bus.emit(Event::Dashboard(DashboardCommand::Toggle)),
+            _ => console::warn!("shell", "Uso: dash [on|off|toggle]"),
+        },
+        "term" => match parts.next() {
+            Some("on") => bus.emit(Event::Terminal(TerminalCommand::Open)),
+            Some("off") => bus.emit(Event::Terminal(TerminalCommand::Close)),
+            None | Some("toggle") => bus.emit(Event::Terminal(TerminalCommand::Toggle)),
+            _ => console::warn!("shell", "Uso: term [on|off|toggle]"),
         },
         _ => {
             console::warn!(

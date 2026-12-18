@@ -1,5 +1,5 @@
 use crate::drivers::i2c::{self, I2cError};
-use crate::kernel::{DateTime, Event, EventBus, RtcCommand, Slice};
+use crate::kernel::{DateTime, Event, EventBus, RtcCommand, Slice, Telemetry};
 use crate::platform::console;
 
 const PCF8563_ADDR: u8 = 0x51;
@@ -78,7 +78,7 @@ impl Slice for Rtc {
         "rtc"
     }
 
-    fn on_event(&mut self, event: &Event, _bus: &mut EventBus) {
+    fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::BootComplete => self.log_current(),
             &Event::Rtc(cmd) => match cmd {
@@ -90,6 +90,11 @@ impl Slice for Rtc {
                     }
                     Err(e) => console::warn!("rtc", "Error escribiendo PCF8563: {:?}", e),
                 },
+                RtcCommand::Sample => {
+                    if let Ok((dt, valid)) = read_datetime() {
+                        bus.emit(Event::Telemetry(Telemetry::Rtc(dt, valid)));
+                    }
+                }
             },
             _ => {}
         }

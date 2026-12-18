@@ -7,10 +7,11 @@ use esp_hal::{
     peripherals::{HP_SYS_CLKRST, MIPI_DSI, MIPI_DSI_BRIDGE, MIPI_DSI_HOST, PMU, VDMA, VDMA_CH0},
 };
 use crate::kernel::{
-    DisplayCommand, Event, EventBus, ExpanderCommand, ExpanderEvent, Slice,
+    DashboardCommand, DashboardData, DisplayCommand, DisplayEvent, CommandLine, Event, EventBus, ExpanderCommand, ExpanderEvent, KbdState, Slice,
 };
 use crate::platform::{console, psram, system};
-
+use crate::gfx::{self, Canvas, Color, Orientation, Rect, draw_card};
+use core::fmt::Write;
 pub const WIDTH: usize = 800;
 pub const HEIGHT: usize = 1280;
 const FB_BYTES: usize = WIDTH * HEIGHT * 3; // Framebuffer en PSRAM: RGB888 = 3_072_000 B
@@ -192,6 +193,39 @@ fn dump_dsi_regs() {
     );
 }
 
+// Mapa de caché del ESP32-P4 usado por esp-hal (L1 DCache + L2 Cache).
+const CACHE_MAP_ALL_DATA: u32 = 0x33;
+
+unsafe extern "C" {
+    fn Cache_WriteBack_Addr(map: u32, addr: u32, size: u32) -> i32;
+}
+
+/// Commit seguro para ESP32-P4 v1.3:
+/// 1) Completa el doble write-back del framebuffer (errata del silicio P4).
+/// 2) Vacía `LLI_STORAGE` (2 descriptores de 64 B en SRAM interna) desde L1 DCache
+///    para que el VDMA vea el cambio de buffer en el próximo frame inmediato.
+fn commit_clean(dpi: &mut DsiDpi<'static>) {
+    let fb = dpi.framebuffer_mut();
+    let fb_addr = fb.as_ptr() as u32;
+    let fb_len = fb.len() as u32;
+
+    // 1ª pasada sobre el framebuffer (la 2ª la ejecuta dpi.commit() internamente)
+    unsafe {
+        Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, fb_addr, fb_len);
+    }
+
+    dpi.commit();
+
+    // Write-back x2 de los descriptores LLI[0..2] en L2MEM usando el puntero real del VDMA
+    let llp = VDMA::regs().ch(0).llp0().read().bits() & !0x3F;
+    if (0x4FF0_0040..=0x4FFB_FF00).contains(&llp) {
+        unsafe {
+            Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, llp - 0x40, 0xC0);
+            Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, llp - 0x40, 0xC0);
+        }
+    }
+}
+
 enum DisplayState {
     Idle {
         dsi: MIPI_DSI<'static>,
@@ -210,14 +244,26 @@ enum DisplayState {
     Failed,
 }
 
+#[derive(Clone, Copy)]
+enum ActiveView {
+    None,
+    Demo,
+    Dashboard(DashboardData),
+    Terminal(CommandLine, KbdState),
+}
+
 pub struct Display {
     state: DisplayState,
+    orientation: Orientation,
+    view: ActiveView,
 }
 
 impl Display {
     pub fn new(dsi: MIPI_DSI<'static>, vdma: VDMA_CH0<'static>) -> Self {
         Self {
             state: DisplayState::Idle { dsi, vdma },
+            orientation: Orientation::Portrait0,
+            view: ActiveView::None,
         }
     }
 
@@ -446,7 +492,7 @@ impl Display {
 
                 // Vaciar la caché L2 hacia PSRAM física y conmutar el framebuffer inicial
                 draw_color_bars(dpi.framebuffer_mut());
-                dpi.commit();
+                commit_clean(&mut dpi);
 
                 // Limpiar flags iniciales y verificar estado real tras 200 ms
                 let _ = host.int_st0().read().bits();
@@ -469,6 +515,7 @@ impl Display {
 
                 self.state = DisplayState::Active(dpi);
                 bus.emit(Event::Expander(ExpanderCommand::Backlight(true)));
+                bus.emit(Event::DisplayEvent(DisplayEvent::Ready));
             }
             Err(e) => {
                 console::warn!("disp", "Fallo DsiDpi::new: {:?}", e);
@@ -483,7 +530,7 @@ impl Display {
         };
         let t0 = system::uptime_ms();
         draw_color_bars(dpi.framebuffer_mut());
-        dpi.commit();
+        commit_clean(dpi);
         console::info!(
             "disp",
             "Barras de color dibujadas + commit en {} ms",
@@ -498,11 +545,126 @@ impl Display {
         };
         let t0 = system::uptime_ms();
         fill_solid(dpi.framebuffer_mut(), rgb565_to_rgb888(color));
-        dpi.commit();
+        commit_clean(dpi);
         console::info!(
             "disp",
             "Relleno 0x{:04X} + commit en {} ms",
             color,
+            system::uptime_ms().saturating_sub(t0)
+        );
+    }
+
+    fn set_orientation(&mut self, orientation: Orientation) {
+        self.orientation = orientation;
+        console::info!("disp", "Orientacion -> {}", orientation.as_str());
+        if !matches!(self.state, DisplayState::Active(_)) {
+            return;
+        }
+        match self.view {
+            ActiveView::Dashboard(data) => self.redraw_dashboard(data),
+            ActiveView::Demo | ActiveView::None => self.redraw_demo(),
+            ActiveView::Terminal(input, kbd) => self.redraw_terminal(input, kbd),
+        }
+    }
+
+    fn redraw_dashboard(&mut self, data: DashboardData) {
+        if matches!(self.view, ActiveView::Terminal(_, _)) {
+            return;
+        }
+        self.view = ActiveView::Dashboard(data);
+        let DisplayState::Active(dpi) = &mut self.state else {
+            return;
+        };
+        {
+            let mut c = Canvas::new(dpi.framebuffer_mut(), WIDTH, HEIGHT, self.orientation);
+            gfx::dashboard::render(&mut c, &data);
+        }
+        commit_clean(dpi);
+    }
+
+    fn redraw_terminal(&mut self, input: CommandLine, kbd: KbdState) {
+        self.view = ActiveView::Terminal(input, kbd);
+        let DisplayState::Active(dpi) = &mut self.state else {
+            return;
+        };
+        let snap = console::snapshot();
+        let mut line_refs = [""; console::LOG_CAPACITY];
+        for i in 0..snap.len() {
+            line_refs[i] = snap.line(i);
+        }
+        {
+            let mut c = Canvas::new(dpi.framebuffer_mut(), WIDTH, HEIGHT, self.orientation);
+            gfx::terminal::render(&mut c, input.as_str(), &line_refs[..snap.len()], kbd);
+        }
+        commit_clean(dpi);
+    }
+
+    fn redraw_demo(&mut self) {
+        self.view = ActiveView::Demo;
+        let DisplayState::Active(dpi) = &mut self.state else {
+            console::warn!("disp", "Pantalla no iniciada (usa 'disp init')");
+            return;
+        };
+        let t0 = system::uptime_ms();
+        {
+            let mut c = Canvas::new(dpi.framebuffer_mut(), WIDTH, HEIGHT, self.orientation);
+            let root = c.bounds();
+            c.clear(Color::BG_DARK);
+            c.draw_rect(0, 0, root.w, root.h, 4, Color::ORANGE);
+
+            let inner = root.inset(24);
+            let header_h = if root.is_landscape() { 84 } else { 104 };
+            let (header, main) = inner.split_top(header_h, 20);
+
+            // Cabecera responsive (título + subtítulo dentro del container `header` con margen 16)
+            c.fill_rect(header.x, header.y, header.w, header.h, Color::PANEL);
+            c.draw_rect(header.x, header.y, header.w, header.h, 2, Color::ORANGE);
+            let title_scale = if root.is_landscape() { 3 } else { 4 };
+            let (h_title, h_sub) = header.inset(14).split_top(title_scale * 8 + 4, 4);
+            c.draw_text_in(h_title, "PIZZA-KERNEL", title_scale, Color::ORANGE, None);
+            let mut sub = c.text_in(h_sub, 2, Color::WHITE, None);
+            let _ = write!(sub, "{}x{} | {}", root.w, root.h, self.orientation.as_str());
+
+            // Breakpoint responsive: 3 columnas en Landscape vs 2 arriba + 1 abajo en Portrait
+            let (card_lines, card_circles, card_info): (Rect, Rect, Rect) = if root.is_landscape() {
+                let [a, b, d] = main.split_h::<3>(20);
+                (a, b, d)
+            } else {
+                let (top_row, bot) = main.split_top(380, 20);
+                let [a, b] = top_row.split_h::<2>(20);
+                (a, b, bot)
+            };
+
+            // Tarjeta 1: Líneas relativas al body
+            let b1 = draw_card(&mut c, card_lines, 16, "BRESENHAM", Color::CYAN);
+            c.draw_line(b1.x, b1.y, b1.x + b1.w - 1, b1.y + b1.h - 1, Color::CYAN);
+            c.draw_line(b1.x + b1.w - 1, b1.y, b1.x, b1.y + b1.h - 1, Color::YELLOW);
+
+            // Tarjeta 2: 4 círculos centrados en su grilla 2x2 interna
+            let b2 = draw_card(&mut c, card_circles, 16, "PRIMITIVAS", Color::GREEN);
+            let [r0, r1] = b2.split_v::<2>(12);
+            let [c00, c01] = r0.split_h::<2>(12);
+            let [c10, c11] = r1.split_h::<2>(12);
+            let rad = (c00.w.min(c00.h) / 2 - 8).max(8);
+            c.fill_circle(c00.x + c00.w / 2, c00.y + c00.h / 2, rad, Color::RED);
+            c.fill_circle(c01.x + c01.w / 2, c01.y + c01.h / 2, rad, Color::GREEN);
+            c.fill_circle(c10.x + c10.w / 2, c10.y + c10.h / 2, rad, Color::BLUE);
+            c.fill_circle(c11.x + c11.w / 2, c11.y + c11.h / 2, rad, Color::ORANGE);
+
+            // Tarjeta 3: Info del sistema
+            let b3 = draw_card(&mut c, card_info, 16, "SISTEMA", Color::ORANGE);
+            let mut tw = c.text_in(b3, 2, Color::WHITE, None);
+            let _ = writeln!(tw, "Modo: {}", if root.is_landscape() { "LANDSCAPE" } else { "PORTRAIT" });
+            let _ = writeln!(tw, "Area: {}x{}", b3.w, b3.h);
+            let _ = writeln!(tw, "Uptime: {} ms", system::uptime_ms());
+            let _ = writeln!(tw, "Heap: 0 B alloc GFX");
+            let _ = writeln!(tw, "Usa: disp rot 0|90|180|270");
+        }
+        commit_clean(dpi);
+        console::info!(
+            "disp",
+            "Demo responsive ({}) + commit en {} ms",
+            self.orientation.as_str(),
             system::uptime_ms().saturating_sub(t0)
         );
     }
@@ -548,7 +710,16 @@ impl Slice for Display {
                 DisplayCommand::Fill(color) => self.redraw_fill(color),
                 DisplayCommand::ToggleVpg => self.toggle_vpg(),
                 DisplayCommand::DumpRegs => dump_dsi_regs(),
+                DisplayCommand::Demo => self.redraw_demo(),
+                DisplayCommand::SetOrientation(orient) => self.set_orientation(orient),
+                DisplayCommand::Dashboard(data) => self.redraw_dashboard(data),
+                DisplayCommand::Terminal(input, kbd) => self.redraw_terminal(input, kbd),
             },
+            &Event::Dashboard(DashboardCommand::On) => {
+                if matches!(self.view, ActiveView::Terminal(_, _)) {
+                    self.view = ActiveView::None;
+                }
+            }
             &Event::ExpanderEvent(ev) => match ev {
                 ExpanderEvent::LcdPowerReady(ok) => self.on_power_ready(ok, bus),
                 ExpanderEvent::LcdResetDone(ok) => self.on_reset_done(ok, bus),

@@ -67,7 +67,13 @@ impl Slice for Shell {
                     _ => {}
                 }
             }
+            &Event::RunCommand(cmd) => {
+                let line = cmd.as_str();
+                console::info!("shell", "> {}", line);
+                commands::execute(line, bus);
+            }
             _ => {}
         }
+        
     }
 }

@@ -1,3 +1,5 @@
+pub use crate::gfx::Orientation;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LedColor {
     Off,
@@ -84,18 +86,21 @@ pub struct DateTime {
 #[derive(Clone, Copy)]
 pub enum RtcCommand {
     Get,
+    Sample,
     Set(DateTime),
 }
 
 #[derive(Clone, Copy)]
 pub enum ImuCommand {
     Read,
+    Sample,
     ToggleLive,
 }
 
 #[derive(Clone, Copy)]
 pub enum PowerCommand {
     Status,
+    Sample,
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +108,83 @@ pub enum TouchCommand {
     Init,
     Read,
     ToggleLive,
+    SetEnabled(bool),
+}
+
+#[derive(Clone, Copy)]
+pub struct PowerSample {
+    pub vbus_mv: u32,
+    pub vbat_mv: u32,
+    pub bat_pct: u8,
+    pub usb_ok: bool,
+    pub charging: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct ImuData {
+    pub accel_mg: [i16; 3],
+    pub gyro_mdps: [i32; 3],
+    pub temp_dc: i16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchPoint {
+    pub id: u8,
+    pub x: u16,
+    pub y: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TouchFrame {
+    pub count: u8,
+    pub points: [TouchPoint; 3],
+}
+
+impl TouchFrame {
+    pub fn points(&self) -> &[TouchPoint] {
+        &self.points[..usize::from(self.count).min(3)]
+    }
+}
+
+impl ImuData {
+    pub fn gravity_axis(&self) -> &'static str {
+        let [x, y, z] = self.accel_mg;
+        let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+        if ax >= ay && ax >= az && ax >= 700 {
+            if x >= 0 { "+X" } else { "-X" }
+        } else if ay >= ax && ay >= az && ay >= 700 {
+            if y >= 0 { "+Y" } else { "-Y" }
+        } else if az >= 700 {
+            if z >= 0 { "+Z" } else { "-Z" }
+        } else {
+            "inclinado"
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Telemetry {
+    Rtc(DateTime, bool),
+    Power(PowerSample),
+    Imu(ImuData),
+}
+
+#[derive(Clone, Copy)]
+pub struct DashboardData {
+    pub rtc: Option<(DateTime, bool)>,
+    pub power: Option<PowerSample>,
+    pub imu: Option<ImuData>,
+    pub uptime_ms: u32,
+    pub heap_used: usize,
+    pub heap_total: usize,
+    pub tick: u32,
+}
+
+#[derive(Clone, Copy)]
+pub enum DashboardCommand {
+    On,
+    Off,
+    Toggle,
 }
 
 #[derive(Clone, Copy)]
@@ -110,9 +192,92 @@ pub enum DisplayCommand {
     Init,
     InitBist,
     Bars,
+    Demo,
+    Dashboard(DashboardData),
     Fill(u16),
+    SetOrientation(Orientation),
     ToggleVpg,
     DumpRegs,
+    Terminal(CommandLine, KbdState),
+}
+
+#[derive(Clone, Copy)]
+pub enum DisplayEvent {
+    Ready,
+}
+
+#[derive(Clone, Copy)]
+pub struct CommandLine {
+    pub buf: [u8; 64],
+    pub len: u8,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct KbdState {
+    pub shift: bool,
+    pub symbols: bool,
+}
+
+impl CommandLine {
+    pub const fn empty() -> Self {
+        Self {
+            buf: [0; 64],
+            len: 0,
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        let mut out = Self::empty();
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(out.buf.len());
+        out.buf[..n].copy_from_slice(&bytes[..n]);
+        out.len = n as u8;
+        out
+    }
+
+    pub fn push_char(&mut self, ch: char) -> bool {
+        let mut tmp = [0u8; 4];
+        let bytes = ch.encode_utf8(&mut tmp).as_bytes();
+        let idx = self.len as usize;
+        if idx + bytes.len() > self.buf.len() {
+            return false;
+        }
+        self.buf[idx..idx + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len() as u8;
+        true
+    }
+
+    pub fn pop_char(&mut self) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let mut n = self.len as usize - 1;
+        while n > 0 && (self.buf[n] & 0xC0) == 0x80 {
+            n -= 1;
+        }
+        self.len = n as u8;
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_str(&self) -> &str {
+        let n = (self.len as usize).min(self.buf.len());
+        core::str::from_utf8(&self.buf[..n]).unwrap_or("")
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum TerminalCommand {
+    Open,
+    Close,
+    Toggle,
 }
 
 pub enum Event {
@@ -132,4 +297,11 @@ pub enum Event {
     Power(PowerCommand),
     Touch(TouchCommand),
     Display(DisplayCommand),
+    Telemetry(Telemetry),
+    Dashboard(DashboardCommand),
+    DisplayEvent(DisplayEvent),
+    FastTick,
+    TouchFrame(TouchFrame),
+    Terminal(TerminalCommand),
+    RunCommand(CommandLine),
 }

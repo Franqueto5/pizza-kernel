@@ -10,7 +10,7 @@ impl Heartbeat {
     pub fn new(report_every: u32) -> Self {
         Self {
             report_every,
-            enabled: true,
+            enabled: false,
         }
     }
 }
@@ -25,7 +25,7 @@ impl Slice for Heartbeat {
             Event::BootComplete => {
                 console::info!(
                     "heartbeat",
-                    "Activa (pedira reporte de memoria cada {} ticks)",
+                    "Listo en silencio (usa 'hb' para activar, mem cada {} ticks)",
                     self.report_every
                 );
             }

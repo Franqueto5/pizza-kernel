@@ -15,8 +15,14 @@ static TICK_TIMER: Mutex<RefCell<Option<PeriodicTimer<'static, Blocking>>>> =
 
 static TICKS: AtomicU32 = AtomicU32::new(0);
 static TICK_PENDING: AtomicBool = AtomicBool::new(false);
+static FAST_TICK_PENDING: AtomicBool = AtomicBool::new(false);
+static SUB_TICKS: AtomicU32 = AtomicU32::new(0);
+static SUB_DIV: AtomicU32 = AtomicU32::new(1);
 
-pub fn init(timg0: TIMG0<'static>, period_ms: u64) {
+pub fn init(timg0: TIMG0<'static>, fast_period_ms: u64) {
+    let div = (1000 / fast_period_ms.max(1)).max(1) as u32;
+    SUB_DIV.store(div, Ordering::Relaxed);
+
     let timg0 = TimerGroup::new(timg0);
     let mut timer = PeriodicTimer::new(timg0.timer0);
 
@@ -24,7 +30,7 @@ pub fn init(timg0: TIMG0<'static>, period_ms: u64) {
         timer.set_interrupt_handler(on_tick);
         timer.clear_interrupt();
         timer
-            .start(Duration::from_millis(period_ms))
+            .start(Duration::from_millis(fast_period_ms))
             .expect("error al iniciar TIMG0");
         timer.listen();
 
@@ -40,6 +46,10 @@ pub fn take_tick() -> bool {
     TICK_PENDING.swap(false, Ordering::Acquire)
 }
 
+pub fn take_fast_tick() -> bool {
+    FAST_TICK_PENDING.swap(false, Ordering::Acquire)
+}
+
 #[handler]
 fn on_tick() {
     critical_section::with(|cs| {
@@ -47,6 +57,17 @@ fn on_tick() {
             timer.clear_interrupt();
         }
     });
+
+    FAST_TICK_PENDING.store(true, Ordering::Release);
+
+    let sub = SUB_TICKS.load(Ordering::Relaxed) + 1;
+    if sub >= SUB_DIV.load(Ordering::Relaxed) {
+        SUB_TICKS.store(0, Ordering::Relaxed);
+        TICKS.fetch_add(1, Ordering::Relaxed);
+        TICK_PENDING.store(true, Ordering::Release);
+    } else {
+        SUB_TICKS.store(sub, Ordering::Relaxed);
+    }
 
     TICKS.fetch_add(1, Ordering::Relaxed);
     TICK_PENDING.store(true, Ordering::Release);

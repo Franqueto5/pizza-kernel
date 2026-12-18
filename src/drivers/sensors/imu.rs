@@ -1,5 +1,5 @@
 use crate::drivers::i2c::{self, I2cError};
-use crate::kernel::{Event, EventBus, ImuCommand, Slice};
+use crate::kernel::{Event, EventBus, ImuCommand, Slice, ImuData, Telemetry};
 use crate::platform::console;
 
 const LSM6DS3_ADDR: u8 = 0x6A;
@@ -123,7 +123,7 @@ impl Slice for Imu {
         "imu"
     }
 
-    fn on_event(&mut self, event: &Event, _bus: &mut EventBus) {
+    fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::BootComplete => match init_sensor() {
                 Ok(()) => console::info!(
@@ -139,6 +139,19 @@ impl Slice for Imu {
                     self.live = !self.live;
                     let estado = if self.live { "ON (1 Hz)" } else { "OFF" };
                     console::info!("imu", "Lectura continua -> {}", estado);
+                }
+                ImuCommand::Sample => {
+                    if let Ok(s) = read_sample() {
+                        bus.emit(Event::Telemetry(Telemetry::Imu(ImuData {
+                            accel_mg: [
+                                s.accel_mg[0] as i16,
+                                s.accel_mg[1] as i16,
+                                s.accel_mg[2] as i16,
+                            ],
+                            gyro_mdps: s.gyro_mdps,
+                            temp_dc: s.temp_dc as i16,
+                        })));
+                    }
                 }
             },
             _ => {}

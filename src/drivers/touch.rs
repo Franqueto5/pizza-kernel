@@ -2,7 +2,7 @@ use esp_hal::gpio::{Input, InputConfig, InputPin, Pull};
 
 use crate::drivers::expander::{self, ExpPin};
 use crate::drivers::i2c::{self, Bus, I2cError};
-use crate::kernel::{Event, EventBus, Slice, TouchCommand};
+use crate::kernel::{Event, EventBus, Slice, TouchCommand, TouchFrame, TouchPoint};
 use crate::platform::{console, system};
 
 const GSL3670_ADDR: u8 = 0x40;
@@ -16,6 +16,8 @@ const PANEL_HEIGHT: u16 = 1280;
 const RAW_DRV_MAX: u32 = 26 * 64; // 1664 -> eje largo (1280 px)
 const RAW_SEN_MAX: u32 = 14 * 64; //  896 -> eje corto (800 px)
 const MAX_POINTS: usize = 3;
+const INVERT_X: bool = true;
+const INVERT_Y: bool = true;
 
 const FIRMWARE: &[u8] = include_bytes!("../../assets/gsl3670_fw.bin");
 
@@ -80,6 +82,9 @@ pub struct Touch {
     int_pin: Input<'static>,
     ready: bool,
     live: bool,
+    enabled: bool,
+    was_touching: bool,
+    last_log_ms: u64,
 }
 
 impl Touch {
@@ -88,10 +93,17 @@ impl Touch {
             int_pin: Input::new(int_pin, InputConfig::default().with_pull(Pull::Up)),
             ready: false,
             live: false,
+            enabled: true,
+            was_touching: false,
+            last_log_ms: 0,
         }
     }
 
     fn init_controller(&mut self) {
+        if self.ready {
+            console::info!("touch", "GSL3670 ya inicializado");
+            return;
+        }
         console::info!(
             "touch",
             "Iniciando GSL3670 (subiendo {} B de firmware por I2C0)...",
@@ -143,26 +155,19 @@ impl Touch {
         }
     }
 
-    fn log_points(&self) {
-        if !self.ready {
-            console::warn!("touch", "No inicializado (ejecuta 'touch init' primero)");
-            return;
-        }
-
+    fn read_frame(&self) -> Result<TouchFrame, I2cError> {
         // 4 bytes cabecera + 3 dedos * 4 bytes = 16 bytes (entra en RX_FIFO de 32 B)
         let mut buf = [0u8; 4 + MAX_POINTS * 4];
-        if let Err(e) = read_reg(REG_TOUCH_DATA, &mut buf) {
-            console::warn!("touch", "Error leyendo 0x80: {:?}", e);
-            return;
-        }
+        read_reg(REG_TOUCH_DATA, &mut buf)?;
+
+        let mut frame = TouchFrame {
+            count: 0,
+            points: [TouchPoint { id: 0, x: 0, y: 0 }; MAX_POINTS],
+        };
 
         let raw_count = buf[0];
-        let int_lvl = if self.int_pin.is_high() { "HIGH" } else { "LOW" };
         if raw_count == 0 || raw_count > 10 {
-            if !self.live {
-                console::info!("touch", "Sin toques (INT_TP={})", int_lvl);
-            }
-            return;
+            return Ok(frame);
         }
 
         let count = (raw_count as usize).min(MAX_POINTS);
@@ -172,22 +177,77 @@ impl Touch {
             let raw_x = u16::from_le_bytes([buf[base + 2], buf[base + 3] & 0x0F]);
             let id = buf[base + 3] >> 4;
 
-            let x = ((u32::from(raw_y) * u32::from(PANEL_WIDTH)) / RAW_SEN_MAX)
-                .min(u32::from(PANEL_WIDTH)) as u16;
-            let y = ((u32::from(raw_x) * u32::from(PANEL_HEIGHT)) / RAW_DRV_MAX)
-                .min(u32::from(PANEL_HEIGHT)) as u16;
+            let mut x = ((u32::from(raw_y) * u32::from(PANEL_WIDTH)) / RAW_SEN_MAX)
+                .min(u32::from(PANEL_WIDTH - 1)) as u16;
+            let mut y = ((u32::from(raw_x) * u32::from(PANEL_HEIGHT)) / RAW_DRV_MAX)
+                .min(u32::from(PANEL_HEIGHT - 1)) as u16;
+
+            if INVERT_X {
+                x = (PANEL_WIDTH - 1) - x;
+            }
+            if INVERT_Y {
+                y = (PANEL_HEIGHT - 1) - y;
+            }
+
+            frame.points[j] = TouchPoint { id, x, y };
+        }
+        frame.count = count as u8;
+        Ok(frame)
+    }
+
+    fn log_frame(&self, frame: &TouchFrame) {
+        let int_lvl = if self.int_pin.is_high() { "HIGH" } else { "LOW" };
+        if frame.count == 0 {
+            console::info!("touch", "Sin toques (INT_TP={})", int_lvl);
+            return;
+        }
+        for (j, p) in frame.points().iter().enumerate() {
             console::info!(
                 "touch",
-                "Dedo #{}/{} (id={}) -> ({:3}, {:4}) [raw=({}, {}), INT={}]",
+                "Dedo #{}/{} (id={}) -> ({:3}, {:4}) [INT={}]",
                 j + 1,
-                count,
-                id,
-                x,
-                y,
-                raw_x,
-                raw_y,
+                frame.count,
+                p.id,
+                p.x,
+                p.y,
                 int_lvl,
             );
+        }
+    }
+
+    fn log_points(&self) {
+        if !self.ready {
+            console::warn!("touch", "No inicializado (ejecuta 'touch init' primero)");
+            return;
+        }
+        if !self.enabled {
+            console::info!("touch", "Panel tactil bloqueado (pantalla en sleep)");
+            return;
+        }
+        match self.read_frame() {
+            Ok(frame) => self.log_frame(&frame),
+            Err(e) => console::warn!("touch", "Error leyendo 0x80: {:?}", e),
+        }
+    }
+
+    fn poll_fast(&mut self, bus: &mut EventBus) {
+        let Ok(frame) = self.read_frame() else {
+            return;
+        };
+
+        if frame.count > 0 {
+            self.was_touching = true;
+            if self.live {
+                let now = system::uptime_ms();
+                if now.saturating_sub(self.last_log_ms) >= 150 {
+                    self.last_log_ms = now;
+                    self.log_frame(&frame);
+                }
+            }
+            bus.emit(Event::TouchFrame(frame));
+        } else if self.was_touching {
+            self.was_touching = false;
+            bus.emit(Event::TouchFrame(frame)); // Release (count = 0)
         }
     }
 }
@@ -197,12 +257,12 @@ impl Slice for Touch {
         "touch"
     }
 
-    fn on_event(&mut self, event: &Event, _bus: &mut EventBus) {
+    fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::BootComplete => {
                 console::info!("touch", "Driver GSL3670 registrado (usa 'touch init' para cargar FW)");
             }
-            Event::Tick(_) if self.live => self.log_points(),
+            Event::FastTick if self.ready && self.enabled => self.poll_fast(bus),
             &Event::Touch(cmd) => match cmd {
                 TouchCommand::Init => self.init_controller(),
                 TouchCommand::Read => self.log_points(),
@@ -210,8 +270,23 @@ impl Slice for Touch {
                     self.live = !self.live;
                     console::info!(
                         "touch",
-                        "Lectura continua -> {}",
-                        if self.live { "ON (1 Hz)" } else { "OFF" }
+                        "Lectura reactiva -> {}",
+                        if self.live { "ON" } else { "OFF" }
+                    );
+                }
+                TouchCommand::SetEnabled(on) => {
+                    self.enabled = on;
+                    if !on && self.was_touching {
+                        self.was_touching = false;
+                        bus.emit(Event::TouchFrame(TouchFrame {
+                            count: 0,
+                            points: [TouchPoint { id: 0, x: 0, y: 0 }; MAX_POINTS],
+                        }));
+                    }
+                    console::info!(
+                        "touch",
+                        "Panel tactil -> {}",
+                        if on { "HABILITADO" } else { "BLOQUEADO" }
                     );
                 }
             },

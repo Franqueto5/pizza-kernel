@@ -4,7 +4,7 @@ use esp_hal::{
 };
 
 use crate::drivers::expander::{self, ExpPin};
-use crate::kernel::{Event, EventBus, PowerCommand, Slice};
+use crate::kernel::{Event, EventBus, PowerCommand, Slice, PowerSample, Telemetry};
 use crate::platform::{console, system};
 
 const CH_VBUS: u8 = 1;
@@ -222,6 +222,36 @@ impl Power {
         }
     }
 
+    fn read_sample(&self) -> Option<PowerSample> {
+        let usb_ok = self.vsys_pg.is_low();
+        let charging = self.charge_state.is_low();
+        let vbus_raw = read_adc1_avg(CH_VBUS)?;
+
+        let vbat_raw = match expander::set_output(ExpPin::EnReadVbat, true) {
+            Ok(()) => {
+                system::delay_ms(3);
+                let sample = read_adc1_avg(CH_VBAT);
+                let _ = expander::set_output(ExpPin::EnReadVbat, false);
+                sample?
+            }
+            Err(_) => return None,
+        };
+
+        let vbus_mv = raw_to_mv_div2(vbus_raw);
+        let vbat_mv = raw_to_mv_div2(vbat_raw);
+        Some(PowerSample {
+            vbus_mv,
+            vbat_mv,
+            bat_pct: if vbat_mv >= 2500 {
+                vbat_percent(vbat_mv)
+            } else {
+                0
+            },
+            usb_ok,
+            charging,
+        })
+    }
+
     fn log_status(&self) {
         let usb_ok = self.vsys_pg.is_low();
         let charging = self.charge_state.is_low();
@@ -283,10 +313,17 @@ impl Slice for Power {
         "power"
     }
 
-    fn on_event(&mut self, event: &Event, _bus: &mut EventBus) {
+    fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::BootComplete => self.log_status(),
-            &Event::Power(PowerCommand::Status) => self.log_status(),
+            &Event::Power(cmd) => match cmd {
+                PowerCommand::Status => self.log_status(),
+                PowerCommand::Sample => {
+                    if let Some(sample) = self.read_sample() {
+                        bus.emit(Event::Telemetry(Telemetry::Power(sample)));
+                    }
+                }
+            },
             _ => {}
         }
     }

@@ -1,0 +1,416 @@
+mod font;
+mod layout;
+
+pub mod dashboard;
+pub mod terminal;
+
+pub use layout::{Rect, draw_card};
+
+use core::fmt;
+
+/// Color RGB888 (24 bits). El MIPI-DSI Bridge del ESP32-P4 lee los bytes en orden [B, G, R].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+#[allow(dead_code)]
+impl Color {
+    pub const BLACK: Self = Self::rgb(0, 0, 0);
+    pub const WHITE: Self = Self::rgb(255, 255, 255);
+    pub const RED: Self = Self::rgb(230, 50, 50);
+    pub const GREEN: Self = Self::rgb(40, 200, 90);
+    pub const BLUE: Self = Self::rgb(50, 120, 245);
+    pub const YELLOW: Self = Self::rgb(250, 210, 40);
+    pub const CYAN: Self = Self::rgb(40, 210, 220);
+    pub const ORANGE: Self = Self::rgb(244, 140, 6);
+    pub const BG_DARK: Self = Self::rgb(18, 22, 30);
+    pub const PANEL: Self = Self::rgb(30, 36, 48);
+    pub const BORDER: Self = Self::rgb(65, 78, 102);
+
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    pub const fn from_rgb565(c: u16) -> Self {
+        let r5 = ((c >> 11) & 0x1F) as u8;
+        let g6 = ((c >> 5) & 0x3F) as u8;
+        let b5 = (c & 0x1F) as u8;
+        Self {
+            r: (r5 << 3) | (r5 >> 2),
+            g: (g6 << 2) | (g6 >> 4),
+            b: (b5 << 3) | (b5 >> 2),
+        }
+    }
+
+    #[inline]
+    pub const fn to_bgr(self) -> [u8; 3] {
+        [self.b, self.g, self.r]
+    }
+}
+
+/// Rotación lógica en sentido horario respecto al panel físico (800x1280).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Orientation {
+    Portrait0,
+    Landscape90,
+    Portrait180,
+    Landscape270,
+}
+
+#[allow(dead_code)]
+impl Orientation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Portrait0 => "0 deg Portrait",
+            Self::Landscape90 => "90 deg Landscape",
+            Self::Portrait180 => "180 deg Portrait",
+            Self::Landscape270 => "270 deg Landscape",
+        }
+    }
+    pub const fn logical_size(self, phys_w: i32, phys_h: i32) -> (i32, i32) {
+        match self {
+            Self::Portrait0 | Self::Portrait180 => (phys_w, phys_h),
+            Self::Landscape90 | Self::Landscape270 => (phys_h, phys_w),
+        }
+    }
+
+    /// Convierte coordenadas físicas del panel táctil `(px, py)` a coordenadas lógicas rotadas.
+    pub fn map_touch(self, px: u16, py: u16, phys_w: i32, phys_h: i32) -> (i32, i32) {
+        let px = (px as i32).clamp(0, phys_w - 1);
+        let py = (py as i32).clamp(0, phys_h - 1);
+        match self {
+            Self::Portrait0 => (px, py),
+            Self::Landscape90 => (py, phys_w - 1 - px),
+            Self::Portrait180 => (phys_w - 1 - px, phys_h - 1 - py),
+            Self::Landscape270 => (phys_h - 1 - py, px),
+        }
+    }
+}
+
+/// Lienzo 2D zero-alloc prestado sobre un framebuffer RGB888 en PSRAM, con rotación lógica.
+pub struct Canvas<'a> {
+    fb: &'a mut [u8],
+    phys_w: usize,
+    phys_h: usize,
+    orientation: Orientation,
+}
+
+#[allow(dead_code)]
+impl<'a> Canvas<'a> {
+    pub fn new(fb: &'a mut [u8], phys_w: usize, phys_h: usize, orientation: Orientation) -> Self {
+        Self {
+            fb,
+            phys_w,
+            phys_h,
+            orientation,
+        }
+    }
+
+    /// Ancho lógico visible según la orientación actual.
+    pub fn width(&self) -> usize {
+        match self.orientation {
+            Orientation::Portrait0 | Orientation::Portrait180 => self.phys_w,
+            Orientation::Landscape90 | Orientation::Landscape270 => self.phys_h,
+        }
+    }
+
+    /// Alto lógico visible según la orientación actual.
+    pub fn height(&self) -> usize {
+        match self.orientation {
+            Orientation::Portrait0 | Orientation::Portrait180 => self.phys_h,
+            Orientation::Landscape90 | Orientation::Landscape270 => self.phys_w,
+        }
+    }
+
+    /// Rectángulo raíz lógico `(0, 0, width, height)` para alimentar el motor de layout.
+    pub fn bounds(&self) -> Rect {
+        Rect::new(0, 0, self.width() as i32, self.height() as i32)
+    }
+
+    pub fn clear(&mut self, color: Color) {
+        let [b, g, r] = color.to_bgr();
+        let pat = [b, g, r, b, g, r, b, g, r, b, g, r];
+        for chunk in self.fb.chunks_exact_mut(12) {
+            chunk.copy_from_slice(&pat);
+        }
+    }
+
+    #[inline]
+    pub fn put_pixel(&mut self, x: i32, y: i32, color: Color) {
+        if x < 0 || y < 0 {
+            return;
+        }
+        let (lx, ly) = (x as usize, y as usize);
+        if lx >= self.width() || ly >= self.height() {
+            return;
+        }
+        let (px, py) = match self.orientation {
+            Orientation::Portrait0 => (lx, ly),
+            Orientation::Landscape90 => (self.phys_w - 1 - ly, lx),
+            Orientation::Portrait180 => (self.phys_w - 1 - lx, self.phys_h - 1 - ly),
+            Orientation::Landscape270 => (ly, self.phys_h - 1 - lx),
+        };
+        let off = (py * self.phys_w + px) * 3;
+        self.fb[off..off + 3].copy_from_slice(&color.to_bgr());
+    }
+
+    /// Rectángulo relleno con clipping lógico + proyección O(1) al rectángulo físico + escritura x4 px.
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x0 = x.max(0) as usize;
+        let y0 = y.max(0) as usize;
+        let x1 = x.saturating_add(w).min(self.width() as i32).max(0) as usize;
+        let y1 = y.saturating_add(h).min(self.height() as i32).max(0) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let (px0, px1, py0, py1) = match self.orientation {
+            Orientation::Portrait0 => (x0, x1, y0, y1),
+            Orientation::Landscape90 => (self.phys_w - y1, self.phys_w - y0, x0, x1),
+            Orientation::Portrait180 => (
+                self.phys_w - x1,
+                self.phys_w - x0,
+                self.phys_h - y1,
+                self.phys_h - y0,
+            ),
+            Orientation::Landscape270 => (y0, y1, self.phys_h - x1, self.phys_h - x0),
+        };
+
+        let [b, g, r] = color.to_bgr();
+        let pat4 = [b, g, r, b, g, r, b, g, r, b, g, r];
+        let pat1 = [b, g, r];
+        let row_stride = self.phys_w * 3;
+        for row in py0..py1 {
+            let slice = &mut self.fb[row * row_stride + px0 * 3..row * row_stride + px1 * 3];
+            let mut chunks = slice.chunks_exact_mut(12);
+            for c4 in &mut chunks {
+                c4.copy_from_slice(&pat4);
+            }
+            for c1 in chunks.into_remainder().chunks_exact_mut(3) {
+                c1.copy_from_slice(&pat1);
+            }
+        }
+    }
+
+    /// Marco rectangular de grosor `t` píxeles.
+    pub fn draw_rect(&mut self, x: i32, y: i32, w: i32, h: i32, t: i32, color: Color) {
+        if w <= 0 || h <= 0 || t <= 0 {
+            return;
+        }
+        self.fill_rect(x, y, w, t, color);                     // Arriba
+        self.fill_rect(x, y + h - t, w, t, color);             // Abajo
+        self.fill_rect(x, y + t, t, h - 2 * t, color);         // Izquierda
+        self.fill_rect(x + w - t, y + t, t, h - 2 * t, color); // Derecha
+    }
+
+    /// Línea entera con el algoritmo de Bresenham (sin punto flotante).
+    pub fn draw_line(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: Color) {
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+
+        loop {
+            self.put_pixel(x0, y0, color);
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    }
+
+    /// Círculo relleno trazando tramos horizontales por cada fila (entero puro).
+    pub fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, color: Color) {
+        if r <= 0 {
+            return;
+        }
+        let r2 = r * r;
+        for dy in -r..=r {
+            let mut dx = 0;
+            while (dx + 1) * (dx + 1) + dy * dy <= r2 {
+                dx += 1;
+            }
+            self.fill_rect(cx - dx, cy + dy, 2 * dx + 1, 1, color);
+        }
+    }
+
+        /// Dibuja un carácter 8x8 escalado por `scale`. Si `bg` es `Some`, limpia el fondo de la celda.
+    pub fn draw_char(
+        &mut self,
+        x: i32,
+        y: i32,
+        ch: char,
+        scale: i32,
+        fg: Color,
+        bg: Option<Color>,
+    ) {
+        if scale <= 0 {
+            return;
+        }
+        let rows = font::glyph(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            let py = y + (ry as i32) * scale;
+            for rx in 0..8 {
+                let px = x + (rx as i32) * scale;
+                if (bits & (0x80 >> rx)) != 0 {
+                    self.fill_rect(px, py, scale, scale, fg);
+                } else if let Some(bg_col) = bg {
+                    self.fill_rect(px, py, scale, scale, bg_col);
+                }
+            }
+        }
+    }
+
+    /// Dibuja texto con word-wrap y clipping dentro de `bounds` (respeta los márgenes del container).
+    pub fn draw_text_in(
+        &mut self,
+        bounds: Rect,
+        text: &str,
+        scale: i32,
+        fg: Color,
+        bg: Option<Color>,
+    ) {
+        let mut w = self.text_in(bounds, scale, fg, bg);
+        let _ = fmt::Write::write_str(&mut w, text);
+    }
+
+    /// Atajo que acota automáticamente el texto a los bordes visibles de la pantalla.
+    pub fn draw_text(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        scale: i32,
+        fg: Color,
+        bg: Option<Color>,
+    ) {
+        let bounds = Rect::new(
+            x,
+            y,
+            (self.width() as i32 - x).max(0),
+            (self.height() as i32 - y).max(0),
+        );
+        self.draw_text_in(bounds, text, scale, fg, bg);
+    }
+
+    /// Devuelve un escritor `core::fmt::Write` acotado al rectángulo `bounds` (con word-wrap + clip).
+    pub fn text_in<'b>(
+        &'b mut self,
+        bounds: Rect,
+        scale: i32,
+        fg: Color,
+        bg: Option<Color>,
+    ) -> TextWriter<'a, 'b> {
+        TextWriter {
+            canvas: self,
+            bounds,
+            x: bounds.x,
+            y: bounds.y,
+            scale: scale.max(1),
+            fg,
+            bg,
+        }
+    }
+
+    pub fn orientation(&self) -> Orientation {
+        self.orientation
+    }
+
+}
+
+pub struct TextWriter<'a, 'b> {
+    canvas: &'b mut Canvas<'a>,
+    bounds: Rect,
+    x: i32,
+    y: i32,
+    scale: i32,
+    fg: Color,
+    bg: Option<Color>,
+}
+
+impl TextWriter<'_, '_> {
+    fn newline(&mut self) {
+        self.x = self.bounds.x;
+        self.y += 10 * self.scale;
+    }
+
+    fn put_char_clipped(&mut self, ch: char) {
+        let step_x = 8 * self.scale;
+        let max_x = self.bounds.x + self.bounds.w;
+        let max_y = self.bounds.y + self.bounds.h;
+
+        if self.x + step_x > max_x {
+            self.newline();
+        }
+        if self.y + 8 * self.scale > max_y {
+            return;
+        }
+        self.canvas
+            .draw_char(self.x, self.y, ch, self.scale, self.fg, self.bg);
+        self.x += step_x;
+    }
+}
+
+impl fmt::Write for TextWriter<'_, '_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let step_x = 8 * self.scale;
+        let max_x = self.bounds.x + self.bounds.w;
+        if self.bounds.w < step_x || self.bounds.h < 8 * self.scale {
+            return Ok(());
+        }
+
+        let mut chars = s.chars().peekable();
+        while let Some(&ch) = chars.peek() {
+            if ch == '\n' {
+                chars.next();
+                self.newline();
+                continue;
+            }
+            if ch == ' ' {
+                chars.next();
+                // Evitar espacio colgando al comienzo de una línea recién envuelta
+                if self.x > self.bounds.x {
+                    if self.x + step_x <= max_x {
+                        self.put_char_clipped(' ');
+                    } else {
+                        self.newline();
+                    }
+                }
+                continue;
+            }
+
+            // Medir la siguiente palabra sin allocar (clone del iterador es O(1) en stack)
+            let word_chars = chars
+                .clone()
+                .take_while(|&c| c != ' ' && c != '\n')
+                .count() as i32;
+            let word_w = word_chars * step_x;
+
+            if self.x > self.bounds.x && self.x + word_w > max_x {
+                self.newline();
+            }
+
+            for _ in 0..word_chars {
+                if let Some(c) = chars.next() {
+                    self.put_char_clipped(c);
+                }
+            }
+        }
+        Ok(())
+    }
+}
