@@ -207,6 +207,36 @@ pub enum DisplayEvent {
 }
 
 #[derive(Clone, Copy)]
+pub enum SmpCommand {
+    Status,
+    Ping,
+    Bench,
+    Bg(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Core1Job {
+    BackgroundWork = 1,
+}
+
+impl Core1Job {
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            1 => Some(Self::BackgroundWork),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Core1Result {
+    pub job: Core1Job,
+    pub value: u32,
+    pub elapsed_us: u32,
+}
+
+#[derive(Clone, Copy)]
 pub struct CommandLine {
     pub buf: [u8; 64],
     pub len: u8,
@@ -304,4 +334,6 @@ pub enum Event {
     TouchFrame(TouchFrame),
     Terminal(TerminalCommand),
     RunCommand(CommandLine),
+    Smp(SmpCommand),
+    Core1Done(Core1Result),
 }

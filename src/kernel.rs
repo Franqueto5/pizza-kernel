@@ -3,16 +3,17 @@ pub mod event;
 
 pub use bus::{EventBus, Slice};
 pub use event::{
-    CommandLine, DashboardCommand, DashboardData, DateTime, DisplayCommand, DisplayEvent, Event, ExpanderCommand,
-    ExpanderEvent, I2cCommand, ImuCommand, ImuData, KbdState, LedAction, LedColor, Orientation,
-    PowerCommand, PowerSample, PsramCommand, RtcCommand, Telemetry, TerminalCommand, TouchCommand, TouchFrame, TouchPoint,
+    CommandLine, Core1Job, Core1Result, DashboardCommand, DashboardData, DateTime, DisplayCommand, DisplayEvent,
+    Event, ExpanderCommand, ExpanderEvent, I2cCommand, ImuCommand, ImuData, KbdState, LedAction, LedColor, Orientation,
+    PowerCommand, PowerSample, PsramCommand, RtcCommand, SmpCommand, Telemetry, TerminalCommand, TouchCommand,
+    TouchFrame, TouchPoint,
 };
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::drivers::gpio;
-use crate::platform::{console, system, timer};
+use crate::platform::{console, smp, system, timer};
 use crate::services::shell;
 
 pub struct Kernel {
@@ -66,6 +67,10 @@ impl Kernel {
 
             if gpio::take_power_button() {
                 self.bus.emit(Event::PowerButtonPressed);
+            }
+
+            if let Some(res) = smp::take_done() {
+                self.bus.emit(Event::Core1Done(res));
             }
 
             if !self.bus.is_empty() {

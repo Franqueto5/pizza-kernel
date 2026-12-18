@@ -25,6 +25,10 @@ pub fn uptime_ms() -> u64 {
     Instant::now().duration_since_epoch().as_millis()
 }
 
+pub fn uptime_us() -> u64 {
+    Instant::now().duration_since_epoch().as_micros()
+}
+
 pub fn wait_for_interrupt() {
     unsafe {
         core::arch::asm!("wfi");

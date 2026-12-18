@@ -1,6 +1,6 @@
 use crate::kernel::{
     DashboardCommand, DateTime, DisplayCommand, Event, EventBus, ExpanderCommand, I2cCommand, ImuCommand, LedAction,
-    LedColor, Orientation, PowerCommand, PsramCommand, RtcCommand, TerminalCommand, TouchCommand,
+    LedColor, Orientation, PowerCommand, PsramCommand, RtcCommand, SmpCommand, TerminalCommand, TouchCommand,
 };
 use crate::platform::{boot, console, system, timer};
 
@@ -14,7 +14,7 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "help" => {
             console::info!(
                 "shell",
-                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term"
+                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term | smp "
             );
         }
         "info" => {
@@ -163,6 +163,19 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
             Some("off") => bus.emit(Event::Terminal(TerminalCommand::Close)),
             None | Some("toggle") => bus.emit(Event::Terminal(TerminalCommand::Toggle)),
             _ => console::warn!("shell", "Uso: term [on|off|toggle]"),
+        },
+        "smp" | "cpu" => match parts.next() {
+            None | Some("status") => bus.emit(Event::Smp(SmpCommand::Status)),
+            Some("ping") => bus.emit(Event::Smp(SmpCommand::Ping)),
+            Some("bench") => bus.emit(Event::Smp(SmpCommand::Bench)),
+            Some("bg") => {
+                let millions = parts
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(100);
+                bus.emit(Event::Smp(SmpCommand::Bg(millions)));
+            }
+            _ => console::warn!("shell", "Uso: smp [status|ping|bench|bg [1..200]]"),
         },
         _ => {
             console::warn!(

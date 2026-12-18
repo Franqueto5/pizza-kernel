@@ -25,6 +25,7 @@ use platform::{
     system::System,
     timer,
     psram::PsramManager,
+    smp::{self, SmpMonitor},
 };
 use services::{
     dashboard::Dashboard,
@@ -33,6 +34,7 @@ use services::{
     shell::{self, Shell},
     terminal::Terminal,
 };
+use esp_hal::system::CpuControl;
 
 #[esp_hal::main]
 fn main() -> ! {
@@ -50,6 +52,8 @@ fn main() -> ! {
     console::info!("timer", "TIMG0 activo (tick rapido 25 ms / 1 Hz)");
 
     shell::init(sys.peripherals.USB_DEVICE);
+    let mut cpu_control = CpuControl::new(sys.peripherals.CPU_CTRL);
+    let _core1 = smp::start_core1(&mut cpu_control);
     gpio::init_power_button(sys.peripherals.IO_MUX, sys.peripherals.GPIO3);
     console::info!("shell", "Interrupcion RX de USB-Serial-JTAG activa");
 
@@ -89,5 +93,6 @@ fn main() -> ! {
     kernel.register(Dashboard::new());
     kernel.register(ScreenManager::new());
     kernel.register(Terminal::new());
+    kernel.register(SmpMonitor);
     kernel.run();
 }
