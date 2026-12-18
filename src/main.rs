@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod drivers;
+mod fs;
 mod gfx;
 mod kernel;
 mod platform;
@@ -14,6 +15,7 @@ use drivers::{
     expander::Expander,
     gpio::{self, PowerButton, RgbLed},
     i2c::I2cBus,
+    sd::SdCard,
     sensors::{Imu, Power, Rtc},
     touch::Touch,
 };
@@ -94,5 +96,15 @@ fn main() -> ! {
     kernel.register(ScreenManager::new());
     kernel.register(Terminal::new());
     kernel.register(SmpMonitor);
+    kernel.register(SdCard::new(
+        sys.peripherals.GPIO43,
+        sys.peripherals.GPIO44,
+        sys.peripherals.GPIO39,
+        sys.peripherals.GPIO40,
+        sys.peripherals.GPIO41,
+        sys.peripherals.GPIO42,
+        sys.peripherals.GPIO45,
+        sys.peripherals.GPIO46,
+    ));
     kernel.run();
 }

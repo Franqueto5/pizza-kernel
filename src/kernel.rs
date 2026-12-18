@@ -4,9 +4,9 @@ pub mod event;
 pub use bus::{EventBus, Slice};
 pub use event::{
     CommandLine, Core1Job, Core1Result, DashboardCommand, DashboardData, DateTime, DisplayCommand, DisplayEvent,
-    Event, ExpanderCommand, ExpanderEvent, I2cCommand, ImuCommand, ImuData, KbdState, LedAction, LedColor, Orientation,
-    PowerCommand, PowerSample, PsramCommand, RtcCommand, SmpCommand, Telemetry, TerminalCommand, TouchCommand,
-    TouchFrame, TouchPoint,
+    Event, ExpanderCommand, ExpanderEvent, I2cCommand, ImuCommand, ImuData, KbdState, FsCommand, FsDirKind, FsStr,
+    LedAction, LedColor, Orientation, PowerCommand, PowerSample, PsramCommand, RtcCommand, SdCommand, SmpCommand,
+    Telemetry, TerminalCommand, TouchCommand, TouchFrame, TouchPoint,
 };
 
 use alloc::boxed::Box;

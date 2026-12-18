@@ -112,6 +112,57 @@ pub enum TouchCommand {
 }
 
 #[derive(Clone, Copy)]
+pub enum SdCommand {
+    Init,
+    Info,
+    Dump(u32),
+    Format,
+}
+
+#[derive(Clone, Copy)]
+pub struct FsStr<const N: usize> {
+    pub buf: [u8; N],
+    pub len: u8,
+}
+
+impl<const N: usize> FsStr<N> {
+    pub fn from_str(s: &str) -> Self {
+        let mut buf = [0u8; N];
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(N);
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Self { buf, len: n as u8 }
+    }
+
+    pub fn as_str(&self) -> &str {
+        let n = (self.len as usize).min(N);
+        core::str::from_utf8(&self.buf[..n]).unwrap_or("")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsDirKind {
+    Bin,
+    Img,
+    Vid,
+    Cfg,
+    Logs,
+}
+
+#[derive(Clone, Copy)]
+pub enum FsCommand {
+    Ls(FsStr<32>),
+    Cat(FsStr<32>),
+    Write { path: FsStr<32>, text: FsStr<48> },
+    Rm(FsStr<32>),
+    Open { kind: FsDirKind, target: FsStr<32> },
+}
+
+#[derive(Clone, Copy)]
 pub struct PowerSample {
     pub vbus_mv: u32,
     pub vbat_mv: u32,
@@ -126,6 +177,7 @@ pub struct ImuData {
     pub gyro_mdps: [i32; 3],
     pub temp_dc: i16,
 }
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TouchPoint {
@@ -336,4 +388,6 @@ pub enum Event {
     RunCommand(CommandLine),
     Smp(SmpCommand),
     Core1Done(Core1Result),
+    Sd(SdCommand),
+    Fs(FsCommand),
 }

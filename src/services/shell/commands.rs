@@ -1,6 +1,7 @@
 use crate::kernel::{
-    DashboardCommand, DateTime, DisplayCommand, Event, EventBus, ExpanderCommand, I2cCommand, ImuCommand, LedAction,
-    LedColor, Orientation, PowerCommand, PsramCommand, RtcCommand, SmpCommand, TerminalCommand, TouchCommand,
+    DashboardCommand, DateTime, DisplayCommand, Event, EventBus, ExpanderCommand, FsCommand, FsDirKind, FsStr, I2cCommand,
+    ImuCommand, LedAction, LedColor, Orientation, PowerCommand, PsramCommand, RtcCommand, SdCommand, SmpCommand,
+    TerminalCommand, TouchCommand,
 };
 use crate::platform::{boot, console, system, timer};
 
@@ -14,7 +15,7 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "help" => {
             console::info!(
                 "shell",
-                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term | smp "
+                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term | smp | sd"
             );
         }
         "info" => {
@@ -176,6 +177,76 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
                 bus.emit(Event::Smp(SmpCommand::Bg(millions)));
             }
             _ => console::warn!("shell", "Uso: smp [status|ping|bench|bg [1..200]]"),
+        },
+        "sd" => match parts.next() {
+            Some("init") => bus.emit(Event::Sd(SdCommand::Init)),
+            None | Some("info") => bus.emit(Event::Sd(SdCommand::Info)),
+            Some("dump") => {
+                let lba = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                bus.emit(Event::Sd(SdCommand::Dump(lba)));
+            }
+            Some("format") => match parts.next() {
+                Some("confirm") => bus.emit(Event::Sd(SdCommand::Format)),
+                _ => console::warn!(
+                    "shell",
+                    "ATENCION: esto borrara toda la microSD. Ejecuta: sd format confirm"
+                ),
+            },
+            _ => console::warn!("shell", "Uso: sd <init|info|dump [lba]|format confirm>"),
+        },
+        "ls" => {
+            let arg = parts.next().unwrap_or("");
+            bus.emit(Event::Fs(FsCommand::Ls(FsStr::from_str(arg))));
+        }
+        "cat" => match parts.next() {
+            Some(path) => bus.emit(Event::Fs(FsCommand::Cat(FsStr::from_str(path)))),
+            None => console::warn!("shell", "Uso: cat /<cfg|logs>/<archivo>"),
+        },
+        "write" => {
+            let rest = line
+                .trim_start()
+                .strip_prefix("write")
+                .unwrap_or("")
+                .trim_start();
+            match rest.split_once(char::is_whitespace) {
+                Some((path, text)) => {
+                    let text = text.trim_start();
+                    if text.is_empty() {
+                        console::warn!("shell", "Uso: write /<carpeta>/<archivo> <texto>");
+                    } else {
+                        bus.emit(Event::Fs(FsCommand::Write {
+                            path: FsStr::from_str(path),
+                            text: FsStr::from_str(text),
+                        }));
+                    }
+                }
+                None => console::warn!("shell", "Uso: write /<carpeta>/<archivo> <texto>"),
+            }
+        }
+        "rm" => match parts.next() {
+            Some(path) => bus.emit(Event::Fs(FsCommand::Rm(FsStr::from_str(path)))),
+            None => console::warn!("shell", "Uso: rm /<carpeta>/<archivo>"),
+        },
+        "bin" => match parts.next() {
+            Some(target) => bus.emit(Event::Fs(FsCommand::Open {
+                kind: FsDirKind::Bin,
+                target: FsStr::from_str(target),
+            })),
+            None => console::warn!("shell", "Uso: bin <nombre>"),
+        },
+        "img" => match parts.next() {
+            Some(target) => bus.emit(Event::Fs(FsCommand::Open {
+                kind: FsDirKind::Img,
+                target: FsStr::from_str(target),
+            })),
+            None => console::warn!("shell", "Uso: img <nombre>"),
+        },
+        "vid" => match parts.next() {
+            Some(target) => bus.emit(Event::Fs(FsCommand::Open {
+                kind: FsDirKind::Vid,
+                target: FsStr::from_str(target),
+            })),
+            None => console::warn!("shell", "Uso: vid <nombre>"),
         },
         _ => {
             console::warn!(
