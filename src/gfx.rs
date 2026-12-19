@@ -331,6 +331,114 @@ impl<'a> Canvas<'a> {
         self.orientation
     }
 
+    /// Dibuja una imagen BGR888 escalada con aspect-fit y centrada (letterbox negro si sobra).
+    /// Recorre el framebuffer en orden físico `(py, px)` para maximizar localidad de caché PSRAM.
+    pub fn blit_bgr_fit(&mut self, src_bgr: &[u8], src_w: usize, src_h: usize) {
+        if src_w == 0
+            || src_h == 0
+            || src_bgr.len() < src_w.saturating_mul(src_h).saturating_mul(3)
+        {
+            return;
+        }
+        let cw = self.width();
+        let ch = self.height();
+        let (dst_w, dst_h) = if (cw as u64) * (src_h as u64) <= (ch as u64) * (src_w as u64) {
+            let h = ((cw as u64) * (src_h as u64) / (src_w as u64)).max(1) as usize;
+            (cw, h.min(ch))
+        } else {
+            let w = ((ch as u64) * (src_w as u64) / (src_h as u64)).max(1) as usize;
+            (w.min(cw), ch)
+        };
+        if dst_w < cw || dst_h < ch {
+            self.clear(Color::BLACK);
+        }
+
+        let x0 = (cw - dst_w) / 2;
+        let y0 = (ch - dst_h) / 2;
+        let x1 = x0 + dst_w;
+        let y1 = y0 + dst_h;
+
+        let (px0, px1, py0, py1) = match self.orientation {
+            Orientation::Portrait0 => (x0, x1, y0, y1),
+            Orientation::Landscape90 => (self.phys_w - y1, self.phys_w - y0, x0, x1),
+            Orientation::Portrait180 => (
+                self.phys_w - x1,
+                self.phys_w - x0,
+                self.phys_h - y1,
+                self.phys_h - y0,
+            ),
+            Orientation::Landscape270 => (y0, y1, self.phys_h - x1, self.phys_h - x0),
+        };
+
+        let step_x = (((src_w as u64) << 16) / (dst_w as u64)) as u32;
+        let step_y = (((src_h as u64) << 16) / (dst_h as u64)) as u32;
+        let src_stride = src_w * 3;
+        let dst_stride = self.phys_w * 3;
+
+        match self.orientation {
+            Orientation::Portrait0 => {
+                for py in py0..py1 {
+                    let sy = ((py - y0) as u64 * src_h as u64 / dst_h as u64) as usize;
+                    let srow = &src_bgr[sy * src_stride..(sy + 1) * src_stride];
+                    let drow = &mut self.fb[py * dst_stride + px0 * 3..py * dst_stride + px1 * 3];
+                    if dst_w == src_w {
+                        drow.copy_from_slice(srow);
+                    } else {
+                        let mut fx = 0u32;
+                        for px_out in drow.chunks_exact_mut(3) {
+                            let sx3 = ((fx >> 16) as usize) * 3;
+                            px_out.copy_from_slice(&srow[sx3..sx3 + 3]);
+                            fx = fx.wrapping_add(step_x);
+                        }
+                    }
+                }
+            }
+            Orientation::Portrait180 => {
+                let fx_start = ((dst_w - 1) as u32).wrapping_mul(step_x);
+                for py in py0..py1 {
+                    let ly = self.phys_h - 1 - py;
+                    let sy = ((ly - y0) as u64 * src_h as u64 / dst_h as u64) as usize;
+                    let srow = &src_bgr[sy * src_stride..(sy + 1) * src_stride];
+                    let drow = &mut self.fb[py * dst_stride + px0 * 3..py * dst_stride + px1 * 3];
+                    let mut fx = fx_start;
+                    for px_out in drow.chunks_exact_mut(3) {
+                        let sx3 = ((fx >> 16) as usize) * 3;
+                        px_out.copy_from_slice(&srow[sx3..sx3 + 3]);
+                        fx = fx.wrapping_sub(step_x);
+                    }
+                }
+            }
+            Orientation::Landscape90 => {
+                let fy_start = ((dst_h - 1) as u32).wrapping_mul(step_y);
+                for py in py0..py1 {
+                    let sx = ((py - x0) as u64 * src_w as u64 / dst_w as u64) as usize;
+                    let sx3 = sx * 3;
+                    let drow = &mut self.fb[py * dst_stride + px0 * 3..py * dst_stride + px1 * 3];
+                    let mut fy = fy_start;
+                    for px_out in drow.chunks_exact_mut(3) {
+                        let so = ((fy >> 16) as usize) * src_stride + sx3;
+                        px_out.copy_from_slice(&src_bgr[so..so + 3]);
+                        fy = fy.wrapping_sub(step_y);
+                    }
+                }
+            }
+            Orientation::Landscape270 => {
+                for py in py0..py1 {
+                    let lx = self.phys_h - 1 - py;
+                    let sx = ((lx - x0) as u64 * src_w as u64 / dst_w as u64) as usize;
+                    let sx3 = sx * 3;
+                    let drow = &mut self.fb[py * dst_stride + px0 * 3..py * dst_stride + px1 * 3];
+                    let mut fy = 0u32;
+                    for px_out in drow.chunks_exact_mut(3) {
+                        let so = ((fy >> 16) as usize) * src_stride + sx3;
+                        px_out.copy_from_slice(&src_bgr[so..so + 3]);
+                        fy = fy.wrapping_add(step_y);
+                    }
+                }
+            }
+        }
+    }
+
 }
 
 pub struct TextWriter<'a, 'b> {

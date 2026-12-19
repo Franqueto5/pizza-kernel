@@ -161,7 +161,10 @@ impl Slice for Terminal {
             },
             &Event::Display(cmd) => match cmd {
                 DisplayCommand::SetOrientation(orient) => self.orientation = orient,
-                DisplayCommand::Demo | DisplayCommand::Bars | DisplayCommand::Fill(_)
+                DisplayCommand::Demo
+                | DisplayCommand::Bars
+                | DisplayCommand::Fill(_)
+                | DisplayCommand::ShowImage { .. }
                     if self.active =>
                 {
                     self.active = false;

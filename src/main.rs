@@ -7,6 +7,7 @@ mod drivers;
 mod fs;
 mod gfx;
 mod kernel;
+mod media;
 mod net;
 mod platform;
 mod services;

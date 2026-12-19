@@ -10,6 +10,7 @@ use crate::kernel::{
     DashboardCommand, DashboardData, DisplayCommand, DisplayEvent, CommandLine, Event, EventBus, ExpanderCommand, ExpanderEvent, KbdState, Slice,
 };
 use crate::platform::{console, psram, system};
+use crate::media::{self, ImageInfo, MediaError};
 use crate::gfx::{self, Canvas, Color, Orientation, Rect, draw_card};
 use core::fmt::Write;
 pub const WIDTH: usize = 800;
@@ -250,6 +251,7 @@ enum ActiveView {
     Demo,
     Dashboard(DashboardData),
     Terminal(CommandLine, KbdState),
+    Image(ImageInfo),
 }
 
 pub struct Display {
@@ -564,11 +566,12 @@ impl Display {
             ActiveView::Dashboard(data) => self.redraw_dashboard(data),
             ActiveView::Demo | ActiveView::None => self.redraw_demo(),
             ActiveView::Terminal(input, kbd) => self.redraw_terminal(input, kbd),
+            ActiveView::Image(info) => self.redraw_image(info),
         }
     }
 
     fn redraw_dashboard(&mut self, data: DashboardData) {
-        if matches!(self.view, ActiveView::Terminal(_, _)) {
+        if matches!(self.view, ActiveView::Terminal(_, _) | ActiveView::Image(_)) {
             return;
         }
         self.view = ActiveView::Dashboard(data);
@@ -597,6 +600,67 @@ impl Display {
             gfx::terminal::render(&mut c, input.as_str(), &line_refs[..snap.len()], kbd);
         }
         commit_clean(dpi);
+    }
+
+    fn show_image(&mut self, raw_offset: usize, raw_len: usize) {
+        if !matches!(self.state, DisplayState::Active(_)) {
+            console::warn!("disp", "Pantalla no iniciada (usa 'disp init' o boton power)");
+            return;
+        }
+        let t0 = system::uptime_ms();
+        match media::decode_from_psram(raw_offset, raw_len) {
+            Ok(info) => {
+                console::info!(
+                    "media",
+                    "Decodificado {} {}x{} en {} ms",
+                    info.format,
+                    info.width,
+                    info.height,
+                    system::uptime_ms().saturating_sub(t0),
+                );
+                self.view = ActiveView::Image(info);
+                self.redraw_image(info);
+            }
+            Err(MediaError::Unsupported(msg)) => {
+                console::warn!("media", "Formato no soportado: {}", msg);
+            }
+            Err(MediaError::Corrupt(msg)) => {
+                console::warn!("media", "Imagen invalida/corrupta: {}", msg);
+            }
+            Err(MediaError::TooLarge) => {
+                console::warn!("media", "Imagen excede buffer PSRAM (max 8 MiB BGR)");
+            }
+            Err(MediaError::NoPsram) => {
+                console::warn!("media", "PSRAM no disponible para decodificar imagen");
+            }
+        }
+    }
+
+    fn redraw_image(&mut self, info: ImageInfo) {
+        let DisplayState::Active(dpi) = &mut self.state else {
+            return;
+        };
+        let px_bytes = (info.width as usize)
+            .saturating_mul(info.height as usize)
+            .saturating_mul(3);
+        let Some(src_bgr) = (unsafe { psram::slice_at(media::MEDIA_RGB_OFFSET, px_bytes) }) else {
+            console::warn!("disp", "PSRAM no disponible para superficie de imagen");
+            return;
+        };
+        let t0 = system::uptime_ms();
+        {
+            let mut c = Canvas::new(dpi.framebuffer_mut(), WIDTH, HEIGHT, self.orientation);
+            c.blit_bgr_fit(src_bgr, info.width as usize, info.height as usize);
+        }
+        commit_clean(dpi);
+        console::info!(
+            "disp",
+            "Imagen {}x{} ({}) + commit en {} ms",
+            info.width,
+            info.height,
+            self.orientation.as_str(),
+            system::uptime_ms().saturating_sub(t0),
+        );
     }
 
     fn redraw_demo(&mut self) {
@@ -713,10 +777,12 @@ impl Slice for Display {
                 DisplayCommand::Demo => self.redraw_demo(),
                 DisplayCommand::SetOrientation(orient) => self.set_orientation(orient),
                 DisplayCommand::Dashboard(data) => self.redraw_dashboard(data),
-                DisplayCommand::Terminal(input, kbd) => self.redraw_terminal(input, kbd),
+                DisplayCommand::Terminal(input, kbd) => self.redraw_terminal(input, kbd),                DisplayCommand::ShowImage { raw_offset, raw_len } => {
+                    self.show_image(raw_offset as usize, raw_len as usize);
+                }
             },
             &Event::Dashboard(DashboardCommand::On) => {
-                if matches!(self.view, ActiveView::Terminal(_, _)) {
+                if matches!(self.view, ActiveView::Terminal(_, _) | ActiveView::Image(_)) {
                     self.view = ActiveView::None;
                 }
             }

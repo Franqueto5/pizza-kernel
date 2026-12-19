@@ -418,7 +418,7 @@ impl Slice for SdCard {
         "sd"
     }
 
-    fn on_event(&mut self, event: &Event, _bus: &mut EventBus) {
+    fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::BootComplete => self.log_info(),
             &Event::Sd(cmd) => match cmd {
@@ -451,7 +451,7 @@ impl Slice for SdCard {
             },
             &Event::Fs(cmd) => {
                 let mut vol = self.vol.take();
-                crate::fs::vfs::handle_command(&mut vol, self, cmd);
+                crate::fs::vfs::handle_command(&mut vol, self, cmd, bus);
                 self.vol = vol;
             }
             _ => {}

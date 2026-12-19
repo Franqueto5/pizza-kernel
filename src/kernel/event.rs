@@ -292,6 +292,7 @@ pub enum DisplayCommand {
     ToggleVpg,
     DumpRegs,
     Terminal(CommandLine, KbdState),
+    ShowImage { raw_offset: u32, raw_len: u32 },
 }
 
 #[derive(Clone, Copy)]

@@ -4,8 +4,9 @@ use crate::fs::{
     DirKind, FsError, PERM_EXEC, PERM_PLAY_VID, PERM_READ, PERM_VIEW_IMG, PERM_WRITE,
     SYSTEM_DIRS, SystemDir, file_stem, same_stem, system_dir_by_kind, system_dir_by_name,
 };
-use crate::kernel::FsCommand;
-use crate::platform::{console, psram};
+use crate::kernel::{DisplayCommand, Event, EventBus, FsCommand};
+use crate::media;
+use crate::platform::{console, psram, system};
 
 fn find_dir_cluster<D: BlockDevice>(
     vol: &Fat32Volume,
@@ -184,6 +185,7 @@ pub fn handle_command<D: BlockDevice>(
     vol_slot: &mut Option<Fat32Volume>,
     dev: &mut D,
     cmd: FsCommand,
+    bus: &mut EventBus,
 ) {
     let Some(vol) = vol_slot.as_mut() else {
         console::warn!("fs", "microSD no montada (ejecuta 'sd init' primero)");
@@ -198,7 +200,7 @@ pub fn handle_command<D: BlockDevice>(
         FsCommand::Cat(path) => cmd_cat(vol, dev, path.as_str()),
         FsCommand::Write { path, text } => write_bytes_checked(vol, dev, path.as_str(), text.as_str().as_bytes()),
         FsCommand::Rm(path) => cmd_rm(vol, dev, path.as_str()),
-        FsCommand::Open { kind, target } => cmd_open(vol, dev, kind, target.as_str()),
+        FsCommand::Open { kind, target } => cmd_open(vol, dev, kind, target.as_str(), bus),
         FsCommand::SavePsram { path, offset, len } => {
             cmd_save_psram(vol, dev, path.as_str(), offset as usize, len as usize);
         }
@@ -463,7 +465,13 @@ fn cmd_rm<D: BlockDevice>(vol: &mut Fat32Volume, dev: &mut D, path: &str) {
     }
 }
 
-fn cmd_open<D: BlockDevice>(vol: &Fat32Volume, dev: &mut D, kind: DirKind, target: &str) {
+fn cmd_open<D: BlockDevice>(
+    vol: &Fat32Volume,
+    dev: &mut D,
+    kind: DirKind,
+    target: &str,
+    bus: &mut EventBus,
+) {
     let (required_perm, op, verb) = match kind {
         DirKind::Bin => (PERM_EXEC, "bin", "ejecutar binario"),
         DirKind::Img => (PERM_VIEW_IMG, "img", "abrir imagen"),
@@ -493,6 +501,53 @@ fn cmd_open<D: BlockDevice>(vol: &Fat32Volume, dev: &mut D, kind: DirKind, targe
         );
         return;
     }
+
+    if dir.kind == DirKind::Img {
+        let size = entry.size as usize;
+        if size == 0 || size > media::MEDIA_RAW_MAX {
+            console::warn!(
+                "fs",
+                "Imagen /{}/{} fuera de limite ({} B, max {} MiB)",
+                dir.name,
+                entry.name_str(),
+                size,
+                media::MEDIA_RAW_MAX / (1024 * 1024),
+            );
+            return;
+        }
+        let Some(raw_buf) = (unsafe { psram::slice_at(media::MEDIA_RAW_OFFSET, size) }) else {
+            console::warn!("fs", "PSRAM no disponible para cargar imagen");
+            return;
+        };
+        let t0 = system::uptime_ms();
+        match vol.read_file(dev, &entry, raw_buf) {
+            Ok(read_n) => {
+                console::info!(
+                    "fs",
+                    "[{}] /{}/{} ({} B, firma={}) cargado a PSRAM en {} ms -> Display",
+                    dir.badge(),
+                    dir.name,
+                    entry.name_str(),
+                    read_n,
+                    detect_magic(&hdr[..n]),
+                    system::uptime_ms().saturating_sub(t0),
+                );
+                bus.emit(Event::Display(DisplayCommand::ShowImage {
+                    raw_offset: media::MEDIA_RAW_OFFSET as u32,
+                    raw_len: read_n as u32,
+                }));
+            }
+            Err(e) => console::warn!(
+                "fs",
+                "Error leyendo /{}/{}: {:?}",
+                dir.name,
+                entry.name_str(),
+                e,
+            ),
+        }
+        return;
+    }
+
     console::info!(
         "fs",
         "[{}] /{}/{} ({} B, clus={}, firma={}) -> listo para {} (loader pendiente)",
