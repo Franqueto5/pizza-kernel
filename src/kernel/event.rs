@@ -59,6 +59,7 @@ pub enum ExpanderCommand {
     Backlight(bool),
     LcdPower(bool),
     LcdReset,
+    AmpPower(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -404,6 +405,17 @@ pub enum TerminalCommand {
     Toggle,
 }
 
+#[derive(Clone, Copy)]
+pub enum AudioCommand {
+    Init,
+    Status,
+    Volume(u8),
+    Mute(bool),
+    Amp(bool),
+    Beep { freq_hz: u16, duration_ms: u16 },
+    Test,
+}
+
 pub enum Event {
     BootComplete,
     Tick(u32),
@@ -436,4 +448,5 @@ pub enum Event {
     C6(C6Command),
     Wifi(WifiCommand),
     Net(NetCommand),
+    Audio(AudioCommand),
 }

@@ -1,0 +1,281 @@
+/// Slice `Audio`: I2S0 bare-metal (44.1 kHz 16-bit Philips, anillo AHB-GDMA) + códec ES8311 + NS4150B por EventBus.
+
+use esp_hal::peripherals::{DMA_CH0, GPIO30, GPIO31, GPIO32, GPIO33};
+
+use crate::drivers::{es8311, i2s0};
+use crate::kernel::{AudioCommand, Event, EventBus, ExpanderCommand, Slice};
+use crate::platform::{console, system};
+
+/// Cuarto de onda senoidal (0°..90° en 16 pasos, amplitud pico ±14000 para cero recorte en 2 W 8 Ω).
+const SIN_Q16: [i16; 17] = [
+    0, 1372, 2731, 4064, 5358, 6600, 7778, 8882, 9899, 10822, 11641, 12347, 12934, 13397, 13731,
+    13933, 14000,
+];
+
+/// Evalúa `14000 * sin(2π * phase / 2^32)` con interpolación lineal entera (sin floats ni heap).
+#[inline]
+fn sine_sample(phase: u32) -> i16 {
+    let quad = phase >> 30;
+    let mut u = ((phase >> 16) & 0x3FFF) as usize;
+    if (quad & 1) != 0 {
+        u = 16_384 - u;
+    }
+    let val = if u >= 16_384 {
+        i32::from(SIN_Q16[16])
+    } else {
+        let idx = u >> 10;
+        let frac = (u & 0x3FF) as i32;
+        let a = i32::from(SIN_Q16[idx]);
+        let b = i32::from(SIN_Q16[idx + 1]);
+        a + (((b - a) * frac) >> 10)
+    };
+    if quad >= 2 { -val as i16 } else { val as i16 }
+}
+
+pub struct Audio {
+    // Propiedad exclusiva de pines I2S0 y canal DMA_CH0 para evitar colisiones en compilación
+    _dma: DMA_CH0<'static>,
+    _mclk: GPIO33<'static>,
+    _sclk: GPIO32<'static>,
+    _lrck: GPIO31<'static>,
+    _sdin: GPIO30<'static>,
+    ready: bool,
+    volume: u8,
+    muted: bool,
+    amp_on: bool,
+    chip_id: [u8; 3],
+}
+
+impl Audio {
+    pub fn new(
+        dma: DMA_CH0<'static>,
+        mclk: GPIO33<'static>,
+        sclk: GPIO32<'static>,
+        lrck: GPIO31<'static>,
+        sdin: GPIO30<'static>,
+    ) -> Self {
+        Self {
+            _dma: dma,
+            _mclk: mclk,
+            _sclk: sclk,
+            _lrck: lrck,
+            _sdin: sdin,
+            ready: false,
+            volume: 70,
+            muted: false,
+            amp_on: false,
+            chip_id: [0; 3],
+        }
+    }
+
+    fn init(&mut self, bus: &mut EventBus) {
+        if self.ready {
+            console::warn!("audio", "Audio ya inicializado");
+            return;
+        }
+
+        // 1) Levantar I2S0 + anillo AHB-GDMA (deja MCLK/BCK/LRCK estables antes del ES8311)
+        if let Err(st) = i2s0::init(33, 32, 31, 30) {
+            console::warn!("audio", "Fallo al iniciar I2S0/AHB-GDMA (ST=0x{:08X})", st);
+            return;
+        }
+        system::delay_ms(5);
+
+        // 2) Configurar códec ES8311 por I2C1 (0x18)
+        match es8311::init_dac_256fs(self.volume) {
+            Ok(id) => {
+                self.chip_id = id;
+                if self.muted {
+                    let _ = es8311::set_mute(true);
+                }
+                self.ready = true;
+                // 3) Encender NS4150B por EventBus después de estabilizar DAC (anti-pop)
+                self.amp_on = !self.muted;
+                bus.emit(Event::Expander(ExpanderCommand::AmpPower(self.amp_on)));
+                console::info!(
+                    "audio",
+                    "ES8311 (ID={:02X}{:02X} rev={:02X}) + I2S0 {} Hz 16-bit listo | vol={}% mute={} amp={}",
+                    id[0],
+                    id[1],
+                    id[2],
+                    i2s0::SAMPLE_RATE,
+                    self.volume,
+                    self.muted,
+                    if self.amp_on { "ON" } else { "OFF" },
+                );
+            }
+            Err(e) => {
+                console::warn!("audio", "Fallo al iniciar ES8311 (I2C1 0x18): {:?}", e);
+            }
+        }
+    }
+
+    fn set_volume(&mut self, pct: u8) {
+        self.volume = pct.min(100);
+        if !self.ready {
+            console::info!(
+                "audio",
+                "Volumen preconfigurado -> {}% (falta 'audio init')",
+                self.volume
+            );
+            return;
+        }
+        match es8311::set_volume(self.volume) {
+            Ok(reg) => console::info!(
+                "audio",
+                "Volumen ES8311 -> {}% (REG32=0x{:02X})",
+                self.volume,
+                reg
+            ),
+            Err(e) => console::warn!("audio", "Error ajustando volumen ES8311: {:?}", e),
+        }
+    }
+
+    fn set_mute(&mut self, muted: bool, bus: &mut EventBus) {
+        self.muted = muted;
+        if !self.ready {
+            console::info!("audio", "Flag mute -> {} (falta 'audio init')", self.muted);
+            return;
+        }
+        if muted {
+            self.amp_on = false;
+            bus.emit(Event::Expander(ExpanderCommand::AmpPower(false)));
+            let _ = es8311::set_mute(true);
+            console::info!("audio", "Audio silenciado (mute=ON, NS4150B OFF)");
+        } else {
+            let _ = es8311::set_mute(false);
+            self.amp_on = true;
+            bus.emit(Event::Expander(ExpanderCommand::AmpPower(true)));
+            console::info!("audio", "Audio activo (mute=OFF, NS4150B ON)");
+        }
+    }
+
+    fn set_amp(&mut self, on: bool, bus: &mut EventBus) {
+        self.amp_on = on;
+        bus.emit(Event::Expander(ExpanderCommand::AmpPower(on)));
+    }
+
+    fn play_tone(&mut self, freq_hz: u16, duration_ms: u16) {
+        if !self.ready {
+            console::warn!("audio", "Audio no iniciado (ejecuta 'audio init' primero)");
+            return;
+        }
+        if self.muted {
+            console::info!("audio", "Tono omitido: audio en mute (usa 'audio unmute')");
+            return;
+        }
+
+        let freq = u32::from(freq_hz.clamp(80, 12_000));
+        let dur_ms = u32::from(duration_ms.clamp(20, 5_000));
+        let total_frames = (i2s0::SAMPLE_RATE * dur_ms) / 1000;
+        let fade_frames = ((i2s0::SAMPLE_RATE * 5) / 1000).min(total_frames / 2).max(1);
+        let phase_inc = ((u64::from(freq) << 32) / u64::from(i2s0::SAMPLE_RATE)) as u32;
+
+        let mut write_idx = i2s0::begin_stream();
+        let mut phase = 0u32;
+        let mut frame = 0u32;
+        let frames_per_slot = (i2s0::SLOT_BYTES / 4) as u32;
+
+        while frame < total_frames {
+            let ok = i2s0::write_slot_blocking(&mut write_idx, |buf| {
+                for i in 0..frames_per_slot {
+                    let s = if frame < total_frames {
+                        let mut v = i32::from(sine_sample(phase));
+                        if frame < fade_frames {
+                            v = (v * frame as i32) / fade_frames as i32;
+                        } else if frame >= total_frames - fade_frames {
+                            v = (v * (total_frames - 1 - frame) as i32) / fade_frames as i32;
+                        }
+                        phase = phase.wrapping_add(phase_inc);
+                        frame += 1;
+                        v as i16
+                    } else {
+                        0i16
+                    };
+                    let [lo, hi] = s.to_le_bytes();
+                    let o = (i as usize) * 4;
+                    buf[o] = lo;
+                    buf[o + 1] = hi;
+                    buf[o + 2] = lo;
+                    buf[o + 3] = hi;
+                }
+            });
+            if !ok {
+                console::warn!("audio", "Timeout esperando slot DMA I2S0");
+                return;
+            }
+        }
+        i2s0::finish_stream(&mut write_idx);
+    }
+
+    fn play_test_chime(&mut self) {
+        if !self.ready {
+            console::warn!("audio", "Audio no iniciado (ejecuta 'audio init' primero)");
+            return;
+        }
+        if self.muted {
+            console::info!("audio", "Test omitido: audio en mute (usa 'audio unmute')");
+            return;
+        }
+        console::info!("audio", "Reproduciendo acorde de prueba (C5-E5-G5)...");
+        self.play_tone(523, 130);
+        self.play_tone(659, 130);
+        self.play_tone(784, 220);
+    }
+
+    fn log_status(&self) {
+        let (eof, st, conf) = if self.ready {
+            i2s0::diag_summary()
+        } else {
+            (0, 0, 0)
+        };
+        console::info!(
+            "audio",
+            "Estado={} | ES8311 ID={:02X}{:02X} rev={:02X} | {} Hz 16b | vol={}% | mute={} | NS4150B={} | DMA EOF=0x{:08X} ST=0x{:08X} TX=0x{:08X}",
+            if self.ready { "ACTIVO" } else { "IDLE" },
+            self.chip_id[0],
+            self.chip_id[1],
+            self.chip_id[2],
+            i2s0::SAMPLE_RATE,
+            self.volume,
+            self.muted,
+            if self.amp_on { "ON" } else { "OFF" },
+            eof,
+            st,
+            conf,
+        );
+    }
+}
+
+impl Slice for Audio {
+    fn name(&self) -> &'static str {
+        "audio"
+    }
+
+    fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
+        match event {
+            Event::BootComplete => {
+                console::info!(
+                    "audio",
+                    "Driver Audio ES8311 + I2S0 bare-metal (GPIO33/32/31/30) registrado (usa 'audio init')"
+                );
+            }
+            &Event::Audio(cmd) => match cmd {
+                AudioCommand::Init => self.init(bus),
+                AudioCommand::Status => self.log_status(),
+                AudioCommand::Volume(v) => self.set_volume(v),
+                AudioCommand::Mute(m) => self.set_mute(m, bus),
+                AudioCommand::Amp(on) => self.set_amp(on, bus),
+                AudioCommand::Beep {
+                    freq_hz,
+                    duration_ms,
+                } => {
+                    console::info!("audio", "Beep {} Hz ({} ms)...", freq_hz, duration_ms);
+                    self.play_tone(freq_hz, duration_ms);
+                }
+                AudioCommand::Test => self.play_test_chime(),
+            },
+            _ => {}
+        }
+    }
+}

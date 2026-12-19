@@ -4,7 +4,7 @@ pub mod arbiter;
 
 pub use bus::{EventBus, Slice};
 pub use event::{
-    ArbiterCommand, CommandLine, Core1Job, Core1Result, C6Command, DashboardCommand, DashboardData, DateTime, DisplayCommand, DisplayEvent,
+    ArbiterCommand, AudioCommand, CommandLine, Core1Job, Core1Result, C6Command, DashboardCommand, DashboardData, DateTime, DisplayCommand, DisplayEvent,
     Event, ExpanderCommand, ExpanderEvent, I2cCommand, ImuCommand, ImuData, KbdState, FsCommand, FsDirKind, FsStr,
     LedAction, LedColor, NetCommand, Orientation, PowerCommand, PowerSample, PsramCommand, RtcCommand, SdCommand, SmpCommand,
     Telemetry, TerminalCommand, TouchCommand, TouchFrame, TouchPoint, WifiCommand,

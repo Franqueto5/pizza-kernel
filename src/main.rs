@@ -13,6 +13,7 @@ mod platform;
 mod services;
 
 use drivers::{
+    audio::Audio,
     c6::EspC6,
     display::Display,
     expander::Expander,
@@ -121,6 +122,13 @@ fn main() -> ! {
         sys.peripherals.GPIO13,
         sys.peripherals.GPIO47,
         sys.peripherals.GPIO48,
+    ));
+    kernel.register(Audio::new(
+        sys.peripherals.DMA_CH0,
+        sys.peripherals.GPIO33,
+        sys.peripherals.GPIO32,
+        sys.peripherals.GPIO31,
+        sys.peripherals.GPIO30,
     ));
     kernel.run();
 }

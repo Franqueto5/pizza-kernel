@@ -1,5 +1,5 @@
 use crate::kernel::{
-    ArbiterCommand, C6Command, DashboardCommand, DateTime, DisplayCommand, Event, EventBus, ExpanderCommand, FsCommand, FsDirKind, FsStr, I2cCommand,
+    ArbiterCommand, AudioCommand, C6Command, DashboardCommand, DateTime, DisplayCommand, Event, EventBus, ExpanderCommand, FsCommand, FsDirKind, FsStr, I2cCommand,
     ImuCommand, LedAction, LedColor, NetCommand, Orientation, PowerCommand, PsramCommand, RtcCommand, SdCommand, SmpCommand,
     TerminalCommand, TouchCommand, WifiCommand,
 };
@@ -15,7 +15,7 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "help" => {
             console::info!(
                 "shell",
-                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term | smp | sd | wifi | net | ping| dns | wget "
+                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term | smp | sd | wifi | net | ping| dns | wget | audio"
             );
         }
         "info" => {
@@ -319,6 +319,40 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
             _ => console::warn!(
                 "shell",
                 "Uso: wget <http://host[:puerto]/ruta> </bin|/img|/vid|/cfg|/logs>[/archivo]"
+            ),
+        },
+        "audio" => match parts.next() {
+            Some("init") => bus.emit(Event::Audio(AudioCommand::Init)),
+            None | Some("status") => bus.emit(Event::Audio(AudioCommand::Status)),
+            Some("vol") => match parts.next().and_then(|s| s.parse::<u8>().ok()) {
+                Some(v) => bus.emit(Event::Audio(AudioCommand::Volume(v))),
+                None => console::warn!("shell", "Uso: audio vol <0..100>"),
+            },
+            Some("mute") => bus.emit(Event::Audio(AudioCommand::Mute(true))),
+            Some("unmute") => bus.emit(Event::Audio(AudioCommand::Mute(false))),
+            Some("amp") => match parts.next() {
+                Some("on") => bus.emit(Event::Audio(AudioCommand::Amp(true))),
+                Some("off") => bus.emit(Event::Audio(AudioCommand::Amp(false))),
+                _ => console::warn!("shell", "Uso: audio amp <on|off>"),
+            },
+            Some("beep") => {
+                let freq_hz = parts
+                    .next()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(440);
+                let duration_ms = parts
+                    .next()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(250);
+                bus.emit(Event::Audio(AudioCommand::Beep {
+                    freq_hz,
+                    duration_ms,
+                }));
+            }
+            Some("test") => bus.emit(Event::Audio(AudioCommand::Test)),
+            _ => console::warn!(
+                "shell",
+                "Uso: audio <init|status|vol 0..100|mute|unmute|amp on|off|beep [hz] [ms]|test>"
             ),
         },
         _ => {

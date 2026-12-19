@@ -181,8 +181,18 @@ impl Expander {
             }
         }
     }
-}
 
+    fn set_amp_power(&self, on: bool) {
+        match set_output(ExpPin::EnPa, on) {
+            Ok(()) => console::info!(
+                "exp",
+                "Amplificador audio NS4150B (EN_PA) -> {}",
+                if on { "ON" } else { "OFF" }
+            ),
+            Err(e) => console::warn!("exp", "Error controlando NS4150B (EN_PA): {:?}", e),
+        }
+    }
+}
 impl Slice for Expander {
     fn name(&self) -> &'static str {
         "expander"
@@ -198,6 +208,7 @@ impl Slice for Expander {
                 ExpanderCommand::Backlight(on) => self.set_backlight(on),
                 ExpanderCommand::LcdPower(on) => self.set_lcd_power(on, bus),
                 ExpanderCommand::LcdReset => self.reset_lcd(bus),
+                ExpanderCommand::AmpPower(on) => self.set_amp_power(on),
             },
             _ => {}
         }
