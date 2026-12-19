@@ -6,12 +6,13 @@ const PART_START_LBA: u32 = 2048; // Alineado a 1 MiB (óptimo para flash SDXC)
 const RESERVED_SECTORS: u16 = 32;
 const NUM_FATS: u8 = 2;
 const ROOT_CLUSTER: u32 = 2;
-const README_CLUSTER: u32 = 8; // Clusters 3..=7 son /BIN, /IMG, /VID, /CFG, /LOGS
-const FIRST_FREE_CLUSTER: u32 = 9;
+const README_CLUSTER: u32 = 9; // Clusters 3..=8 son /BIN, /IMG, /VID, /CFG, /LOGS, /AUD
+const FIRST_FREE_CLUSTER: u32 = 10;
 const FAT_DATE_2026_01_01: u16 = ((2026 - 1980) << 9) | (1 << 5) | 1;
 
 const README_TEXT: &[u8] = b"pizza-kernel FAT32 volume\r\n\
 Typed directories (folder = file type & permissions):\r\n\
+  /aud  -> audio       (aud <name>)\r\n\
   /bin  -> executables (bin <name>)\r\n\
   /img  -> images      (img <name>)\r\n\
   /vid  -> videos      (vid <name>)\r\n\
@@ -154,7 +155,7 @@ pub fn format_fat32<D: BlockDevice>(dev: &mut D) -> Result<FormatReport, SdError
 
     // 5) Escribir sector 0 de FAT1 y FAT2 (clusters 0..=8 asignados)
     let mut fat0 = [0u8; 512];
-    let entries: [u32; 9] = [
+    let entries: [u32; 10] = [
         0x0FFF_FFF8, // Media F8
         0x0FFF_FFFF, // Clean shutdown
         0x0FFF_FFFF, // Cluster 2: / (Root)
@@ -163,7 +164,8 @@ pub fn format_fat32<D: BlockDevice>(dev: &mut D) -> Result<FormatReport, SdError
         0x0FFF_FFFF, // Cluster 5: /VID
         0x0FFF_FFFF, // Cluster 6: /CFG
         0x0FFF_FFFF, // Cluster 7: /LOGS
-        0x0FFF_FFFF, // Cluster 8: /CFG/README.TXT
+        0x0FFF_FFFF, // Cluster 8: /AUD
+        0x0FFF_FFFF, // Cluster 9: /CFG/README.TXT
     ];
     for (i, &val) in entries.iter().enumerate() {
         fat0[i * 4..i * 4 + 4].copy_from_slice(&val.to_le_bytes());
@@ -172,7 +174,7 @@ pub fn format_fat32<D: BlockDevice>(dev: &mut D) -> Result<FormatReport, SdError
     dev.write_block(fat2_lba, &fat0)?;
 
     // 6) Limpiar todos los sectores de los clusters 2..=8 (7 clusters iniciales)
-    dev.write_zero_blocks(data_lba, 7 * spc32)?;
+    dev.write_zero_blocks(data_lba, 8 * spc32)?;
 
     // 7) Directorio raíz (cluster 2): etiqueta de volumen + las 5 carpetas tipadas
     let mut root = [0u8; 512];
@@ -921,5 +923,64 @@ impl Fat32Volume {
         dev.write_block(sfn_lba, &sec)?;
 
         Ok(())
+    }
+
+    /// Crea un subdirectorio 8.3 (ej. `/AUD`) dentro de `parent_cluster` sin reformatear el volumen.
+    pub fn create_dir<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        parent_cluster: u32,
+        fat_name: &[u8; 11],
+    ) -> Result<u32, FsError> {
+        let new_clus = self.alloc_cluster(dev)?;
+
+        // 1) Inicializar entradas estándar '.' y '..' (en FAT32 '..' -> 0 si el padre es root)
+        let mut dir_sec = [0u8; 512];
+        let parent_dotdot = if parent_cluster == self.root_cluster {
+            0
+        } else {
+            parent_cluster
+        };
+        write_dir_entry(&mut dir_sec[0..32], b".          ", 0x10, new_clus, 0);
+        write_dir_entry(&mut dir_sec[32..64], b"..         ", 0x10, parent_dotdot, 0);
+        dev.write_block(self.cluster_lba(new_clus), &dir_sec)?;
+
+        // 2) Buscar un slot libre en `parent_cluster` (o extenderlo si estuviera lleno)
+        let mut clus = parent_cluster;
+        let mut last_clus = parent_cluster;
+        let mut sec = [0u8; 512];
+        let mut slot: Option<(u32, usize)> = None;
+
+        'search: while clus >= 2 && clus < FAT_EOC_MIN {
+            last_clus = clus;
+            let base = self.cluster_lba(clus);
+            for s in 0..self.spc {
+                let lba = base + s;
+                dev.read_block(lba, &mut sec)?;
+                for idx in 0..16 {
+                    let off = idx * 32;
+                    if sec[off] == 0x00 || sec[off] == 0xE5 {
+                        slot = Some((lba, off));
+                        break 'search;
+                    }
+                }
+            }
+            clus = self.read_fat(dev, clus)?;
+        }
+
+        let (lba, off) = match slot {
+            Some(s) => s,
+            None => {
+                let ext = self.alloc_cluster(dev)?;
+                self.write_fat(dev, last_clus, ext)?;
+                (self.cluster_lba(ext), 0)
+            }
+        };
+
+        dev.read_block(lba, &mut sec)?;
+        write_dir_entry(&mut sec[off..off + 32], fat_name, 0x10, new_clus, 0);
+        dev.write_block(lba, &sec)?;
+
+        Ok(new_clus)
     }
 }

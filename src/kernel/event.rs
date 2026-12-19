@@ -149,6 +149,7 @@ impl<const N: usize> FsStr<N> {
 pub enum FsDirKind {
     Bin,
     Img,
+    Aud,
     Vid,
     Cfg,
     Logs,
@@ -414,6 +415,8 @@ pub enum AudioCommand {
     Amp(bool),
     Beep { freq_hz: u16, duration_ms: u16 },
     Test,
+    PlayPsram { offset: u32, len: u32 },
+    Stop,
 }
 
 pub enum Event {

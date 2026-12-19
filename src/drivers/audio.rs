@@ -4,7 +4,8 @@ use esp_hal::peripherals::{DMA_CH0, GPIO30, GPIO31, GPIO32, GPIO33};
 
 use crate::drivers::{es8311, i2s0};
 use crate::kernel::{AudioCommand, Event, EventBus, ExpanderCommand, Slice};
-use crate::platform::{console, system};
+use crate::media::wav::{self, WavResampler};
+use crate::platform::{console, psram, system};
 
 /// Cuarto de onda senoidal (0°..90° en 16 pasos, amplitud pico ±14000 para cero recorte en 2 W 8 Ω).
 const SIN_Q16: [i16; 17] = [
@@ -32,6 +33,14 @@ fn sine_sample(phase: u32) -> i16 {
     if quad >= 2 { -val as i16 } else { val as i16 }
 }
 
+struct WavStream {
+    raw_offset: usize,
+    raw_len: usize,
+    resampler: WavResampler,
+    write_idx: usize,
+    tail_silence: u8,
+}
+
 pub struct Audio {
     // Propiedad exclusiva de pines I2S0 y canal DMA_CH0 para evitar colisiones en compilación
     _dma: DMA_CH0<'static>,
@@ -44,6 +53,7 @@ pub struct Audio {
     muted: bool,
     amp_on: bool,
     chip_id: [u8; 3],
+    stream: Option<WavStream>,
 }
 
 impl Audio {
@@ -65,6 +75,7 @@ impl Audio {
             muted: false,
             amp_on: false,
             chip_id: [0; 3],
+            stream: None,
         }
     }
 
@@ -138,6 +149,7 @@ impl Audio {
             return;
         }
         if muted {
+            i2s0::clear_ring_now();
             self.amp_on = false;
             bus.emit(Event::Expander(ExpanderCommand::AmpPower(false)));
             let _ = es8311::set_mute(true);
@@ -164,6 +176,7 @@ impl Audio {
             console::info!("audio", "Tono omitido: audio en mute (usa 'audio unmute')");
             return;
         }
+        self.stop_stream(true);
 
         let freq = u32::from(freq_hz.clamp(80, 12_000));
         let dur_ms = u32::from(duration_ms.clamp(20, 5_000));
@@ -223,6 +236,107 @@ impl Audio {
         self.play_tone(784, 220);
     }
 
+    fn play_psram(&mut self, offset: usize, len: usize, bus: &mut EventBus) {
+        if !self.ready {
+            self.init(bus);
+            if !self.ready {
+                return;
+            }
+        }
+        self.stop_stream(true);
+
+        let Some(raw) = (unsafe { psram::slice_at(offset, len) }) else {
+            console::warn!("audio", "Rango PSRAM invalido (off={}, len={})", offset, len);
+            return;
+        };
+
+        let info = match wav::parse(raw) {
+            Ok(i) => i,
+            Err(e) => {
+                console::warn!("audio", "Error decodificando WAV: {:?}", e);
+                return;
+            }
+        };
+
+        let resampler = WavResampler::new(info, i2s0::SAMPLE_RATE);
+        self.stream = Some(WavStream {
+            raw_offset: offset,
+            raw_len: len,
+            resampler,
+            write_idx: i2s0::begin_stream(),
+            tail_silence: i2s0::RING_SLOTS as u8,
+        });
+
+        console::info!(
+            "audio",
+            "Reproduciendo WAV: {} Hz {}ch {}b ({} ms) -> {} Hz stereo | mute={}",
+            info.sample_rate,
+            info.channels,
+            info.bits_per_sample,
+            info.duration_ms,
+            i2s0::SAMPLE_RATE,
+            self.muted,
+        );
+
+        // Pre-llenar el anillo DMA (~81 ms) antes del primer FastTick
+        self.pump_stream();
+    }
+
+    fn stop_stream(&mut self, quiet: bool) {
+        if self.stream.take().is_some() {
+            if self.ready {
+                i2s0::clear_ring_now();
+            }
+            if !quiet {
+                console::info!("audio", "Reproduccion detenida");
+            }
+        } else if !quiet {
+            console::info!("audio", "No hay reproduccion activa");
+        }
+    }
+
+    fn pump_stream(&mut self) {
+        if !self.ready {
+            return;
+        }
+        let Some(st) = self.stream.as_mut() else {
+            return;
+        };
+        let Some(raw) = (unsafe { psram::slice_at(st.raw_offset, st.raw_len) }) else {
+            self.stream = None;
+            return;
+        };
+
+        let muted = self.muted;
+        let mut write_idx = st.write_idx;
+        let mut finished = false;
+
+        while i2s0::try_write_slot(&mut write_idx, |buf| {
+            if !st.resampler.is_finished() {
+                st.resampler.fill_stereo_i16(raw, buf);
+                if muted {
+                    buf.fill(0);
+                }
+            } else {
+                buf.fill(0);
+                st.tail_silence = st.tail_silence.saturating_sub(1);
+                if st.tail_silence == 0 {
+                    finished = true;
+                }
+            }
+        }) {
+            if finished {
+                break;
+            }
+        }
+
+        st.write_idx = write_idx;
+        if finished {
+            self.stream = None;
+            console::info!("audio", "Reproduccion WAV finalizada");
+        }
+    }
+
     fn log_status(&self) {
         let (eof, st, conf) = if self.ready {
             i2s0::diag_summary()
@@ -244,15 +358,25 @@ impl Audio {
             st,
             conf,
         );
+        if let Some(s) = &self.stream {
+            console::info!(
+                "audio",
+                "Stream WAV: {}/{} ms ({} Hz {}ch {}b)",
+                s.resampler.progress_ms(),
+                s.resampler.info.duration_ms,
+                s.resampler.info.sample_rate,
+                s.resampler.info.channels,
+                s.resampler.info.bits_per_sample,
+            );
+        }
     }
 }
-
 impl Slice for Audio {
     fn name(&self) -> &'static str {
         "audio"
     }
 
-    fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
+fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::BootComplete => {
                 console::info!(
@@ -260,6 +384,7 @@ impl Slice for Audio {
                     "Driver Audio ES8311 + I2S0 bare-metal (GPIO33/32/31/30) registrado (usa 'audio init')"
                 );
             }
+            Event::FastTick => self.pump_stream(),
             &Event::Audio(cmd) => match cmd {
                 AudioCommand::Init => self.init(bus),
                 AudioCommand::Status => self.log_status(),
@@ -274,6 +399,10 @@ impl Slice for Audio {
                     self.play_tone(freq_hz, duration_ms);
                 }
                 AudioCommand::Test => self.play_test_chime(),
+                AudioCommand::PlayPsram { offset, len } => {
+                    self.play_psram(offset as usize, len as usize, bus);
+                }
+                AudioCommand::Stop => self.stop_stream(false),
             },
             _ => {}
         }

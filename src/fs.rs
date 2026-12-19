@@ -10,6 +10,7 @@ pub const PERM_VIEW_IMG: u8 = 1 << 1;  // Ver imágenes (/img)
 pub const PERM_PLAY_VID: u8 = 1 << 2;  // Reproducir videos (/vid)
 pub const PERM_READ: u8 = 1 << 3;      // Leer texto/datos (/cfg, /logs)
 pub const PERM_WRITE: u8 = 1 << 4;     // Cargar/escribir archivos
+pub const PERM_PLAY_AUD: u8 = 1 << 5;  // Reproducir audio (/aud)
 
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
@@ -42,7 +43,7 @@ pub struct SystemDir {
     pub perms: u8,
 }
 
-pub const SYSTEM_DIRS: [SystemDir; 5] = [
+pub const SYSTEM_DIRS: [SystemDir; 6] = [
     SystemDir {
         kind: DirKind::Bin,
         name: "bin",
@@ -78,6 +79,13 @@ pub const SYSTEM_DIRS: [SystemDir; 5] = [
         initial_cluster: 7,
         perms: PERM_READ | PERM_WRITE,
     },
+    SystemDir {
+        kind: DirKind::Aud,
+        name: "aud",
+        fat_name: *b"AUD        ",
+        initial_cluster: 8,
+        perms: PERM_PLAY_AUD | PERM_WRITE,
+    },
 ];
 
 impl SystemDir {
@@ -92,6 +100,7 @@ impl SystemDir {
             DirKind::Vid => "VID ",
             DirKind::Cfg => "CFG ",
             DirKind::Logs => "LOG ",
+            DirKind::Aud => "AUD ",
         }
     }
 }

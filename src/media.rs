@@ -3,6 +3,7 @@
 
 pub mod bmp;
 pub mod jpeg;
+pub mod wav;
 
 use crate::platform::psram;
 

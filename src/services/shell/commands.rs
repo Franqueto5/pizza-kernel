@@ -15,7 +15,7 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "help" => {
             console::info!(
                 "shell",
-                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term | smp | sd | wifi | net | ping| dns | wget | audio"
+                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term | smp | sd | wifi | net | ping| dns | wget | audio | aud"
             );
         }
         "info" => {
@@ -241,6 +241,13 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
             })),
             None => console::warn!("shell", "Uso: img <nombre>"),
         },
+        "aud" => match parts.next() {
+            Some(target) => bus.emit(Event::Fs(FsCommand::Open {
+                kind: FsDirKind::Aud,
+                target: FsStr::from_str(target),
+            })),
+            None => console::warn!("shell", "Uso: aud <nombre>"),
+        },
         "vid" => match parts.next() {
             Some(target) => bus.emit(Event::Fs(FsCommand::Open {
                 kind: FsDirKind::Vid,
@@ -318,7 +325,7 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
             },
             _ => console::warn!(
                 "shell",
-                "Uso: wget <http://host[:puerto]/ruta> </bin|/img|/vid|/cfg|/logs>[/archivo]"
+                "Uso: wget <http://host[:puerto]/ruta> </bin|/img|/aud|/vid|/cfg|/logs>[/archivo]"
             ),
         },
         "audio" => match parts.next() {
@@ -350,6 +357,7 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
                 }));
             }
             Some("test") => bus.emit(Event::Audio(AudioCommand::Test)),
+            Some("stop") => bus.emit(Event::Audio(AudioCommand::Stop)),
             _ => console::warn!(
                 "shell",
                 "Uso: audio <init|status|vol 0..100|mute|unmute|amp on|off|beep [hz] [ms]|test>"

@@ -352,10 +352,10 @@ pub fn parse_wget_args(
 
     let dst_clean = dst.trim().trim_start_matches('/');
     let folder = dst_clean.split('/').next().unwrap_or("");
-    if !matches!(folder, "bin" | "img" | "vid" | "cfg" | "logs") {
-        return Err("Carpeta destino invalida (usa /bin /img /vid /cfg /logs)");
+    if !matches!(folder, "bin" | "img" | "aud" | "vid" | "cfg" | "logs") {
+        return Err("Carpeta destino invalida (usa /bin /img /aud /vid /cfg /logs)");
     }
-
+    
     let final_dst = if !dst_clean.contains('/') {
         // Solo carpeta (ej: "/img"): tomar basename de la URL
         let base = path_part

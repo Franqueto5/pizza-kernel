@@ -233,7 +233,7 @@ impl SdCard {
 
     fn try_mount(&mut self) {
         match Fat32Volume::mount(self) {
-            Ok(v) => {
+            Ok(mut v) => {
                 console::info!(
                     "fs",
                     "Volumen FAT32 '{}' montado (LBA {}, clusters {} KiB, {} clusters)",
@@ -242,6 +242,7 @@ impl SdCard {
                     (v.spc * 512) / 1024,
                     v.total_clusters,
                 );
+                crate::fs::vfs::ensure_system_dirs(&mut v, self);
                 self.vol = Some(v);
             }
             Err(e) => {

@@ -1,10 +1,10 @@
 use crate::drivers::sd::BlockDevice;
 use crate::fs::fat32::{DirEntry, Fat32Volume};
 use crate::fs::{
-    DirKind, FsError, PERM_EXEC, PERM_PLAY_VID, PERM_READ, PERM_VIEW_IMG, PERM_WRITE,
+    DirKind, FsError, PERM_EXEC, PERM_PLAY_AUD, PERM_PLAY_VID, PERM_READ, PERM_VIEW_IMG, PERM_WRITE,
     SYSTEM_DIRS, SystemDir, file_stem, same_stem, system_dir_by_kind, system_dir_by_name,
 };
-use crate::kernel::{DisplayCommand, Event, EventBus, FsCommand};
+use crate::kernel::{AudioCommand, DisplayCommand, Event, EventBus, FsCommand};
 use crate::media;
 use crate::platform::{console, psram, system};
 
@@ -23,6 +23,36 @@ fn find_dir_cluster<D: BlockDevice>(
         }
     })?;
     found.filter(|&c| c >= 2).ok_or(FsError::NotFound)
+}
+
+fn ensure_dir_cluster<D: BlockDevice>(
+    vol: &mut Fat32Volume,
+    dev: &mut D,
+    dir: &SystemDir,
+) -> Result<u32, FsError> {
+    match find_dir_cluster(vol, dev, dir) {
+        Ok(c) => Ok(c),
+        Err(FsError::NotFound) => {
+            let c = vol.create_dir(dev, vol.root_cluster, &dir.fat_name)?;
+            console::info!(
+                "fs",
+                "Carpeta tipada /{} creada automaticamente (clus={})",
+                dir.name,
+                c,
+            );
+            Ok(c)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Garantiza que todas las carpetas tipadas existan al montar una SD ya formateada.
+pub fn ensure_system_dirs<D: BlockDevice>(vol: &mut Fat32Volume, dev: &mut D) {
+    for dir in &SYSTEM_DIRS {
+        if let Err(e) = ensure_dir_cluster(vol, dev, dir) {
+            console::warn!("fs", "No se pudo asegurar /{}: {:?}", dir.name, e);
+        }
+    }
 }
 
 fn parse_target<'a>(
@@ -95,6 +125,8 @@ fn detect_magic(hdr: &[u8]) -> &'static str {
         "BMP"
     } else if hdr.len() >= 8 && &hdr[0..8] == b"\x89PNG\r\n\x1A\n" {
         "PNG"
+    } else if hdr.len() >= 12 && &hdr[0..4] == b"RIFF" && &hdr[8..12] == b"WAVE" {
+        "WAV"
     } else if hdr.len() >= 4 && &hdr[0..4] == b"RIFF" {
         "RIFF/AVI"
     } else if hdr.is_empty() {
@@ -156,6 +188,13 @@ fn validate_content_for_dir(kind: DirKind, data: &[u8]) -> Result<(), &'static s
                 Ok(())
             } else {
                 Err("solo se permite texto en /cfg y /logs")
+            }
+        }
+        DirKind::Aud => {
+            if media::wav::matches(data) {
+                Ok(())
+            } else {
+                Err("solo se permiten audios WAV PCM (RIFF/WAVE) en /aud")
             }
         }
     }
@@ -246,7 +285,7 @@ fn cmd_ls<D: BlockDevice>(vol: &Fat32Volume, dev: &mut D, target: &str) {
     let Some(dir) = system_dir_by_name(clean) else {
         console::warn!(
             "fs",
-            "Carpeta desconocida '{}' (usa: /bin /img /vid /cfg /logs)",
+            "Carpeta desconocida '{}' (usa: /bin /img /aud /vid /cfg /logs)",
             clean
         );
         return;
@@ -361,7 +400,7 @@ fn write_bytes_checked<D: BlockDevice>(vol: &mut Fat32Volume, dev: &mut D, path:
         return;
     }
 
-    let dir_clus = match find_dir_cluster(vol, dev, dir) {
+    let dir_clus = match ensure_dir_cluster(vol, dev, dir) {
         Ok(c) => c,
         Err(e) => {
             console::warn!("fs", "No se pudo abrir /{}: {:?}", dir.name, e);
@@ -477,6 +516,7 @@ fn cmd_open<D: BlockDevice>(
         DirKind::Img => (PERM_VIEW_IMG, "img", "abrir imagen"),
         DirKind::Vid => (PERM_PLAY_VID, "vid", "reproducir video"),
         DirKind::Cfg | DirKind::Logs => (PERM_READ, "open", "leer archivo"),
+        DirKind::Aud => (PERM_PLAY_AUD, "aud", "reproducir audio"),
     };
 
     let (dir, entry) = match resolve_typed(vol, dev, Some(kind), required_perm, target) {
@@ -535,6 +575,52 @@ fn cmd_open<D: BlockDevice>(
                 bus.emit(Event::Display(DisplayCommand::ShowImage {
                     raw_offset: media::MEDIA_RAW_OFFSET as u32,
                     raw_len: read_n as u32,
+                }));
+            }
+            Err(e) => console::warn!(
+                "fs",
+                "Error leyendo /{}/{}: {:?}",
+                dir.name,
+                entry.name_str(),
+                e,
+            ),
+        }
+        return;
+    }
+
+    if dir.kind == DirKind::Aud {
+        let size = entry.size as usize;
+        if size == 0 || size > media::MEDIA_RAW_MAX {
+            console::warn!(
+                "fs",
+                "Audio /{}/{} fuera de limite ({} B, max {} MiB)",
+                dir.name,
+                entry.name_str(),
+                size,
+                media::MEDIA_RAW_MAX / (1024 * 1024),
+            );
+            return;
+        }
+        let Some(raw_buf) = (unsafe { psram::slice_at(media::MEDIA_RAW_OFFSET, size) }) else {
+            console::warn!("fs", "PSRAM no disponible para cargar audio");
+            return;
+        };
+        let t0 = system::uptime_ms();
+        match vol.read_file(dev, &entry, raw_buf) {
+            Ok(read_n) => {
+                console::info!(
+                    "fs",
+                    "[{}] /{}/{} ({} B, firma={}) cargado a PSRAM en {} ms -> Audio",
+                    dir.badge(),
+                    dir.name,
+                    entry.name_str(),
+                    read_n,
+                    detect_magic(&hdr[..n]),
+                    system::uptime_ms().saturating_sub(t0),
+                );
+                bus.emit(Event::Audio(AudioCommand::PlayPsram {
+                    offset: media::MEDIA_RAW_OFFSET as u32,
+                    len: read_n as u32,
                 }));
             }
             Err(e) => console::warn!(

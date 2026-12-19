@@ -323,6 +323,41 @@ pub fn finish_stream(write_idx: &mut usize) {
     }
 }
 
+/// Intenta escribir un slot del anillo sin bloquear.
+/// Devuelve `false` si el anillo ya está lleno justo detrás del cursor activo del DMA.
+pub fn try_write_slot(
+    write_idx: &mut usize,
+    fill: impl FnOnce(&mut [u8; SLOT_BYTES]),
+) -> bool {
+    let target = *write_idx;
+    if target == active_dma_slot() {
+        return false;
+    }
+    unsafe {
+        let slot_ptr = (&raw mut BUFS) as *mut SlotBuf;
+        let arr = &mut (*slot_ptr.add(target)).0;
+        fill(arr);
+        Cache_WriteBack_Addr(CACHE_MAP_DATA, arr.as_mut_ptr() as u32, SLOT_BYTES as u32);
+    }
+    *write_idx = (target + 1) % RING_SLOTS;
+    true
+}
+
+/// Rellena inmediatamente los 8 slots con silencio (útil en `stop` o `mute` sin bloquear).
+pub fn clear_ring_now() {
+    unsafe {
+        let buf_base = (&raw mut BUFS) as *mut SlotBuf;
+        for i in 0..RING_SLOTS {
+            (*buf_base.add(i)).0.fill(0);
+        }
+        Cache_WriteBack_Addr(
+            CACHE_MAP_DATA,
+            buf_base as u32,
+            (RING_SLOTS * SLOT_BYTES) as u32,
+        );
+    }
+}
+
 pub fn diag_summary() -> (u32, u32, u32) {
     unsafe {
         (
