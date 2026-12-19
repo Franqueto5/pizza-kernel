@@ -7,9 +7,9 @@ use crate::drivers::c6_proto::{self, ApRecord};
 use crate::drivers::sdhost::{
     self, CMD_CHECK_CRC, CMD_RESP_EXPECT, CMD_SEND_INIT, CMD_WAIT_PRVDATA, SdHostError,
 };
-use crate::kernel::{C6Command, Event, EventBus, FsCommand, NetCommand, Slice, WifiCommand};
+use crate::kernel::{C6Command, Event, EventBus, FsCommand, FsStr, NetCommand, Slice, WifiCommand};
 use crate::platform::{console, system};
-use crate::net::{NetStack, TxQueue};
+use crate::net::{NetStack, TxQueue, WgetFsAction};
 
 const C6_SLOT: u8 = 1;
 const PIN_CLK: usize = 11;
@@ -73,6 +73,14 @@ pub struct C6Info {
     pub device_id: u16,
 }
 
+#[derive(Clone, Copy)]
+struct PendingWget {
+    host: FsStr<48>,
+    port: u16,
+    url_path: FsStr<128>,
+    dst_path: FsStr<96>,
+}
+
 pub struct EspC6 {
     boot: Output<'static>,
     chip_pu: Output<'static>,
@@ -86,6 +94,7 @@ pub struct EspC6 {
     sta_connected: bool,
     bg_divider: u8,
     net: NetStack,
+    pending_wget: Option<PendingWget>,
 }
 
 impl EspC6 {
@@ -120,6 +129,7 @@ impl EspC6 {
             sta_connected: false,
             bg_divider: 0,
             net: NetStack::new(),
+            pending_wget: None,
         }
     }
 
@@ -624,6 +634,24 @@ impl EspC6 {
                 offset: dl.offset,
                 len: dl.len,
             }));
+        }
+        if let Some(action) = self.net.take_wget_fs_action() {
+            match action {
+                WgetFsAction::Chunk {
+                    offset,
+                    len,
+                    is_final,
+                } => {
+                    bus.emit(Event::Fs(FsCommand::StreamChunk {
+                        offset,
+                        len,
+                        is_final,
+                    }));
+                }
+                WgetFsAction::Abort => {
+                    bus.emit(Event::Fs(FsCommand::StreamAbort));
+                }
+            }
         }
     }
 
@@ -1246,11 +1274,47 @@ impl Slice for EspC6 {
                     self.net.start_dns(host, system::uptime_ms(), &mut tx);
                     self.flush_tx(&tx);
                 }
-                NetCommand::Wget { host, port, url_path, dst_path } => {
-                    let mut tx = TxQueue::new();
-                    self.net.start_wget(host, port, url_path, dst_path, system::uptime_ms(), &mut tx);
-                    self.flush_tx(&tx);
-            }
+                NetCommand::Wget {
+                    host,
+                    port,
+                    url_path,
+                    dst_path,
+                } => {
+                    if !self.net.is_bound() {
+                        console::warn!("http", "Sin IP asignada (espera DHCP o ejecuta 'net dhcp')");
+                    } else if self.pending_wget.is_some() || self.net.has_active_transfer() {
+                        console::warn!("http", "Ya hay una descarga HTTP en curso");
+                    } else {
+                        // Pre-flight 1: validar ruta/SD/DuplicateStem antes de abrir TCP/DNS
+                        self.pending_wget = Some(PendingWget {
+                            host,
+                            port,
+                            url_path,
+                            dst_path,
+                        });
+                        bus.emit(Event::Fs(FsCommand::StreamBegin { path: dst_path }));
+                    }
+                }
+                NetCommand::StreamAck { ok } => {
+                    if let Some(p) = self.pending_wget.take() {
+                        if ok {
+                            let mut tx = TxQueue::new();
+                            self.net.start_wget(
+                                p.host,
+                                p.port,
+                                p.url_path,
+                                p.dst_path,
+                                system::uptime_ms(),
+                                &mut tx,
+                            );
+                            self.flush_tx(&tx);
+                        }
+                    } else {
+                        let mut tx = TxQueue::new();
+                        self.net.on_stream_ack(ok, system::uptime_ms(), &mut tx);
+                        self.flush_tx(&tx);
+                    }
+                }
             },
             _ => {}
         }

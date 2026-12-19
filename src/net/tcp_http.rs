@@ -9,9 +9,13 @@ use super::{ETH_HDR_LEN, IP_PROTO_TCP, TxQueue, checksum_acc, checksum_finish};
 /// Región de staging en PSRAM (8 MiB, offset 8 MiB — los framebuffers del LCD usan 0..6 MiB).
 pub const NET_DL_OFFSET: usize = 8 * 1024 * 1024;
 pub const NET_DL_MAX: usize = 8 * 1024 * 1024;
+/// Primer flush rápido (4 KiB = 8 sectores) para disparar Pre-flight 2 (magic bytes) al instante.
+pub const FIRST_FLUSH_THRESHOLD: usize = 4 * 1024;
+/// Flushes sucesivos en streaming (4 MiB = 128 clusters de 32 KiB).
+pub const NET_DL_FLUSH_THRESHOLD: usize = 4 * 1024 * 1024;
 
-const TCP_MSS: u16 = 1024;
-const TCP_WINDOW: u16 = 1024;
+pub const TCP_MSS: u16 = 1024;
+pub const TCP_WINDOW: u16 = 1024;
 
 pub const TCP_FIN: u8 = 0x01;
 pub const TCP_SYN: u8 = 0x02;
@@ -24,6 +28,12 @@ pub struct DownloadReady {
     pub path: FsStr<96>,
     pub offset: u32,
     pub len: u32,
+}
+
+#[derive(Clone, Copy)]
+pub enum WgetFsAction {
+    Chunk { offset: u32, len: u32, is_final: bool },
+    Abort,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,9 +62,13 @@ pub struct WgetSession {
     pub arp_sent: bool,
     hdr_buf: [u8; 1024],
     hdr_len: usize,
-    pub expected_len: Option<u32>,
-    pub body_len: usize,
-    last_progress_kib: usize,
+    pub expected_len: Option<u64>,
+    pub buf_len: usize,
+    pub total_len: u64,
+    pub first_flushed: bool,
+    pub waiting_fs: bool,
+    pub waiting_final: bool,
+    last_progress_kib: u64,
 }
 
 impl WgetSession {
@@ -87,7 +101,11 @@ impl WgetSession {
             hdr_buf: [0; 1024],
             hdr_len: 0,
             expected_len: None,
-            body_len: 0,
+            buf_len: 0,
+            total_len: 0,
+            first_flushed: false,
+            waiting_fs: false,
+            waiting_final: false,
             last_progress_kib: 0,
         }
     }
@@ -124,18 +142,13 @@ impl WgetSession {
                     return Err(());
                 }
                 if let Some(cl) = content_len {
-                    if (cl as usize) > NET_DL_MAX {
-                        console::warn!("http", "Archivo demasiado grande ({} B > 8 MiB PSRAM)", cl);
-                        return Err(());
-                    }
-                    console::info!("http", "HTTP 200 OK ({} B) -> descargando a PSRAM...", cl);
+                    console::info!("http", "HTTP 200 OK ({} B) -> descargando en streaming...", cl);
                 } else {
-                    console::info!("http", "HTTP 200 OK (tamano desconocido) -> descargando a PSRAM...");
+                    console::info!("http", "HTTP 200 OK (tamano desconocido) -> descargando en streaming...");
                 }
-                self.expected_len = content_len;
+                self.expected_len = content_len.map(u64::from);
                 self.state = TcpState::Body;
 
-                // Copiar el resto de bytes del cuerpo que llegaron pegados a los headers
                 let mut tail = [0u8; 1024];
                 let tail_in_hdr = self.hdr_len - split;
                 tail[..tail_in_hdr].copy_from_slice(&self.hdr_buf[split..self.hdr_len]);
@@ -146,7 +159,7 @@ impl WgetSession {
                     return Err(());
                 }
                 if let Some(exp) = self.expected_len {
-                    if self.body_len >= exp as usize {
+                    if self.total_len >= exp {
                         return Ok(true);
                     }
                 }
@@ -161,7 +174,7 @@ impl WgetSession {
             return Err(());
         }
         if let Some(exp) = self.expected_len {
-            if self.body_len >= exp as usize {
+            if self.total_len >= exp {
                 return Ok(true);
             }
         }
@@ -172,26 +185,24 @@ impl WgetSession {
         if data.is_empty() {
             return true;
         }
-        let max_total = self
-            .expected_len
-            .map(|n| (n as usize).min(NET_DL_MAX))
-            .unwrap_or(NET_DL_MAX);
-        let avail = max_total.saturating_sub(self.body_len);
-        let take = data.len().min(avail);
-        if take == 0 && !data.is_empty() && self.expected_len.is_none() {
-            console::warn!("http", "Descarga excede 8 MiB de staging en PSRAM");
-            return false;
-        }
+        let max_add = match self.expected_len {
+            Some(exp) => exp.saturating_sub(self.total_len) as usize,
+            None => data.len(),
+        };
+        let room = NET_DL_MAX.saturating_sub(self.buf_len);
+        let take = data.len().min(max_add).min(room);
         if take > 0 {
             let Some(buf) = (unsafe { psram::slice_at(NET_DL_OFFSET, NET_DL_MAX) }) else {
                 console::warn!("http", "PSRAM no disponible para staging");
                 return false;
             };
-            buf[self.body_len..self.body_len + take].copy_from_slice(&data[..take]);
-            self.body_len += take;
+            buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            self.total_len += take as u64;
 
-            let kib = self.body_len / 1024;
-            if kib >= self.last_progress_kib + 64 {
+            let kib = self.total_len / 1024;
+            let step = if kib >= 1024 { 512 } else { 64 };
+            if kib >= self.last_progress_kib + step {
                 self.last_progress_kib = kib;
                 if let Some(exp) = self.expected_len {
                     console::info!("http", "  progreso: {} KiB / {} KiB", kib, exp / 1024);
@@ -203,12 +214,17 @@ impl WgetSession {
         true
     }
 
-    pub fn into_ready(&self) -> DownloadReady {
-        DownloadReady {
-            path: self.dst_path,
-            offset: NET_DL_OFFSET as u32,
-            len: self.body_len as u32,
+    /// Indica si el buffer PSRAM alcanzó el umbral de flush hacia microSD.
+    pub fn needs_flush(&self) -> bool {
+        if self.waiting_fs || self.state != TcpState::Body {
+            return false;
         }
+        let threshold = if self.first_flushed {
+            NET_DL_FLUSH_THRESHOLD
+        } else {
+            FIRST_FLUSH_THRESHOLD
+        };
+        self.buf_len >= threshold
     }
 }
 
@@ -226,6 +242,7 @@ pub fn write_tcp_segment(
     seq: u32,
     ack: u32,
     flags: u8,
+    window: u16,
     payload: &[u8],
 ) -> bool {
     let with_mss = (flags & TCP_SYN) != 0;
@@ -259,7 +276,7 @@ pub fn write_tcp_segment(
     t[8..12].copy_from_slice(&ack.to_be_bytes());
     t[12] = ((tcp_hdr_len / 4) as u8) << 4;
     t[13] = flags;
-    t[14..16].copy_from_slice(&TCP_WINDOW.to_be_bytes());
+    t[14..16].copy_from_slice(&window.to_be_bytes());
     if with_mss {
         // Opción TCP MSS (kind=2, len=4, val=1024)
         t[20] = 2;
@@ -355,7 +372,7 @@ pub fn parse_wget_args(
     if !matches!(folder, "bin" | "img" | "aud" | "vid" | "cfg" | "logs") {
         return Err("Carpeta destino invalida (usa /bin /img /aud /vid /cfg /logs)");
     }
-    
+
     let final_dst = if !dst_clean.contains('/') {
         // Solo carpeta (ej: "/img"): tomar basename de la URL
         let base = path_part

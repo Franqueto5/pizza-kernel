@@ -163,6 +163,9 @@ pub enum FsCommand {
     Rm(FsStr<96>),
     Open { kind: FsDirKind, target: FsStr<96> },
     SavePsram { path: FsStr<96>, offset: u32, len: u32 },
+    StreamBegin { path: FsStr<96> },
+    StreamChunk { offset: u32, len: u32, is_final: bool },
+    StreamAbort,
 }
 
 #[derive(Clone, Copy)]
@@ -203,6 +206,7 @@ pub enum NetCommand {
         url_path: FsStr<128>,
         dst_path: FsStr<96>,
     },
+    StreamAck { ok: bool },
 }
 
 #[derive(Clone, Copy)]

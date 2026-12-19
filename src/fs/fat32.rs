@@ -720,14 +720,21 @@ impl Fat32Volume {
 
         while done < to_read && clus >= 2 && clus < FAT_EOC_MIN {
             let base = self.cluster_lba(clus);
-            for s in 0..self.spc {
-                if done >= to_read {
-                    break;
+            let mut s = 0u32;
+            while s < self.spc && done < to_read {
+                let rem = to_read - done;
+                if rem >= 512 {
+                    let secs = (rem / 512).min((self.spc - s) as usize);
+                    let bytes = secs * 512;
+                    dev.read_blocks(base + s, &mut out[done..done + bytes])?;
+                    done += bytes;
+                    s += secs as u32;
+                } else {
+                    dev.read_block(base + s, &mut sec)?;
+                    out[done..done + rem].copy_from_slice(&sec[..rem]);
+                    done += rem;
+                    s += 1;
                 }
-                dev.read_block(base + s, &mut sec)?;
-                let take = (to_read - done).min(512);
-                out[done..done + take].copy_from_slice(&sec[..take]);
-                done += take;
             }
             if done < to_read {
                 clus = self.read_fat(dev, clus)?;
@@ -841,15 +848,22 @@ impl Fat32Volume {
                     self.write_fat(dev, prev, clus)?;
                 }
                 let base = self.cluster_lba(clus);
-                for s in 0..self.spc {
-                    if offset >= data.len() {
-                        break;
+                let mut s = 0u32;
+                while s < self.spc && offset < data.len() {
+                    let rem = data.len() - offset;
+                    if rem >= 512 {
+                        let secs = (rem / 512).min((self.spc - s) as usize);
+                        let bytes = secs * 512;
+                        dev.write_blocks(base + s, &data[offset..offset + bytes])?;
+                        offset += bytes;
+                        s += secs as u32;
+                    } else {
+                        sec.fill(0);
+                        sec[..rem].copy_from_slice(&data[offset..offset + rem]);
+                        dev.write_block(base + s, &sec)?;
+                        offset += rem;
+                        s += 1;
                     }
-                    sec.fill(0);
-                    let take = (data.len() - offset).min(512);
-                    sec[..take].copy_from_slice(&data[offset..offset + take]);
-                    dev.write_block(base + s, &sec)?;
-                    offset += take;
                 }
                 prev = clus;
                 let _ = cluster_bytes;
@@ -982,5 +996,418 @@ impl Fat32Volume {
         dev.write_block(lba, &sec)?;
 
         Ok(new_clus)
+    }
+
+    /// Inserta únicamente las entradas de directorio (LFN + SFN) apuntando a una cadena ya escrita.
+    /// Devuelve `(sfn_lba, sfn_off)`.
+    fn insert_file_entry<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        dir_cluster: u32,
+        name: &str,
+        attr: u8,
+        first_cluster: u32,
+        size: u32,
+    ) -> Result<(u32, u16), FsError> {
+        let bytes = name.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 78
+            || bytes[0] == b'.'
+            || bytes[0] == b' '
+            || bytes[bytes.len() - 1] == b'.'
+            || bytes[bytes.len() - 1] == b' '
+            || bytes.iter().any(|&b| {
+                !(0x20..=0x7E).contains(&b)
+                    || matches!(b, b'/' | b'\\' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|')
+            })
+        {
+            return Err(FsError::InvalidName);
+        }
+
+        let (sfn, lfn_count) = if let Some(clean) = try_clean_sfn(name) {
+            (clean, 0usize)
+        } else {
+            let mut alias = make_alias_sfn(name, 1);
+            for t in 1..=9u8 {
+                let cand = make_alias_sfn(name, t);
+                if !self.sfn_exists(dev, dir_cluster, &cand)? {
+                    alias = cand;
+                    break;
+                }
+            }
+            (alias, (bytes.len() + 12) / 13)
+        };
+        let needed = lfn_count + 1;
+
+        let mut slots = [(0u32, 0u16); 7];
+        let mut run = 0usize;
+        let mut clus = dir_cluster;
+        let mut last_clus = dir_cluster;
+        let mut sec = [0u8; 512];
+
+        'search: while clus >= 2 && clus < FAT_EOC_MIN {
+            last_clus = clus;
+            let base = self.cluster_lba(clus);
+            for s in 0..self.spc {
+                let lba = base + s;
+                dev.read_block(lba, &mut sec)?;
+                for idx in 0..16 {
+                    let off = idx * 32;
+                    let b0 = sec[off];
+                    if b0 == 0x00 || b0 == 0xE5 {
+                        slots[run] = (lba, off as u16);
+                        run += 1;
+                        if run == needed {
+                            break 'search;
+                        }
+                    } else {
+                        run = 0;
+                    }
+                }
+            }
+            clus = self.read_fat(dev, clus)?;
+        }
+
+        if run < needed {
+            let new_clus = self.alloc_cluster(dev)?;
+            self.write_fat(dev, last_clus, new_clus)?;
+            let base = self.cluster_lba(new_clus);
+            for i in 0..needed {
+                slots[i] = (base, (i * 32) as u16);
+            }
+        }
+
+        let cksum = sfn_checksum(&sfn);
+        for i in 0..lfn_count {
+            let seq = (lfn_count - i) as u8;
+            let (lba, off) = slots[i];
+            dev.read_block(lba, &mut sec)?;
+            fill_lfn_entry(
+                &mut sec[off as usize..off as usize + 32],
+                seq,
+                i == 0,
+                cksum,
+                bytes,
+            );
+            dev.write_block(lba, &sec)?;
+        }
+
+        let (sfn_lba, sfn_off) = slots[lfn_count];
+        dev.read_block(sfn_lba, &mut sec)?;
+        write_dir_entry(
+            &mut sec[sfn_off as usize..sfn_off as usize + 32],
+            &sfn,
+            attr,
+            first_cluster,
+            size,
+        );
+        dev.write_block(sfn_lba, &sec)?;
+        Ok((sfn_lba, sfn_off))
+    }
+
+    /// Limpia archivos temporales `~PIZZADL.PRT` huérfanos de descargas interrumpidas.
+    pub fn cleanup_part_files<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        dir_cluster: u32,
+    ) -> Result<u32, FsError> {
+        let mut removed = 0u32;
+        let mut clus = dir_cluster;
+        let mut sec = [0u8; 512];
+
+        while clus >= 2 && clus < FAT_EOC_MIN {
+            let base = self.cluster_lba(clus);
+            for s in 0..self.spc {
+                let lba = base + s;
+                dev.read_block(lba, &mut sec)?;
+                let mut dirty = false;
+                for idx in 0..16 {
+                    let off = idx * 32;
+                    if sec[off] == 0x00 {
+                        if dirty {
+                            dev.write_block(lba, &sec)?;
+                        }
+                        return Ok(removed);
+                    }
+                    if sec[off] != 0xE5 && &sec[off..off + 11] == &PART_SFN {
+                        let clus_hi = u32::from(u16::from_le_bytes([sec[off + 20], sec[off + 21]]));
+                        let clus_lo = u32::from(u16::from_le_bytes([sec[off + 26], sec[off + 27]]));
+                        let start = (clus_hi << 16) | clus_lo;
+                        if start >= 2 {
+                            let _ = self.free_chain(dev, start);
+                        }
+                        sec[off] = 0xE5;
+                        dirty = true;
+                        removed += 1;
+                    }
+                }
+                if dirty {
+                    dev.write_block(lba, &sec)?;
+                }
+            }
+            clus = self.read_fat(dev, clus)?;
+        }
+        Ok(removed)
+    }
+}
+
+const PART_SFN: [u8; 11] = *b"~PIZZADLPRT";
+const ATTR_HIDDEN_ARCHIVE: u8 = 0x22;
+
+/// Lector secuencial en streaming sobre FAT32 (permite reproducir archivos mayores a la PSRAM).
+#[derive(Clone, Copy)]
+pub struct Fat32FileReader {
+    cur_cluster: u32,
+    pos: u32,
+    size: u32,
+    in_cluster_off: u32,
+}
+
+impl Fat32FileReader {
+    pub fn open(entry: &DirEntry) -> Self {
+        Self {
+            cur_cluster: entry.first_cluster,
+            pos: 0,
+            size: entry.size,
+            in_cluster_off: 0,
+        }
+    }
+
+    #[inline]
+    pub fn pos(&self) -> u32 {
+        self.pos
+    }
+
+    #[inline]
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    #[inline]
+    pub fn remaining(&self) -> u32 {
+        self.size.saturating_sub(self.pos)
+    }
+
+    /// Lee secuencialmente en `out` usando `read_blocks` (CMD18) cuando está alineado a 512 B.
+    pub fn read<D: BlockDevice>(
+        &mut self,
+        vol: &Fat32Volume,
+        dev: &mut D,
+        out: &mut [u8],
+    ) -> Result<usize, FsError> {
+        let to_read = out.len().min(self.remaining() as usize);
+        if to_read == 0 || self.cur_cluster < 2 || self.cur_cluster >= FAT_EOC_MIN {
+            return Ok(0);
+        }
+
+        let cluster_bytes = vol.spc * 512;
+        let mut done = 0usize;
+        let mut sec = [0u8; 512];
+
+        while done < to_read && self.cur_cluster >= 2 && self.cur_cluster < FAT_EOC_MIN {
+            if self.in_cluster_off >= cluster_bytes {
+                self.cur_cluster = vol.read_fat(dev, self.cur_cluster)?;
+                self.in_cluster_off = 0;
+                continue;
+            }
+
+            let base = vol.cluster_lba(self.cur_cluster);
+            let sec_idx = self.in_cluster_off / 512;
+            let sec_off = (self.in_cluster_off % 512) as usize;
+            let rem_file = to_read - done;
+            let rem_cluster = (cluster_bytes - self.in_cluster_off) as usize;
+
+            if sec_off == 0 && rem_file >= 512 {
+                let secs = (rem_file.min(rem_cluster)) / 512;
+                let bytes = secs * 512;
+                dev.read_blocks(base + sec_idx, &mut out[done..done + bytes])?;
+                done += bytes;
+                self.pos += bytes as u32;
+                self.in_cluster_off += bytes as u32;
+            } else {
+                dev.read_block(base + sec_idx, &mut sec)?;
+                let take = rem_file.min(512 - sec_off);
+                out[done..done + take].copy_from_slice(&sec[sec_off..sec_off + take]);
+                done += take;
+                self.pos += take as u32;
+                self.in_cluster_off += take as u32;
+            }
+        }
+
+        Ok(done)
+    }
+
+    /// Avanza `n` bytes sin leer datos de la SD (solo recorre la FAT al cruzar clusters).
+    pub fn skip<D: BlockDevice>(
+        &mut self,
+        vol: &Fat32Volume,
+        dev: &mut D,
+        n: u32,
+    ) -> Result<u32, FsError> {
+        let to_skip = n.min(self.remaining());
+        let cluster_bytes = vol.spc * 512;
+        let mut left = to_skip;
+
+        while left > 0 && self.cur_cluster >= 2 && self.cur_cluster < FAT_EOC_MIN {
+            let room = cluster_bytes.saturating_sub(self.in_cluster_off);
+            if left < room {
+                self.in_cluster_off += left;
+                self.pos += left;
+                left = 0;
+            } else {
+                left -= room;
+                self.pos += room;
+                self.cur_cluster = vol.read_fat(dev, self.cur_cluster)?;
+                self.in_cluster_off = 0;
+            }
+        }
+
+        Ok(to_skip - left)
+    }
+}
+
+/// Escritor incremental en streaming con archivo temporal oculto `~PIZZADL.PRT` y commit atómico.
+#[derive(Clone, Copy)]
+pub struct Fat32FileWriter {
+    dir_cluster: u32,
+    first_cluster: u32,
+    last_cluster: u32,
+    written: u32,
+    in_cluster_off: u32,
+    part_lba: u32,
+    part_off: u16,
+}
+
+impl Fat32FileWriter {
+    pub fn begin(dir_cluster: u32) -> Self {
+        Self {
+            dir_cluster,
+            first_cluster: 0,
+            last_cluster: 0,
+            written: 0,
+            in_cluster_off: 0,
+            part_lba: 0,
+            part_off: 0,
+        }
+    }
+
+    #[inline]
+    pub fn written(&self) -> u32 {
+        self.written
+    }
+
+    /// Agrega un bloque de bytes al temporal `.PRT` usando `write_blocks` (CMD25) en tramos alineados.
+    pub fn write_chunk<D: BlockDevice>(
+        &mut self,
+        vol: &mut Fat32Volume,
+        dev: &mut D,
+        data: &[u8],
+    ) -> Result<(), FsError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        let cluster_bytes = vol.spc * 512;
+        let mut offset = 0usize;
+        let mut sec = [0u8; 512];
+
+        while offset < data.len() {
+            if self.first_cluster == 0 {
+                let first = vol.alloc_cluster(dev)?;
+                let (lba, off) = vol.insert_file_entry(
+                    dev,
+                    self.dir_cluster,
+                    "~PIZZADL.PRT",
+                    ATTR_HIDDEN_ARCHIVE,
+                    first,
+                    0,
+                )?;
+                self.first_cluster = first;
+                self.last_cluster = first;
+                self.in_cluster_off = 0;
+                self.part_lba = lba;
+                self.part_off = off;
+            } else if self.in_cluster_off >= cluster_bytes {
+                let next = vol.alloc_cluster(dev)?;
+                vol.write_fat(dev, self.last_cluster, next)?;
+                self.last_cluster = next;
+                self.in_cluster_off = 0;
+            }
+
+            let base = vol.cluster_lba(self.last_cluster);
+            let sec_idx = self.in_cluster_off / 512;
+            let sec_off = (self.in_cluster_off % 512) as usize;
+            let rem_in = data.len() - offset;
+            let rem_cluster = (cluster_bytes - self.in_cluster_off) as usize;
+
+            if sec_off == 0 && rem_in >= 512 {
+                let secs = (rem_in.min(rem_cluster)) / 512;
+                let bytes = secs * 512;
+                dev.write_blocks(base + sec_idx, &data[offset..offset + bytes])?;
+                offset += bytes;
+                self.in_cluster_off += bytes as u32;
+                self.written += bytes as u32;
+            } else {
+                let take = rem_in.min(512 - sec_off);
+                if sec_off == 0 {
+                    sec.fill(0);
+                } else {
+                    dev.read_block(base + sec_idx, &mut sec)?;
+                }
+                sec[sec_off..sec_off + take].copy_from_slice(&data[offset..offset + take]);
+                dev.write_block(base + sec_idx, &sec)?;
+                offset += take;
+                self.in_cluster_off += take as u32;
+                self.written += take as u32;
+            }
+        }
+
+        // Actualizar tamaño del temporal en disco
+        if self.part_lba != 0 {
+            dev.read_block(self.part_lba, &mut sec)?;
+            let off = self.part_off as usize;
+            sec[off + 28..off + 32].copy_from_slice(&self.written.to_le_bytes());
+            dev.write_block(self.part_lba, &sec)?;
+        }
+
+        Ok(())
+    }
+
+    /// Commit atómico O(1): crea la entrada definitiva apuntando a los mismos clusters y borra `~PIZZADL.PRT`.
+    pub fn commit<D: BlockDevice>(
+        self,
+        vol: &mut Fat32Volume,
+        dev: &mut D,
+        final_name: &str,
+    ) -> Result<(), FsError> {
+        vol.insert_file_entry(
+            dev,
+            self.dir_cluster,
+            final_name,
+            0x20,
+            self.first_cluster,
+            self.written,
+        )?;
+        if self.part_lba != 0 {
+            let mut sec = [0u8; 512];
+            dev.read_block(self.part_lba, &mut sec)?;
+            sec[self.part_off as usize] = 0xE5;
+            dev.write_block(self.part_lba, &sec)?;
+        }
+        Ok(())
+    }
+
+    /// Aborta la escritura liberando todos los clusters reservados y borrando `~PIZZADL.PRT`.
+    pub fn abort<D: BlockDevice>(self, vol: &mut Fat32Volume, dev: &mut D) -> Result<(), FsError> {
+        if self.first_cluster >= 2 {
+            vol.free_chain(dev, self.first_cluster)?;
+        }
+        if self.part_lba != 0 {
+            let mut sec = [0u8; 512];
+            dev.read_block(self.part_lba, &mut sec)?;
+            sec[self.part_off as usize] = 0xE5;
+            dev.write_block(self.part_lba, &sec)?;
+        }
+        Ok(())
     }
 }

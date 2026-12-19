@@ -1,10 +1,12 @@
 use crate::drivers::sd::BlockDevice;
-use crate::fs::fat32::{DirEntry, Fat32Volume};
+use crate::fs::fat32::{DirEntry, Fat32FileWriter, Fat32Volume};
 use crate::fs::{
-    DirKind, FsError, PERM_EXEC, PERM_PLAY_AUD, PERM_PLAY_VID, PERM_READ, PERM_VIEW_IMG, PERM_WRITE,
-    SYSTEM_DIRS, SystemDir, file_stem, same_stem, system_dir_by_kind, system_dir_by_name,
+    DirKind, FsError, PERM_EXEC, PERM_PLAY_AUD, PERM_PLAY_VID, PERM_READ, PERM_VIEW_IMG,
+    PERM_WRITE, SYSTEM_DIRS, SystemDir, file_stem, same_stem, system_dir_by_kind,
+    system_dir_by_name,
 };
-use crate::kernel::{AudioCommand, DisplayCommand, Event, EventBus, FsCommand};
+use crate::kernel::arbiter::{self, Access, Owner, ResourceId};
+use crate::kernel::{AudioCommand, DisplayCommand, Event, EventBus, FsCommand, FsStr, NetCommand};
 use crate::media;
 use crate::platform::{console, psram, system};
 
@@ -49,8 +51,20 @@ fn ensure_dir_cluster<D: BlockDevice>(
 /// Garantiza que todas las carpetas tipadas existan al montar una SD ya formateada.
 pub fn ensure_system_dirs<D: BlockDevice>(vol: &mut Fat32Volume, dev: &mut D) {
     for dir in &SYSTEM_DIRS {
-        if let Err(e) = ensure_dir_cluster(vol, dev, dir) {
-            console::warn!("fs", "No se pudo asegurar /{}: {:?}", dir.name, e);
+        match ensure_dir_cluster(vol, dev, dir) {
+            Ok(clus) => {
+                if let Ok(n) = vol.cleanup_part_files(dev, clus) {
+                    if n > 0 {
+                        console::info!(
+                            "fs",
+                            "Limpiados {} archivos temporales .PRT en /{}",
+                            n,
+                            dir.name,
+                        );
+                    }
+                }
+            }
+            Err(e) => console::warn!("fs", "No se pudo asegurar /{}: {:?}", dir.name, e),
         }
     }
 }
@@ -220,14 +234,26 @@ fn log_fs_err(op: &str, target: &str, err: FsError) {
     }
 }
 
+pub struct ActiveStreamWrite {
+    dir: &'static SystemDir,
+    filename: FsStr<80>,
+    replace_existing: Option<DirEntry>,
+    writer: Fat32FileWriter,
+    magic_checked: bool,
+}
+
 pub fn handle_command<D: BlockDevice>(
     vol_slot: &mut Option<Fat32Volume>,
+    stream_slot: &mut Option<ActiveStreamWrite>,
     dev: &mut D,
     cmd: FsCommand,
     bus: &mut EventBus,
 ) {
     let Some(vol) = vol_slot.as_mut() else {
         console::warn!("fs", "microSD no montada (ejecuta 'sd init' primero)");
+        if matches!(cmd, FsCommand::StreamBegin { .. } | FsCommand::StreamChunk { .. }) {
+            bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
+        }
         return;
     };
 
@@ -237,12 +263,25 @@ pub fn handle_command<D: BlockDevice>(
             cmd_ls(vol, dev, target);
         }
         FsCommand::Cat(path) => cmd_cat(vol, dev, path.as_str()),
-        FsCommand::Write { path, text } => write_bytes_checked(vol, dev, path.as_str(), text.as_str().as_bytes()),
+        FsCommand::Write { path, text } => {
+            write_bytes_checked(vol, dev, path.as_str(), text.as_str().as_bytes())
+        }
         FsCommand::Rm(path) => cmd_rm(vol, dev, path.as_str()),
         FsCommand::Open { kind, target } => cmd_open(vol, dev, kind, target.as_str(), bus),
         FsCommand::SavePsram { path, offset, len } => {
             cmd_save_psram(vol, dev, path.as_str(), offset as usize, len as usize);
         }
+        FsCommand::StreamBegin { path } => {
+            cmd_stream_begin(vol, stream_slot, dev, path.as_str(), bus);
+        }
+        FsCommand::StreamChunk {
+            offset,
+            len,
+            is_final,
+        } => {
+            cmd_stream_chunk(vol, stream_slot, dev, offset as usize, len as usize, is_final, bus);
+        }
+        FsCommand::StreamAbort => cmd_stream_abort(vol, stream_slot, dev),
     }
 }
 
@@ -645,4 +684,201 @@ fn cmd_open<D: BlockDevice>(
         detect_magic(&hdr[..n]),
         verb,
     );
+}
+
+fn cmd_stream_begin<D: BlockDevice>(
+    vol: &mut Fat32Volume,
+    stream_slot: &mut Option<ActiveStreamWrite>,
+    dev: &mut D,
+    path: &str,
+    bus: &mut EventBus,
+) {
+    // Si había una escritura previa colgada, abortarla limpio
+    if let Some(prev) = stream_slot.take() {
+        let _ = prev.writer.abort(vol, dev);
+    }
+
+    // Pre-flight 1a: permiso global SD_WRITE en el Arbiter
+    if let Err(e) = arbiter::try_acquire(ResourceId::SdWrite, Owner::Core0Sd, Access::WriteExclusive)
+    {
+        console::warn!("fs", "StreamBegin rechazado (SD_WRITE bloqueado: {:?})", e);
+        bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
+        return;
+    }
+
+    // Pre-flight 1b: ruta, permisos de carpeta y nombre válido
+    let (dir, filename) = match parse_target(path, None) {
+        Ok(v) => v,
+        Err(e) => {
+            log_fs_err("stream", path, e);
+            bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
+            return;
+        }
+    };
+    if !dir.allows(PERM_WRITE) {
+        log_fs_err("stream", path, FsError::PermissionDenied);
+        bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
+        return;
+    }
+    if filename.len() > 78 || filename.starts_with('.') || file_stem(filename).is_empty() {
+        console::warn!("fs", "Nombre invalido '{}' (max 78 chars ASCII)", filename);
+        bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
+        return;
+    }
+
+    let dir_clus = match ensure_dir_cluster(vol, dev, dir) {
+        Ok(c) => c,
+        Err(e) => {
+            console::warn!("fs", "No se pudo abrir /{}: {:?}", dir.name, e);
+            bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
+            return;
+        }
+    };
+
+    // Pre-flight 1c: validar unicidad de stem ANTES de descargar nada
+    let mut existing_exact: Option<DirEntry> = None;
+    let mut conflict_name = [0u8; 80];
+    let mut conflict_len = 0usize;
+
+    if let Err(e) = vol.for_each_entry(dev, dir_clus, |e| {
+        if !e.is_dir() && same_stem(e.name_str(), filename) {
+            if e.name_str().eq_ignore_ascii_case(filename) {
+                existing_exact = Some(*e);
+            } else {
+                let bytes = e.name_str().as_bytes();
+                let n = bytes.len().min(conflict_name.len());
+                conflict_name[..n].copy_from_slice(&bytes[..n]);
+                conflict_len = n;
+            }
+        }
+        true
+    }) {
+        console::warn!("fs", "Error escaneando /{}: {:?}", dir.name, e);
+        bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
+        return;
+    }
+
+    if conflict_len > 0 {
+        let existing = core::str::from_utf8(&conflict_name[..conflict_len]).unwrap_or("?");
+        console::warn!(
+            "fs",
+            "Rechazado (DuplicateStem): /{}/{} ya usa el id '{}'",
+            dir.name,
+            existing,
+            file_stem(filename),
+        );
+        bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
+        return;
+    }
+
+    *stream_slot = Some(ActiveStreamWrite {
+        dir,
+        filename: FsStr::from_str(filename),
+        replace_existing: existing_exact,
+        writer: Fat32FileWriter::begin(dir_clus),
+        magic_checked: false,
+    });
+    bus.emit(Event::Net(NetCommand::StreamAck { ok: true }));
+}
+
+fn cmd_stream_chunk<D: BlockDevice>(
+    vol: &mut Fat32Volume,
+    stream_slot: &mut Option<ActiveStreamWrite>,
+    dev: &mut D,
+    offset: usize,
+    len: usize,
+    is_final: bool,
+    bus: &mut EventBus,
+) {
+    let Some(mut st) = stream_slot.take() else {
+        console::warn!("fs", "StreamChunk recibido sin StreamBegin activo");
+        bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
+        return;
+    };
+
+    let data: &[u8] = if len == 0 {
+        &[]
+    } else {
+        match unsafe { psram::slice_at(offset, len) } {
+            Some(b) => b,
+            None => {
+                console::warn!("fs", "StreamChunk: rango PSRAM invalido (off={}, len={})", offset, len);
+                let _ = st.writer.abort(vol, dev);
+                bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
+                return;
+            }
+        }
+    };
+
+    // Pre-flight 2: validar magic bytes en el primer bloque (0 bytes escritos aún en SD)
+    if !st.magic_checked {
+        if let Err(reason) = validate_content_for_dir(st.dir.kind, data) {
+            console::warn!(
+                "fs",
+                "Seguridad: descarga rechazada en /{} (firma='{}') — {}",
+                st.dir.name,
+                detect_magic(data),
+                reason,
+            );
+            let _ = st.writer.abort(vol, dev);
+            bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
+            return;
+        }
+        st.magic_checked = true;
+    }
+
+    if let Err(e) = st.writer.write_chunk(vol, dev, data) {
+        console::warn!("fs", "Error escribiendo chunk en /{}: {:?}", st.dir.name, e);
+        let _ = st.writer.abort(vol, dev);
+        bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
+        return;
+    }
+
+    if is_final {
+        let replaced = st.replace_existing.is_some();
+        if let Some(old) = st.replace_existing {
+            if let Err(e) = vol.delete_entry(dev, &old) {
+                console::warn!("fs", "Error reemplazando /{}/{}: {:?}", st.dir.name, old.name_str(), e);
+                let _ = st.writer.abort(vol, dev);
+                bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
+                return;
+            }
+        }
+        let total = st.writer.written();
+        let name = st.filename;
+        let dir = st.dir;
+        match st.writer.commit(vol, dev, name.as_str()) {
+            Ok(()) => {
+                console::info!(
+                    "fs",
+                    "{} [{}] /{}/{} ({} B, id='{}')",
+                    if replaced { "Actualizado" } else { "Creado" },
+                    dir.badge(),
+                    dir.name,
+                    name.as_str(),
+                    total,
+                    file_stem(name.as_str()),
+                );
+                bus.emit(Event::Net(NetCommand::StreamAck { ok: true }));
+            }
+            Err(e) => {
+                console::warn!("fs", "Error en commit /{}/{}: {:?}", dir.name, name.as_str(), e);
+                bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
+            }
+        }
+    } else {
+        *stream_slot = Some(st);
+        bus.emit(Event::Net(NetCommand::StreamAck { ok: true }));
+    }
+}
+
+fn cmd_stream_abort<D: BlockDevice>(
+    vol: &mut Fat32Volume,
+    stream_slot: &mut Option<ActiveStreamWrite>,
+    dev: &mut D,
+) {
+    if let Some(st) = stream_slot.take() {
+        let _ = st.writer.abort(vol, dev);
+        console::warn!("fs", "Descarga en curso abortada (temporal .PRT eliminado)");
+    }
 }

@@ -1,13 +1,15 @@
 mod dns;
 mod tcp_http;
 
-pub use tcp_http::{DownloadReady, parse_wget_args};
+pub use tcp_http::{DownloadReady, WgetFsAction, parse_wget_args};
 
 use crate::kernel::FsStr;
 use crate::platform::console;
 
 use dns::{DNS_PORT, DnsPendingWget, DnsSession};
-use tcp_http::{TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TcpState, WgetSession};
+use tcp_http::{
+    NET_DL_OFFSET, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TCP_WINDOW, TcpState, WgetSession,
+};
 
 pub const MAX_TX_FRAME: usize = 500;
 const MAX_TX_SLOTS: usize = 2;
@@ -153,6 +155,7 @@ pub struct NetStack {
     dns: Option<DnsSession>,
     wget: Option<WgetSession>,
     completed_dl: Option<DownloadReady>,
+    fs_action: Option<WgetFsAction>,
     ephemeral_seq: u16,
 }
 
@@ -172,6 +175,7 @@ impl NetStack {
             dns: None,
             wget: None,
             completed_dl: None,
+            fs_action: None,
             ephemeral_seq: 1,
         }
     }
@@ -197,6 +201,10 @@ impl NetStack {
         self.completed_dl.take()
     }
 
+    pub fn take_wget_fs_action(&mut self) -> Option<WgetFsAction> {
+        self.fs_action.take()
+    }
+
     pub fn on_link_up(&mut self, now_ms: u64, tx: &mut TxQueue) {
         self.link_up = true;
         if self.has_mac && matches!(self.dhcp, DhcpState::Down) {
@@ -212,6 +220,7 @@ impl NetStack {
         self.dns = None;
         self.wget = None;
         self.completed_dl = None;
+        self.fs_action = None;
     }
 
     pub fn start_dhcp(&mut self, now_ms: u64, tx: &mut TxQueue) {
@@ -1131,13 +1140,14 @@ impl NetStack {
         seq: u32,
         ack: u32,
         flags: u8,
+        window: u16,
         payload: &[u8],
     ) {
         let id = self.ip_id;
         self.ip_id = self.ip_id.wrapping_add(1);
         if tcp_http::write_tcp_segment(
             tx, self.mac, dst_mac, self.cfg.ip, dst_ip, id, src_port, dst_port, seq, ack, flags,
-            payload,
+            window, payload,
         ) {
             self.tx_frames = self.tx_frames.wrapping_add(1);
         }
@@ -1157,12 +1167,14 @@ impl NetStack {
                     w.last_tx_ms = now_ms;
                     w.last_rx_ms = now_ms;
                     self.send_tcp(
-                        tx, dst_mac, w.remote_ip, w.local_port, w.port, w.snd_una, 0, TCP_SYN, &[],
+                        tx, dst_mac, w.remote_ip, w.local_port, w.port, w.snd_una, 0, TCP_SYN,
+                        TCP_WINDOW, &[],
                     );
                     w.snd_nxt = w.snd_una.wrapping_add(1);
                 } else if !w.arp_sent || now_ms.saturating_sub(w.last_tx_ms) >= 1000 {
                     if w.arp_sent && now_ms.saturating_sub(w.start_ms) >= 3000 {
                         console::warn!("http", "Sin respuesta ARP de {}.{}.{}.{}", hop[0], hop[1], hop[2], hop[3]);
+                        self.fs_action = Some(WgetFsAction::Abort);
                         return;
                     }
                     self.send_arp(tx, 1, MAC_BROADCAST, [0; 6], hop);
@@ -1174,13 +1186,15 @@ impl NetStack {
                 if now_ms.saturating_sub(w.last_tx_ms) >= 1500 {
                     if w.retries >= 4 {
                         console::warn!("http", "TCP SYN timeout (servidor inalcanzable o puerto cerrado)");
+                        self.fs_action = Some(WgetFsAction::Abort);
                         return;
                     }
                     if let Some(dst_mac) = self.arp_lookup(hop) {
                         w.retries += 1;
                         w.last_tx_ms = now_ms;
                         self.send_tcp(
-                            tx, dst_mac, w.remote_ip, w.local_port, w.port, w.snd_una, 0, TCP_SYN, &[],
+                            tx, dst_mac, w.remote_ip, w.local_port, w.port, w.snd_una, 0, TCP_SYN,
+                            TCP_WINDOW, &[],
                         );
                     }
                 }
@@ -1189,6 +1203,7 @@ impl NetStack {
                 if w.snd_una != w.snd_nxt && now_ms.saturating_sub(w.last_tx_ms) >= 1500 {
                     if w.retries >= 3 {
                         console::warn!("http", "Timeout enviando peticion HTTP GET");
+                        self.fs_action = Some(WgetFsAction::Abort);
                         return;
                     }
                     if let Some(dst_mac) = self.arp_lookup(hop) {
@@ -1198,23 +1213,42 @@ impl NetStack {
                         w.last_tx_ms = now_ms;
                         self.send_tcp(
                             tx, dst_mac, w.remote_ip, w.local_port, w.port, w.snd_una, w.rcv_nxt,
-                            TCP_PSH | TCP_ACK, &req_buf[..rlen],
+                            TCP_PSH | TCP_ACK, TCP_WINDOW, &req_buf[..rlen],
                         );
                     }
                 } else if now_ms.saturating_sub(w.last_rx_ms) >= 8000 {
                     console::warn!("http", "Timeout esperando respuesta HTTP");
+                    self.fs_action = Some(WgetFsAction::Abort);
                     return;
                 }
             }
             TcpState::Body => {
-                if now_ms.saturating_sub(w.last_rx_ms) >= 8000 {
-                    if w.expected_len.is_none() && w.body_len > 0 {
-                        console::info!("http", "Fin por inactividad ({} B) -> guardando...", w.body_len);
-                        self.completed_dl = Some(w.into_ready());
+                if w.waiting_fs {
+                    // Pausado esperando que la microSD termine el flush: no expirar timeout
+                    w.last_rx_ms = now_ms;
+                } else if now_ms.saturating_sub(w.last_rx_ms) >= 8000 {
+                    if w.expected_len.is_none() && w.total_len > 0 {
+                        console::info!(
+                            "http",
+                            "Fin por inactividad ({} B) -> cerrando archivo...",
+                            w.total_len
+                        );
+                        w.waiting_fs = true;
+                        w.waiting_final = true;
+                        self.fs_action = Some(WgetFsAction::Chunk {
+                            offset: NET_DL_OFFSET as u32,
+                            len: w.buf_len as u32,
+                            is_final: true,
+                        });
+                    } else {
+                        console::warn!(
+                            "http",
+                            "Timeout recibiendo cuerpo HTTP ({} B recibidos)",
+                            w.total_len
+                        );
+                        self.fs_action = Some(WgetFsAction::Abort);
                         return;
                     }
-                    console::warn!("http", "Timeout recibiendo cuerpo HTTP ({} B recibidos)", w.body_len);
-                    return;
                 }
             }
         }
@@ -1257,11 +1291,19 @@ impl NetStack {
 
         if (flags & TCP_RST) != 0 {
             if w.state == TcpState::Body
-                && w.expected_len.map(|e| w.body_len >= e as usize).unwrap_or(false)
+                && w.expected_len.map(|e| w.total_len >= e).unwrap_or(false)
             {
-                self.completed_dl = Some(w.into_ready());
+                w.waiting_fs = true;
+                w.waiting_final = true;
+                self.fs_action = Some(WgetFsAction::Chunk {
+                    offset: NET_DL_OFFSET as u32,
+                    len: w.buf_len as u32,
+                    is_final: true,
+                });
+                self.wget = Some(w);
             } else {
                 console::warn!("http", "Conexion reiniciada por el servidor (TCP RST)");
+                self.fs_action = Some(WgetFsAction::Abort);
             }
             return;
         }
@@ -1279,7 +1321,7 @@ impl NetStack {
                 let rlen = w.build_http_request(&mut req_buf);
                 self.send_tcp(
                     tx, dst_mac, w.remote_ip, w.local_port, w.port, w.snd_nxt, w.rcv_nxt,
-                    TCP_PSH | TCP_ACK, &req_buf[..rlen],
+                    TCP_PSH | TCP_ACK, TCP_WINDOW, &req_buf[..rlen],
                 );
                 w.snd_nxt = w.snd_nxt.wrapping_add(rlen as u32);
             }
@@ -1324,8 +1366,9 @@ impl NetStack {
                 Err(()) => {
                     self.send_tcp(
                         tx, dst_mac, w.remote_ip, w.local_port, w.port, w.snd_nxt, w.rcv_nxt,
-                        TCP_RST | TCP_ACK, &[],
+                        TCP_RST | TCP_ACK, 0, &[],
                     );
+                    self.fs_action = Some(WgetFsAction::Abort);
                     return;
                 }
             }
@@ -1339,24 +1382,85 @@ impl NetStack {
         if finished {
             self.send_tcp(
                 tx, dst_mac, w.remote_ip, w.local_port, w.port, w.snd_nxt, w.rcv_nxt,
-                TCP_FIN | TCP_ACK, &[],
+                TCP_FIN | TCP_ACK, 0, &[],
             );
             let dt = now_ms.saturating_sub(w.start_ms).max(1);
-            let kbps = (w.body_len as u64) / dt; // bytes/ms == KB/s aprox
+            let kbps = w.total_len / dt;
             console::info!(
                 "http",
-                "Descarga lista: {} B en {} ms (~{} KB/s) -> solicitando escritura en {}",
-                w.body_len, dt, kbps, w.dst_path.as_str(),
+                "Descarga lista: {} B en {} ms (~{} KB/s) -> commit en {}",
+                w.total_len, dt, kbps, w.dst_path.as_str(),
             );
-            self.completed_dl = Some(w.into_ready());
+            w.waiting_fs = true;
+            w.waiting_final = true;
+            self.fs_action = Some(WgetFsAction::Chunk {
+                offset: NET_DL_OFFSET as u32,
+                len: w.buf_len as u32,
+                is_final: true,
+            });
+            self.wget = Some(w);
+            return;
+        }
+
+        if w.needs_flush() {
+            // Pausar al servidor con TCP Window = 0 mientras la microSD escribe el bloque
+            w.waiting_fs = true;
+            self.fs_action = Some(WgetFsAction::Chunk {
+                offset: NET_DL_OFFSET as u32,
+                len: w.buf_len as u32,
+                is_final: false,
+            });
+            self.send_tcp(
+                tx, dst_mac, w.remote_ip, w.local_port, w.port, w.snd_nxt, w.rcv_nxt,
+                TCP_ACK, 0, &[],
+            );
+            self.wget = Some(w);
             return;
         }
 
         if need_ack {
+            let win = if w.waiting_fs { 0 } else { TCP_WINDOW };
             self.send_tcp(
-                tx, dst_mac, w.remote_ip, w.local_port, w.port, w.snd_nxt, w.rcv_nxt, TCP_ACK, &[],
+                tx, dst_mac, w.remote_ip, w.local_port, w.port, w.snd_nxt, w.rcv_nxt,
+                TCP_ACK, win, &[],
             );
         }
+        self.wget = Some(w);
+    }
+
+    /// Procesa la confirmación del VFS tras escribir un bloque en microSD.
+    pub fn on_stream_ack(&mut self, ok: bool, now_ms: u64, tx: &mut TxQueue) {
+        let Some(mut w) = self.wget.take() else {
+            return;
+        };
+        let hop = self.next_hop(w.remote_ip);
+        let dst_mac = self.arp_lookup(hop).unwrap_or(MAC_BROADCAST);
+
+        if !ok {
+            // Falló Pre-flight 2 (magic bytes) o escritura SD: cortar TCP con RST
+            if !w.waiting_final {
+                self.send_tcp(
+                    tx, dst_mac, w.remote_ip, w.local_port, w.port, w.snd_nxt, w.rcv_nxt,
+                    TCP_RST | TCP_ACK, 0, &[],
+                );
+            }
+            return;
+        }
+
+        if w.waiting_final {
+            // Commit final completado: cerrar sesión wget
+            return;
+        }
+
+        // Bloque intermedio guardado: vaciar staging y reabrir ventana TCP
+        w.buf_len = 0;
+        w.first_flushed = true;
+        w.waiting_fs = false;
+        w.last_rx_ms = now_ms;
+        self.send_tcp(
+            tx, dst_mac, w.remote_ip, w.local_port, w.port, w.snd_nxt, w.rcv_nxt,
+            TCP_ACK, TCP_WINDOW, &[],
+        );
         self.wget = Some(w);
     }
 }

@@ -34,7 +34,9 @@ impl From<SdHostError> for SdError {
 pub trait BlockDevice {
     fn num_blocks(&self) -> u64;
     fn read_block(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), SdError>;
+    fn read_blocks(&mut self, lba: u32, buf: &mut [u8]) -> Result<(), SdError>;
     fn write_block(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), SdError>;
+    fn write_blocks(&mut self, lba: u32, buf: &[u8]) -> Result<(), SdError>;
     fn write_zero_blocks(&mut self, lba: u32, count: u32) -> Result<(), SdError>;
 }
 
@@ -62,6 +64,7 @@ pub struct SdCard {
     pwr_en: Output<'static>,
     info: Option<CardInfo>,
     vol: Option<Fat32Volume>,
+    stream_write: Option<crate::fs::vfs::ActiveStreamWrite>,
 }
 impl SdCard {
     #[allow(clippy::too_many_arguments)]
@@ -86,6 +89,7 @@ impl SdCard {
             pwr_en: Output::new(pwr_en, Level::Low, OutputConfig::default()),
             info: None,
             vol: None,
+            stream_write: None,
         }
     }
 
@@ -106,6 +110,7 @@ impl SdCard {
     fn init_card(&mut self) -> Result<CardInfo, SdError> {
         self.info = None;
         self.vol = None;
+        self.stream_write = None;
         Self::enable_ldo_vo4_3v3();
         if !self.is_inserted() {
             return Err(SdError::NoCard);
@@ -411,6 +416,74 @@ impl BlockDevice for SdCard {
         }
         Ok(())
     }
+
+    fn read_blocks(&mut self, lba: u32, buf: &mut [u8]) -> Result<(), SdError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if (buf.len() % 512) != 0 {
+            return Err(SdError::Host(SdHostError::InvalidLen));
+        }
+        let Some(info) = self.info else {
+            return Err(SdError::NotReady);
+        };
+        let total_secs = (buf.len() / 512) as u32;
+        let mut done = 0u32;
+        while done < total_secs {
+            let chunk = (total_secs - done).min(8);
+            let addr = if info.sdhc {
+                lba + done
+            } else {
+                (lba + done)
+                    .checked_mul(512)
+                    .ok_or(SdError::UnsupportedCard)?
+            };
+            let byte_off = (done as usize) * 512;
+            let byte_len = (chunk as usize) * 512;
+            let resp0 =
+                sdhost::read_blocks_dma(0, addr, &mut buf[byte_off..byte_off + byte_len])?;
+            if (resp0 & 0xFFFF_E008) != 0 {
+                return Err(SdError::CardStatus(resp0));
+            }
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&mut self, lba: u32, buf: &[u8]) -> Result<(), SdError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if (buf.len() % 512) != 0 {
+            return Err(SdError::Host(SdHostError::InvalidLen));
+        }
+        let _write_lease =
+            arbiter::try_acquire(ResourceId::SdWrite, Owner::Core0Sd, Access::WriteExclusive)
+                .map_err(SdError::WritePermissionDenied)?;
+        let Some(info) = self.info else {
+            return Err(SdError::NotReady);
+        };
+        let total_secs = (buf.len() / 512) as u32;
+        let mut done = 0u32;
+        while done < total_secs {
+            let chunk = (total_secs - done).min(8);
+            let addr = if info.sdhc {
+                lba + done
+            } else {
+                (lba + done)
+                    .checked_mul(512)
+                    .ok_or(SdError::UnsupportedCard)?
+            };
+            let byte_off = (done as usize) * 512;
+            let byte_len = (chunk as usize) * 512;
+            let resp0 = sdhost::write_blocks_dma(0, addr, &buf[byte_off..byte_off + byte_len])?;
+            if (resp0 & 0xFFFF_E008) != 0 {
+                return Err(SdError::CardStatus(resp0));
+            }
+            done += chunk;
+        }
+        Ok(())
+    }
     
 }
 
@@ -452,8 +525,10 @@ impl Slice for SdCard {
             },
             &Event::Fs(cmd) => {
                 let mut vol = self.vol.take();
-                crate::fs::vfs::handle_command(&mut vol, self, cmd, bus);
+                let mut stream = self.stream_write.take();
+                crate::fs::vfs::handle_command(&mut vol, &mut stream, self, cmd, bus);
                 self.vol = vol;
+                self.stream_write = stream;
             }
             _ => {}
         }

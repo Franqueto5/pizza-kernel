@@ -727,6 +727,37 @@ pub fn write_zero_blocks_dma(slot: u8, addr: u32, sectors: usize) -> Result<u32,
     dma_transfer(slot, cmd_idx, addr, 512, byte_count, true, auto_stop)
 }
 
+/// Lee 1..=8 sectores contiguos (512..=4096 B, múltiplo de 512) usando CMD17 o CMD18 + AUTO_STOP.
+pub fn read_blocks_dma(slot: u8, addr: u32, out: &mut [u8]) -> Result<u32, SdHostError> {
+    let len = out.len();
+    if len == 0 || len > 4096 || (len % 512) != 0 {
+        return Err(SdHostError::InvalidLen);
+    }
+    let _bus = acquire_bus(slot)?;
+    let (cmd_idx, auto_stop) = if len > 512 { (18, true) } else { (17, false) };
+    let resp0 = dma_transfer(slot, cmd_idx, addr, 512, len, false, auto_stop)?;
+    let buf_ptr = (&raw mut DMA_BUF) as *const u8;
+    unsafe {
+        core::ptr::copy_nonoverlapping(buf_ptr, out.as_mut_ptr(), len);
+    }
+    Ok(resp0)
+}
+
+/// Escribe 1..=8 sectores contiguos (512..=4096 B, múltiplo de 512) usando CMD24 o CMD25 + AUTO_STOP.
+pub fn write_blocks_dma(slot: u8, addr: u32, data: &[u8]) -> Result<u32, SdHostError> {
+    let len = data.len();
+    if len == 0 || len > 4096 || (len % 512) != 0 {
+        return Err(SdHostError::InvalidLen);
+    }
+    let _bus = acquire_bus(slot)?;
+    let buf_ptr = (&raw mut DMA_BUF) as *mut u8;
+    unsafe {
+        core::ptr::copy_nonoverlapping(data.as_ptr(), buf_ptr, len);
+    }
+    let (cmd_idx, auto_stop) = if len > 512 { (25, true) } else { (24, false) };
+    dma_transfer(slot, cmd_idx, addr, 512, len, true, auto_stop)
+}
+
 /// Comando SDIO CMD52 (IO_RW_DIRECT): lee o escribe 1 byte en función 0..=7.
 pub fn sdio_rw_direct(
     slot: u8,
