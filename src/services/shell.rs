@@ -8,7 +8,7 @@ use alloc::string::String;
 use crate::kernel::{Event, EventBus, Slice};
 use crate::platform::console;
 
-const MAX_LINE_LEN: usize = 64;
+const MAX_LINE_LEN: usize = 224;
 
 pub struct Shell {
     line: String,

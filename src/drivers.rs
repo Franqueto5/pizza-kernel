@@ -1,3 +1,5 @@
+pub mod c6;
+pub mod c6_proto;
 pub mod display;
 pub mod expander;
 pub mod gpio;

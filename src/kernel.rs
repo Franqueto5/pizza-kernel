@@ -1,12 +1,13 @@
 pub mod bus;
 pub mod event;
+pub mod arbiter;
 
 pub use bus::{EventBus, Slice};
 pub use event::{
-    CommandLine, Core1Job, Core1Result, DashboardCommand, DashboardData, DateTime, DisplayCommand, DisplayEvent,
+    ArbiterCommand, CommandLine, Core1Job, Core1Result, C6Command, DashboardCommand, DashboardData, DateTime, DisplayCommand, DisplayEvent,
     Event, ExpanderCommand, ExpanderEvent, I2cCommand, ImuCommand, ImuData, KbdState, FsCommand, FsDirKind, FsStr,
-    LedAction, LedColor, Orientation, PowerCommand, PowerSample, PsramCommand, RtcCommand, SdCommand, SmpCommand,
-    Telemetry, TerminalCommand, TouchCommand, TouchFrame, TouchPoint,
+    LedAction, LedColor, NetCommand, Orientation, PowerCommand, PowerSample, PsramCommand, RtcCommand, SdCommand, SmpCommand,
+    Telemetry, TerminalCommand, TouchCommand, TouchFrame, TouchPoint, WifiCommand,
 };
 
 use alloc::boxed::Box;

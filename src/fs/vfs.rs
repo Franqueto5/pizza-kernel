@@ -5,7 +5,7 @@ use crate::fs::{
     SYSTEM_DIRS, SystemDir, file_stem, same_stem, system_dir_by_kind, system_dir_by_name,
 };
 use crate::kernel::FsCommand;
-use crate::platform::console;
+use crate::platform::{console, psram};
 
 fn find_dir_cluster<D: BlockDevice>(
     vol: &Fat32Volume,
@@ -108,6 +108,58 @@ fn detect_magic(hdr: &[u8]) -> &'static str {
     }
 }
 
+/// Valida que la firma real (magic bytes) del contenido coincida con la carpeta tipada.
+/// Protege tanto escritura (`wget`/`write`) como apertura/ejecución (`bin`/`img`/`vid`).
+fn validate_content_for_dir(kind: DirKind, data: &[u8]) -> Result<(), &'static str> {
+    match kind {
+        DirKind::Bin => {
+            // Solo ELF 32-bit RISC-V (e_ident[4]=1 ELFCLASS32, e_machine=0x00F3 EM_RISCV)
+            if data.len() >= 20
+                && &data[0..4] == b"\x7FELF"
+                && data[4] == 1
+                && data[18] == 0xF3
+                && data[19] == 0x00
+            {
+                Ok(())
+            } else {
+                Err("solo se permiten binarios ELF RISC-V 32-bit en /bin")
+            }
+        }
+        DirKind::Img => {
+            let is_jpg = data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
+            let is_bmp = data.len() >= 2 && &data[0..2] == b"BM";
+            let is_png = data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1A\n";
+            let is_qoi = data.len() >= 4 && &data[0..4] == b"qoif";
+            if is_jpg || is_bmp || is_png || is_qoi {
+                Ok(())
+            } else {
+                Err("solo se permiten imagenes (JPEG/BMP/PNG/QOI) en /img")
+            }
+        }
+        DirKind::Vid => {
+            let is_mjpeg = data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
+            let is_avi = data.len() >= 4 && &data[0..4] == b"RIFF";
+            let is_mp4 = data.len() >= 8 && &data[4..8] == b"ftyp";
+            let is_mkv = data.len() >= 4 && &data[0..4] == b"\x1A\x45\xDF\xA3";
+            if is_mjpeg || is_avi || is_mp4 || is_mkv {
+                Ok(())
+            } else {
+                Err("solo se permiten videos (MJPEG/AVI/MP4/MKV) en /vid")
+            }
+        }
+        DirKind::Cfg | DirKind::Logs => {
+            let sample = &data[..data.len().min(64)];
+            let is_text = !sample.contains(&0)
+                && !sample.iter().any(|&b| b < 0x09 || (0x0E..0x20).contains(&b));
+            if is_text {
+                Ok(())
+            } else {
+                Err("solo se permite texto en /cfg y /logs")
+            }
+        }
+    }
+}
+
 fn log_fs_err(op: &str, target: &str, err: FsError) {
     match err {
         FsError::PermissionDenied => console::warn!(
@@ -144,9 +196,12 @@ pub fn handle_command<D: BlockDevice>(
             cmd_ls(vol, dev, target);
         }
         FsCommand::Cat(path) => cmd_cat(vol, dev, path.as_str()),
-        FsCommand::Write { path, text } => cmd_write(vol, dev, path.as_str(), text.as_str()),
+        FsCommand::Write { path, text } => write_bytes_checked(vol, dev, path.as_str(), text.as_str().as_bytes()),
         FsCommand::Rm(path) => cmd_rm(vol, dev, path.as_str()),
         FsCommand::Open { kind, target } => cmd_open(vol, dev, kind, target.as_str()),
+        FsCommand::SavePsram { path, offset, len } => {
+            cmd_save_psram(vol, dev, path.as_str(), offset as usize, len as usize);
+        }
     }
 }
 
@@ -270,7 +325,7 @@ fn cmd_cat<D: BlockDevice>(vol: &Fat32Volume, dev: &mut D, path: &str) {
     }
 }
 
-fn cmd_write<D: BlockDevice>(vol: &mut Fat32Volume, dev: &mut D, path: &str, text: &str) {
+fn write_bytes_checked<D: BlockDevice>(vol: &mut Fat32Volume, dev: &mut D, path: &str, data: &[u8]){
     let (dir, filename) = match parse_target(path, None) {
         Ok(v) => v,
         Err(FsError::InvalidName) => {
@@ -287,8 +342,20 @@ fn cmd_write<D: BlockDevice>(vol: &mut Fat32Volume, dev: &mut D, path: &str, tex
         log_fs_err("write", path, FsError::PermissionDenied);
         return;
     }
-    if filename.len() > 39 || filename.starts_with('.') || file_stem(filename).is_empty() {
-        console::warn!("fs", "Nombre invalido '{}' (max 39 chars ASCII)", filename);
+
+    if let Err(reason) = validate_content_for_dir(dir.kind, data) {
+        console::warn!(
+            "fs",
+            "Seguridad: escritura rechazada en /{} (firma='{}') — {}",
+            dir.name,
+            detect_magic(data),
+            reason,
+        );
+        return;
+    }    
+
+    if filename.len() > 78 || filename.starts_with('.') || file_stem(filename).is_empty() {
+        console::warn!("fs", "Nombre invalido '{}' (max 78 chars ASCII)", filename);
         return;
     }
 
@@ -301,7 +368,7 @@ fn cmd_write<D: BlockDevice>(vol: &mut Fat32Volume, dev: &mut D, path: &str, tex
     };
 
     let mut existing_exact: Option<DirEntry> = None;
-    let mut conflict_name = [0u8; 52];
+    let mut conflict_name = [0u8; 80];
     let mut conflict_len = 0usize;
 
     if let Err(e) = vol.for_each_entry(dev, dir_clus, |e| {
@@ -341,7 +408,7 @@ fn cmd_write<D: BlockDevice>(vol: &mut Fat32Volume, dev: &mut D, path: &str, tex
         }
     }
 
-    match vol.create_file(dev, dir_clus, filename, text.as_bytes()) {
+    match vol.create_file(dev, dir_clus, filename, data) {
         Ok(()) => console::info!(
             "fs",
             "{} [{}] /{}/{} ({} B, id='{}')",
@@ -349,11 +416,25 @@ fn cmd_write<D: BlockDevice>(vol: &mut Fat32Volume, dev: &mut D, path: &str, tex
             dir.badge(),
             dir.name,
             filename,
-            text.len(),
+            data.len(),
             file_stem(filename),
         ),
         Err(e) => console::warn!("fs", "Error escribiendo /{}/{}: {:?}", dir.name, filename, e),
     }
+}
+
+fn cmd_save_psram<D: BlockDevice>(
+    vol: &mut Fat32Volume,
+    dev: &mut D,
+    path: &str,
+    offset: usize,
+    len: usize,
+) {
+    let Some(buf) = (unsafe { psram::slice_at(offset, len) }) else {
+        console::warn!("fs", "SavePsram: rango PSRAM invalido (off={}, len={})", offset, len);
+        return;
+    };
+    write_bytes_checked(vol, dev, path, buf);
 }
 
 fn cmd_rm<D: BlockDevice>(vol: &mut Fat32Volume, dev: &mut D, path: &str) {
@@ -398,8 +479,20 @@ fn cmd_open<D: BlockDevice>(vol: &Fat32Volume, dev: &mut D, kind: DirKind, targe
         }
     };
 
-    let mut hdr = [0u8; 16];
+    let mut hdr = [0u8; 24];
     let n = vol.read_file(dev, &entry, &mut hdr).unwrap_or(0);
+    if let Err(reason) = validate_content_for_dir(dir.kind, &hdr[..n]) {
+        console::warn!(
+            "fs",
+            "Seguridad: '{}' bloqueado sobre /{}/{} (firma='{}') — {}",
+            op,
+            dir.name,
+            entry.name_str(),
+            detect_magic(&hdr[..n]),
+            reason,
+        );
+        return;
+    }
     console::info!(
         "fs",
         "[{}] /{}/{} ({} B, clus={}, firma={}) -> listo para {} (loader pendiente)",

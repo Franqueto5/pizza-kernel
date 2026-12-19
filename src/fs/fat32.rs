@@ -238,14 +238,14 @@ const LFN_OFFSETS: [usize; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
 
 #[derive(Clone, Copy)]
 pub struct DirEntry {
-    pub name: [u8; 52],
+    pub name: [u8; 80],
     pub name_len: u8,
     pub attr: u8,
     pub first_cluster: u32,
     pub size: u32,
     pub entry_lba: u32,
     pub entry_offset: u16,
-    pub lfn_slots: [(u32, u16); 4],
+    pub lfn_slots: [(u32, u16); 6],
     pub lfn_count: u8,
 }
 
@@ -283,7 +283,7 @@ fn sfn_checksum(sfn: &[u8; 11]) -> u8 {
     sum
 }
 
-fn format_sfn_name(sfn: &[u8; 11], out: &mut [u8; 52]) -> u8 {
+fn format_sfn_name(sfn: &[u8; 11], out: &mut [u8; 80]) -> u8 {
     let mut n = 0usize;
     let stem_end = sfn[0..8]
         .iter()
@@ -603,8 +603,8 @@ impl Fat32Volume {
     {
         let mut clus = dir_cluster;
         let mut sec = [0u8; 512];
-        let mut lfn_buf = [0u8; 52];
-        let mut lfn_slots = [(0u32, 0u16); 4];
+        let mut lfn_buf = [0u8; 80];
+        let mut lfn_slots = [(0u32, 0u16); 6];
         let mut lfn_count = 0u8;
         let mut lfn_cksum = 0u8;
         let mut guard = 0u32;
@@ -631,7 +631,7 @@ impl Fat32Volume {
                             lfn_count = 0;
                             lfn_cksum = raw[13];
                         }
-                        if (1..=4).contains(&seq) && raw[13] == lfn_cksum && lfn_count < 4 {
+                        if (1..=6).contains(&seq) && raw[13] == lfn_cksum && lfn_count < 6 {
                             lfn_slots[lfn_count as usize] = (lba, off as u16);
                             lfn_count += 1;
                             let base_pos = (usize::from(seq) - 1) * 13;
@@ -664,7 +664,7 @@ impl Fat32Volume {
                     let mut sfn = [0u8; 11];
                     sfn.copy_from_slice(&raw[0..11]);
 
-                    let mut name = [0u8; 52];
+                    let mut name = [0u8; 80];
                     let (name_len, valid_lfn) = if lfn_count > 0 && sfn_checksum(&sfn) == lfn_cksum
                     {
                         let len = lfn_buf.iter().position(|&b| b == 0).unwrap_or(lfn_buf.len());
@@ -792,7 +792,7 @@ impl Fat32Volume {
     ) -> Result<(), FsError> {
         let bytes = name.as_bytes();
         if bytes.is_empty()
-            || bytes.len() > 39
+            || bytes.len() > 78
             || bytes[0] == b'.'
             || bytes[0] == b' '
             || bytes[bytes.len() - 1] == b'.'
@@ -819,7 +819,7 @@ impl Fat32Volume {
             }
             (alias, (bytes.len() + 12) / 13)
         };
-        let needed = lfn_count + 1; // <= 4 entradas contiguas
+        let needed = lfn_count + 1; // <= 7 entradas contiguas
 
         // 2) Reservar cadena de clusters y escribir contenido del archivo
         let first_cluster = if data.is_empty() {
@@ -856,7 +856,7 @@ impl Fat32Volume {
         };
 
         // 3) Buscar `needed` slots contiguos libres en `dir_cluster` (o extender directorio)
-        let mut slots = [(0u32, 0u16); 4];
+        let mut slots = [(0u32, 0u16); 7];
         let mut run = 0usize;
         let mut clus = dir_cluster;
         let mut last_clus = dir_cluster;

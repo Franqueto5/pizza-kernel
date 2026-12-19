@@ -7,10 +7,12 @@ mod drivers;
 mod fs;
 mod gfx;
 mod kernel;
+mod net;
 mod platform;
 mod services;
 
 use drivers::{
+    c6::EspC6,
     display::Display,
     expander::Expander,
     gpio::{self, PowerButton, RgbLed},
@@ -19,7 +21,7 @@ use drivers::{
     sensors::{Imu, Power, Rtc},
     touch::Touch,
 };
-use kernel::Kernel;
+use kernel::{Kernel, arbiter::Arbiter};
 use platform::{
     boot,
     console,
@@ -105,6 +107,19 @@ fn main() -> ! {
         sys.peripherals.GPIO42,
         sys.peripherals.GPIO45,
         sys.peripherals.GPIO46,
+    ));
+    kernel.register(Arbiter);
+    kernel.register(EspC6::new(
+        sys.peripherals.GPIO11,
+        sys.peripherals.GPIO6,
+        sys.peripherals.GPIO7,
+        sys.peripherals.GPIO8,
+        sys.peripherals.GPIO9,
+        sys.peripherals.GPIO10,
+        sys.peripherals.GPIO12,
+        sys.peripherals.GPIO13,
+        sys.peripherals.GPIO47,
+        sys.peripherals.GPIO48,
     ));
     kernel.run();
 }

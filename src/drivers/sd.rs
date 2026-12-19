@@ -8,6 +8,7 @@ use crate::drivers::sdhost::{
     SdHostError,
 };
 use crate::kernel::{Event, EventBus, SdCommand, Slice};
+use crate::kernel::arbiter::{self, Access, ArbiterError, Owner, ResourceId};
 use crate::fs::fat32::Fat32Volume;
 use crate::platform::{console, system};
 
@@ -20,6 +21,7 @@ pub enum SdError {
     Timeout,
     UnsupportedCard,
     CardStatus(u32),
+    WritePermissionDenied(ArbiterError),
 }
 
 impl From<SdHostError> for SdError {
@@ -118,7 +120,7 @@ impl SdCard {
 
         // 2) Mapear GPIO39..44 a SDMMC Slot 0 (IO_MUX Func 0) y levantar SDHOST @ 200-400 kHz
         sdhost::configure_slot0_pins();
-        sdhost::init_slot0()?;
+        sdhost::init_slot(0)?;
 
         // 3) CMD0 (GO_IDLE_STATE) con SEND_INIT (el hardware envía los 80 clocks iniciales)
         sdhost::send_cmd(0, 0, 0, CMD_SEND_INIT)?;
@@ -209,7 +211,7 @@ impl SdCard {
         // 10) Cambiar a bus de 4 bits (CMD55 + ACMD6 arg=2) y subir reloj (~10-20 MHz)
         sdhost::send_cmd(0, 55, u32::from(rca) << 16, CMD_RESP_EXPECT | CMD_CHECK_CRC)?;
         sdhost::send_cmd(0, 6, 2, CMD_RESP_EXPECT | CMD_CHECK_CRC)?;
-        sdhost::set_bus_width_4bit(0, true);
+        sdhost::set_bus_width_4bit(0, true)?;
         sdhost::set_card_clock_div(0, 1)?;
 
         // 11) Verificación de lectura de datos (ACMD51 = SEND_SCR, 8 bytes de ROM de la tarjeta)
@@ -366,6 +368,9 @@ impl BlockDevice for SdCard {
     }
 
     fn write_block(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), SdError> {
+        let _write_lease =
+            arbiter::try_acquire(ResourceId::SdWrite, Owner::Core0Sd, Access::WriteExclusive)
+                .map_err(SdError::WritePermissionDenied)?;
         let Some(info) = self.info else {
             return Err(SdError::NotReady);
         };
@@ -381,6 +386,9 @@ impl BlockDevice for SdCard {
         Ok(())
     }
     fn write_zero_blocks(&mut self, lba: u32, count: u32) -> Result<(), SdError> {
+        let _write_lease =
+            arbiter::try_acquire(ResourceId::SdWrite, Owner::Core0Sd, Access::WriteExclusive)
+                .map_err(SdError::WritePermissionDenied)?;
         let Some(info) = self.info else {
             return Err(SdError::NotReady);
         };

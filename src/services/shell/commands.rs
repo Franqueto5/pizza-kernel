@@ -1,7 +1,7 @@
 use crate::kernel::{
-    DashboardCommand, DateTime, DisplayCommand, Event, EventBus, ExpanderCommand, FsCommand, FsDirKind, FsStr, I2cCommand,
-    ImuCommand, LedAction, LedColor, Orientation, PowerCommand, PsramCommand, RtcCommand, SdCommand, SmpCommand,
-    TerminalCommand, TouchCommand,
+    ArbiterCommand, C6Command, DashboardCommand, DateTime, DisplayCommand, Event, EventBus, ExpanderCommand, FsCommand, FsDirKind, FsStr, I2cCommand,
+    ImuCommand, LedAction, LedColor, NetCommand, Orientation, PowerCommand, PsramCommand, RtcCommand, SdCommand, SmpCommand,
+    TerminalCommand, TouchCommand, WifiCommand,
 };
 use crate::platform::{boot, console, system, timer};
 
@@ -15,7 +15,7 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "help" => {
             console::info!(
                 "shell",
-                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term | smp | sd"
+                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term | smp | sd | wifi | net | ping| dns | wget "
             );
         }
         "info" => {
@@ -247,6 +247,79 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
                 target: FsStr::from_str(target),
             })),
             None => console::warn!("shell", "Uso: vid <nombre>"),
+        },
+        "arbiter" => match parts.next() {
+            None | Some("status") => bus.emit(Event::Arbiter(ArbiterCommand::Status)),
+            Some("lock") => bus.emit(Event::Arbiter(ArbiterCommand::LockSdWrite)),
+            Some("unlock") => bus.emit(Event::Arbiter(ArbiterCommand::UnlockSdWrite)),
+            _ => console::warn!("shell", "Uso: arbiter [status|lock|unlock]"),
+        },
+        "c6" => match parts.next() {
+            Some("init") => bus.emit(Event::C6(C6Command::Init)),
+            None | Some("status") => bus.emit(Event::C6(C6Command::Status)),
+            Some("regs") => bus.emit(Event::C6(C6Command::Regs)),
+            Some("open") => bus.emit(Event::C6(C6Command::Open)),
+            Some("rx") => bus.emit(Event::C6(C6Command::Rx)),
+            Some("reset") => bus.emit(Event::C6(C6Command::Reset)),
+            _ => console::warn!("shell", "Uso: c6 <init|status|regs|open|rx|reset>"),
+        },
+        "wifi" => match parts.next() {
+            Some("mac") => bus.emit(Event::Wifi(WifiCommand::Mac)),
+            Some("scan") => bus.emit(Event::Wifi(WifiCommand::Scan)),
+            Some("status") => bus.emit(Event::Wifi(WifiCommand::Status)),
+            Some("disconnect") | Some("off") => bus.emit(Event::Wifi(WifiCommand::Disconnect)),
+            Some(first) if first.starts_with("-ssid:") || first.starts_with("-pwd:") => {
+                let mut ssid: Option<&str> = None;
+                let mut pwd: &str = "";
+                for tok in core::iter::once(first).chain(parts) {
+                    if let Some(v) = tok.strip_prefix("-ssid:") {
+                        ssid = Some(v);
+                    } else if let Some(v) = tok.strip_prefix("-pwd:") {
+                        pwd = v;
+                    }
+                }
+                match ssid {
+                    Some(s) if !s.is_empty() => bus.emit(Event::Wifi(WifiCommand::Connect {
+                        ssid: FsStr::from_str(s),
+                        pwd: FsStr::from_str(pwd),
+                    })),
+                    _ => console::warn!("shell", "Uso: wifi -ssid:<red> [-pwd:<clave>]"),
+                }
+            }
+            _ => console::warn!(
+                "shell",
+                "Uso: wifi <scan|mac|status|disconnect|-ssid:<red> -pwd:<clave>>"
+            ),
+        },
+        "net" | "ip" => match parts.next() {
+            None | Some("status") => bus.emit(Event::Net(NetCommand::Status)),
+            Some("dhcp") => bus.emit(Event::Net(NetCommand::Dhcp)),
+            _ => console::warn!("shell", "Uso: net [status|dhcp]"),
+        },
+        "ping" => match parts.next().and_then(crate::net::parse_ipv4) {
+            Some(ip) => bus.emit(Event::Net(NetCommand::Ping(ip))),
+            None => console::warn!("shell", "Uso: ping <a.b.c.d> (ej: ping 8.8.8.8)"),
+        },
+        "dns" => match parts.next() {
+            Some(host) if !host.is_empty() && host.len() <= 48 => {
+                bus.emit(Event::Net(NetCommand::Dns(FsStr::from_str(host))));
+            }
+            _ => console::warn!("shell", "Uso: dns <host> (ej: dns example.com)"),
+        },
+        "wget" => match (parts.next(), parts.next()) {
+            (Some(url), Some(dst)) => match crate::net::parse_wget_args(url, dst) {
+                Ok((host, port, url_path, dst_path)) => bus.emit(Event::Net(NetCommand::Wget {
+                    host,
+                    port,
+                    url_path,
+                    dst_path,
+                })),
+                Err(msg) => console::warn!("shell", "wget: {}", msg),
+            },
+            _ => console::warn!(
+                "shell",
+                "Uso: wget <http://host[:puerto]/ruta> </bin|/img|/vid|/cfg|/logs>[/archivo]"
+            ),
         },
         _ => {
             console::warn!(

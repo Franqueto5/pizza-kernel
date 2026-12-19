@@ -1,5 +1,7 @@
 use esp_hal::peripherals::{GPIO, HP_SYS_CLKRST, IO_MUX, PMU};
+use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::kernel::arbiter::{self, Access, ArbiterError, Owner, ResourceId};
 use crate::platform::{console, system};
 
 const SDHOST_BASE: usize = 0x5008_3000;
@@ -118,7 +120,21 @@ pub enum SdHostError {
     DataTimeout { cmd: u8, rint: u32, status: u32 },
     DataError { cmd: u8, rint: u32 },
     DmaError { cmd: u8, idsts: u32, rint: u32 },
+    BusBusy(ArbiterError),
+    SdioRespErr(u8),
+    InvalidLen,
 }
+
+fn acquire_bus(slot: u8) -> Result<arbiter::ResourceLease, SdHostError> {
+    let (owner, access) = if slot == 0 {
+        (Owner::Core0Sd, Access::BusSlot0)
+    } else {
+        (Owner::Core0C6, Access::BusSlot1)
+    };
+    arbiter::acquire_spin(ResourceId::SdHostBus, owner, access, 500).map_err(SdHostError::BusBusy)
+}
+
+static HOST_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 unsafe fn mmio_read(addr: usize) -> u32 {
@@ -188,6 +204,114 @@ pub fn configure_slot0_pins() {
             w.filter_en().clear_bit()
         });
     }
+}
+
+const GPIO_MATRIX_CONST_LOW: u8 = 0x3E;
+const GPIO_MATRIX_CONST_HIGH: u8 = 0x3F;
+const SIG_SD2_CCLK_OUT: u16 = 0;
+const SIG_SD2_CCMD: usize = 1;
+const SIG_SD2_CDATA0: usize = 2;
+const SIG_SD2_DETECT_N: usize = 127;
+const SIG_SD2_INT_N: usize = 129;
+const SIG_SD2_WRITE_PRT: usize = 131;
+
+fn route_gpio_in(sig: usize, in_sel: u8) {
+    // En el PAC de ESP32-P4, func_in_sel_cfg(0) corresponde a FUNC1_IN_SEL_CFG (0x15C).
+    GPIO::regs().func_in_sel_cfg(sig - 1).write(|w| unsafe {
+        w.in_sel().bits(in_sel);
+        w.in_inv_sel().clear_bit();
+        w.sel().set_bit()
+    });
+}
+
+/// Desconecta temporalmente los pines de Slot 1 de la matriz (útil antes de resetear el C6).
+pub fn park_slot1_pins(pins: [usize; 6]) {
+    let gpio = GPIO::regs();
+    let iomux = IO_MUX::regs();
+    for pin in pins {
+        if pin < 32 {
+            gpio.enable_w1tc().write(|w| unsafe { w.bits(1u32 << pin) });
+        } else {
+            gpio.enable1_w1tc()
+                .write(|w| unsafe { w.bits(1u32 << (pin - 32)) });
+        }
+        gpio.func_out_sel_cfg(pin).write(|w| unsafe {
+            w.out_sel().bits(256);
+            w.inv_sel().clear_bit();
+            w.oen_sel().set_bit();
+            w.oen_inv_sel().clear_bit()
+        });
+        iomux.gpio(pin).modify(|_, w| unsafe {
+            w.mcu_sel().bits(1);
+            w.fun_ie().clear_bit();
+            w.fun_wpu().clear_bit();
+            w.fun_wpd().clear_bit();
+            w.slp_sel().clear_bit();
+            w.filter_en().clear_bit()
+        });
+    }
+}
+
+/// Mapea [clk, cmd, d0, d1, d2, d3] a SDHOST Slot 1 vía HP GPIO Matrix.
+pub fn configure_slot1_pins(
+    clk: usize,
+    cmd: usize,
+    d0: usize,
+    d1: usize,
+    d2: usize,
+    d3: usize,
+) {
+    let gpio = GPIO::regs();
+    let iomux = IO_MUX::regs();
+
+    for pin in [clk, cmd, d0, d1, d2, d3] {
+        if pin < 32 {
+            gpio.enable_w1tc().write(|w| unsafe { w.bits(1u32 << pin) });
+        } else {
+            gpio.enable1_w1tc()
+                .write(|w| unsafe { w.bits(1u32 << (pin - 32)) });
+        }
+        let is_clk = pin == clk;
+        iomux.gpio(pin).modify(|_, w| unsafe {
+            w.mcu_sel().bits(1); // Función 1 = GPIO Matrix
+            w.fun_ie().set_bit();
+            if is_clk {
+                w.fun_wpu().clear_bit();
+            } else {
+                w.fun_wpu().set_bit();
+            }
+            w.fun_wpd().clear_bit();
+            w.fun_drv().bits(3);
+            w.slp_sel().clear_bit();
+            w.filter_en().clear_bit()
+        });
+    }
+
+    let out_sigs: [(usize, u16); 6] = [
+        (clk, SIG_SD2_CCLK_OUT),
+        (cmd, SIG_SD2_CCMD as u16),
+        (d0, SIG_SD2_CDATA0 as u16),
+        (d1, (SIG_SD2_CDATA0 + 1) as u16),
+        (d2, (SIG_SD2_CDATA0 + 2) as u16),
+        (d3, (SIG_SD2_CDATA0 + 3) as u16),
+    ];
+    for (pin, sig) in out_sigs {
+        gpio.func_out_sel_cfg(pin).write(|w| unsafe {
+            w.out_sel().bits(sig);
+            w.inv_sel().clear_bit();
+            w.oen_sel().clear_bit(); // SDHOST controla OE dinámicamente
+            w.oen_inv_sel().clear_bit()
+        });
+    }
+
+    route_gpio_in(SIG_SD2_CCMD, cmd as u8);
+    route_gpio_in(SIG_SD2_CDATA0, d0 as u8);
+    route_gpio_in(SIG_SD2_CDATA0 + 1, d1 as u8);
+    route_gpio_in(SIG_SD2_CDATA0 + 2, d2 as u8);
+    route_gpio_in(SIG_SD2_CDATA0 + 3, d3 as u8);
+    route_gpio_in(SIG_SD2_DETECT_N, GPIO_MATRIX_CONST_LOW);
+    route_gpio_in(SIG_SD2_WRITE_PRT, GPIO_MATRIX_CONST_LOW);
+    route_gpio_in(SIG_SD2_INT_N, GPIO_MATRIX_CONST_HIGH);
 }
 
 fn enable_clocks_and_reset() {
@@ -281,15 +405,13 @@ fn update_clock(slot: u8) -> Result<(), SdHostError> {
 }
 
 /// Cambia el divisor de reloj del slot (div=0 -> cclk_in, div>=1 -> cclk_in / (2*div)).
-pub fn set_card_clock_div(slot: u8, div: u8) -> Result<(), SdHostError> {
+fn set_card_clock_div_unlocked(slot: u8, div: u8) -> Result<(), SdHostError> {
     let slot_bit = 1u32 << slot;
     unsafe {
-        // 1) Apagar clock del slot
         let cur = mmio_read(REG_CLKENA);
         mmio_write(REG_CLKENA, cur & !slot_bit);
         update_clock(slot)?;
 
-        // 2) Asignar divisor 0 al slot 0 (o divisor 1 al slot 1)
         let shift = u32::from(slot) * 8;
         let clkdiv = (mmio_read(REG_CLKDIV) & !(0xFF << shift)) | (u32::from(div) << shift);
         mmio_write(REG_CLKDIV, clkdiv);
@@ -298,7 +420,6 @@ pub fn set_card_clock_div(slot: u8, div: u8) -> Result<(), SdHostError> {
         mmio_write(REG_CLKSRC, clksrc);
         update_clock(slot)?;
 
-        // 3) Encender clock del slot (sin low-power gating durante init)
         let cur = mmio_read(REG_CLKENA);
         mmio_write(REG_CLKENA, (cur | slot_bit) & !(slot_bit << 16));
         update_clock(slot)?;
@@ -306,11 +427,17 @@ pub fn set_card_clock_div(slot: u8, div: u8) -> Result<(), SdHostError> {
     Ok(())
 }
 
-pub fn set_bus_width_4bit(slot: u8, enable_4bit: bool) {
+/// Cambia el divisor de reloj del slot (div=0 -> cclk_in, div>=1 -> cclk_in / (2*div)).
+pub fn set_card_clock_div(slot: u8, div: u8) -> Result<(), SdHostError> {
+    let _bus = acquire_bus(slot)?;
+    set_card_clock_div_unlocked(slot, div)
+}
+
+fn set_bus_width_4bit_unlocked(slot: u8, enable_4bit: bool) {
     let bit = 1u32 << slot;
     unsafe {
         let mut ctype = mmio_read(REG_CTYPE);
-        ctype &= !(bit << 16); // asegurar no 8-bit
+        ctype &= !(bit << 16);
         if enable_4bit {
             ctype |= bit;
         } else {
@@ -320,8 +447,16 @@ pub fn set_bus_width_4bit(slot: u8, enable_4bit: bool) {
     }
 }
 
-/// Inicializa el controlador SDHOST en modo PIO (FIFO interna) para Slot 0 @ 200-400 kHz.
-pub fn init_slot0() -> Result<(), SdHostError> {
+pub fn set_bus_width_4bit(slot: u8, enable_4bit: bool) -> Result<(), SdHostError> {
+    let _bus = acquire_bus(slot)?;
+    set_bus_width_4bit_unlocked(slot, enable_4bit);
+    Ok(())
+}
+
+fn ensure_host_init_unlocked() -> Result<(), SdHostError> {
+    if HOST_INITIALIZED.load(Ordering::Acquire) {
+        return Ok(());
+    }
     enable_clocks_and_reset();
 
     let (verid, hcon, edge) = unsafe {
@@ -340,28 +475,31 @@ pub fn init_slot0() -> Result<(), SdHostError> {
     );
 
     unsafe {
-        // Reset completo de controlador + FIFO + DMA
         mmio_write(REG_CTRL, 0x07);
         wait_ctrl_reset_clear(0x07)?;
 
-        // Modo PIO puro (sin interrupciones ni IDMAC)
         mmio_write(REG_CTRL, 0);
         mmio_write(REG_INTMASK, 0);
         mmio_write(REG_RINTSTS, 0xFFFF_FFFF);
 
-        // Timeouts amplios (data=0xFFFFFF, resp=0x40)
         mmio_write(REG_TMOUT, 0xFFFF_FF40);
-        // 1-bit para identificación, sin DDR, tarjetas fuera de reset
         mmio_write(REG_CTYPE, 0);
         mmio_write(REG_UHS, 0);
         mmio_write(REG_RST_N, 0x03);
-        // Umbral FIFO + Card Read Threshold = 512 B (clave en DesignWare MSHC)
         mmio_write(REG_FIFOTH, (2 << 28) | (7 << 16) | 8);
         mmio_write(REG_CARDTHRCTL, (512 << 16) | 1);
     }
 
-    // Reloj lento de identificación: div=50 -> 200-400 kHz (dentro de especificación SD)
-    set_card_clock_div(0, 50)?;
+    HOST_INITIALIZED.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Inicializa un slot (0 = microSD, 1 = ESP32-C6) a 1-bit y ~400 kHz sin perturbar al otro.
+pub fn init_slot(slot: u8) -> Result<(), SdHostError> {
+    let _bus = acquire_bus(slot)?;
+    ensure_host_init_unlocked()?;
+    set_bus_width_4bit_unlocked(slot, false);
+    set_card_clock_div_unlocked(slot, 50)?;
     Ok(())
 }
 
@@ -380,6 +518,7 @@ pub fn wait_not_busy(timeout_ms: u64) -> Result<(), SdHostError> {
 
 /// Envía un comando SD nativo y devuelve [RESP0, RESP1, RESP2, RESP3].
 pub fn send_cmd(slot: u8, cmd_idx: u8, arg: u32, flags: u32) -> Result<[u32; 4], SdHostError> {
+    let _bus = acquire_bus(slot)?;
     unsafe {
         mmio_write(REG_RINTSTS, 0xFFFF_FFFF);
         mmio_write(REG_CMDARG, arg);
@@ -555,6 +694,7 @@ fn dma_transfer(
 
 /// Lee `out.len()` bytes (múltiplo de 4, <= 512) usando IDMAC.
 pub fn read_bytes_dma(slot: u8, cmd_idx: u8, arg: u32, out: &mut [u8]) -> Result<u32, SdHostError> {
+    let _bus = acquire_bus(slot)?;
     let len = out.len();
     let buf_ptr = (&raw mut DMA_BUF) as *mut u8;
     let resp0 = dma_transfer(slot, cmd_idx, arg, len as u32, len, false, false)?;
@@ -566,6 +706,7 @@ pub fn read_bytes_dma(slot: u8, cmd_idx: u8, arg: u32, out: &mut [u8]) -> Result
 
 /// Escribe un sector de 512 bytes (CMD24) usando IDMAC.
 pub fn write_block_dma(slot: u8, cmd_idx: u8, arg: u32, buf: &[u8; 512]) -> Result<u32, SdHostError> {
+    let _bus = acquire_bus(slot)?;
     let buf_ptr = (&raw mut DMA_BUF) as *mut u8;
     unsafe {
         core::ptr::copy_nonoverlapping(buf.as_ptr(), buf_ptr, 512);
@@ -575,6 +716,7 @@ pub fn write_block_dma(slot: u8, cmd_idx: u8, arg: u32, buf: &[u8; 512]) -> Resu
 
 /// Escribe `sectors` sectores en cero (1..=8) usando CMD24 o CMD25 + AUTO_STOP por IDMAC.
 pub fn write_zero_blocks_dma(slot: u8, addr: u32, sectors: usize) -> Result<u32, SdHostError> {
+    let _bus = acquire_bus(slot)?;
     let n = sectors.clamp(1, 8);
     let byte_count = n * 512;
     let buf_ptr = (&raw mut DMA_BUF) as *mut u8;
@@ -583,4 +725,95 @@ pub fn write_zero_blocks_dma(slot: u8, addr: u32, sectors: usize) -> Result<u32,
     }
     let (cmd_idx, auto_stop) = if n > 1 { (25, true) } else { (24, false) };
     dma_transfer(slot, cmd_idx, addr, 512, byte_count, true, auto_stop)
+}
+
+/// Comando SDIO CMD52 (IO_RW_DIRECT): lee o escribe 1 byte en función 0..=7.
+pub fn sdio_rw_direct(
+    slot: u8,
+    write: bool,
+    func: u8,
+    addr: u32,
+    data: u8,
+) -> Result<u8, SdHostError> {
+    let arg = (if write { 1u32 << 31 } else { 0 })
+        | (u32::from(func & 0x07) << 28)
+        | ((addr & 0x1_FFFF) << 9)
+        | u32::from(data);
+    let resp = send_cmd(slot, 52, arg, CMD_RESP_EXPECT | CMD_CHECK_CRC)?;
+    let flags = ((resp[0] >> 8) & 0xFF) as u8;
+    // Máscara de errores R5: COM_CRC(7), ILLEGAL(6), ERR(3), FUNC_NUM(1), OUT_OF_RANGE(0)
+    if (flags & 0xCB) != 0 {
+        return Err(SdHostError::SdioRespErr(flags));
+    }
+    Ok((resp[0] & 0xFF) as u8)
+}
+
+/// Lee un registro de 32 bits little-endian de la función SDIO vía 4 CMD52.
+pub fn sdio_read_u32(slot: u8, func: u8, addr: u32) -> Result<u32, SdHostError> {
+    let b0 = sdio_rw_direct(slot, false, func, addr, 0)?;
+    let b1 = sdio_rw_direct(slot, false, func, addr + 1, 0)?;
+    let b2 = sdio_rw_direct(slot, false, func, addr + 2, 0)?;
+    let b3 = sdio_rw_direct(slot, false, func, addr + 3, 0)?;
+    Ok(u32::from_le_bytes([b0, b1, b2, b3]))
+}
+
+/// Escribe un registro de 32 bits little-endian de la función SDIO vía 4 CMD52.
+pub fn sdio_write_u32(slot: u8, func: u8, addr: u32, val: u32) -> Result<(), SdHostError> {
+    let bytes = val.to_le_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        sdio_rw_direct(slot, true, func, addr + i as u32, b)?;
+    }
+    Ok(())
+}
+
+/// Comando SDIO CMD53 (IO_RW_EXTENDED) vía IDMAC (modo byte <512 B o bloque hasta 4096 B).
+/// Para el FIFO del ESP32-C6 usar `addr = 0x1F800 - actual_len` (el hardware detecta EOF en 0x1F800).
+pub fn sdio_rw_extended(
+    slot: u8,
+    write: bool,
+    func: u8,
+    addr: u32,
+    buf: &mut [u8],
+    actual_len: usize,
+) -> Result<(), SdHostError> {
+    if actual_len == 0 || actual_len > buf.len() || actual_len > 4096 {
+        return Err(SdHostError::InvalidLen);
+    }
+
+    let aligned = (actual_len + 3) & !3;
+    let (block_mode, blk_size, xfer_len, count_field) = if aligned < 512 {
+        (false, aligned as u32, aligned, aligned as u32)
+    } else {
+        let blocks = (actual_len + 511) / 512;
+        (true, 512u32, blocks * 512, blocks as u32)
+    };
+
+    let arg = (if write { 1u32 << 31 } else { 0 })
+        | (u32::from(func & 0x07) << 28)
+        | (if block_mode { 1u32 << 27 } else { 0 })
+        | (1u32 << 26) // OP_CODE = 1 (dirección incremental)
+        | ((addr & 0x1_FFFF) << 9)
+        | (count_field & 0x1FF);
+
+    let _bus = acquire_bus(slot)?;
+    let dma_ptr = (&raw mut DMA_BUF) as *mut u8;
+    if write {
+        unsafe {
+            core::ptr::write_bytes(dma_ptr, 0, xfer_len);
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), dma_ptr, actual_len);
+        }
+    }
+
+    let resp0 = dma_transfer(slot, 53, arg, blk_size, xfer_len, write, false)?;
+    let flags = ((resp0 >> 8) & 0xFF) as u8;
+    if (flags & 0xCB) != 0 {
+        return Err(SdHostError::SdioRespErr(flags));
+    }
+
+    if !write {
+        unsafe {
+            core::ptr::copy_nonoverlapping(dma_ptr, buf.as_mut_ptr(), actual_len);
+        }
+    }
+    Ok(())
 }

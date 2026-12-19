@@ -155,11 +155,52 @@ pub enum FsDirKind {
 
 #[derive(Clone, Copy)]
 pub enum FsCommand {
-    Ls(FsStr<32>),
-    Cat(FsStr<32>),
-    Write { path: FsStr<32>, text: FsStr<48> },
-    Rm(FsStr<32>),
-    Open { kind: FsDirKind, target: FsStr<32> },
+    Ls(FsStr<96>),
+    Cat(FsStr<96>),
+    Write { path: FsStr<96>, text: FsStr<48> },
+    Rm(FsStr<96>),
+    Open { kind: FsDirKind, target: FsStr<96> },
+    SavePsram { path: FsStr<96>, offset: u32, len: u32 },
+}
+
+#[derive(Clone, Copy)]
+pub enum ArbiterCommand {
+    Status,
+    LockSdWrite,
+    UnlockSdWrite,
+}
+
+#[derive(Clone, Copy)]
+pub enum C6Command {
+    Init,
+    Status,
+    Regs,
+    Open,
+    Rx,
+    Reset,
+}
+
+#[derive(Clone, Copy)]
+pub enum WifiCommand {
+    Mac,
+    Scan,
+    Connect { ssid: FsStr<32>, pwd: FsStr<48> },
+    Disconnect,
+    Status,
+}
+
+#[derive(Clone, Copy)]
+pub enum NetCommand {
+    Status,
+    Dhcp,
+    Ping([u8; 4]),
+    Dns(FsStr<48>),
+    Wget {
+        host: FsStr<48>,
+        port: u16,
+        url_path: FsStr<128>,
+        dst_path: FsStr<96>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -390,4 +431,8 @@ pub enum Event {
     Core1Done(Core1Result),
     Sd(SdCommand),
     Fs(FsCommand),
+    Arbiter(ArbiterCommand),
+    C6(C6Command),
+    Wifi(WifiCommand),
+    Net(NetCommand),
 }
