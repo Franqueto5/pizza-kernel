@@ -349,14 +349,23 @@ impl<'a> Canvas<'a> {
             let w = ((ch as u64) * (src_w as u64) / (src_h as u64)).max(1) as usize;
             (w.min(cw), ch)
         };
-        if dst_w < cw || dst_h < ch {
-            self.clear(Color::BLACK);
-        }
-
         let x0 = (cw - dst_w) / 2;
         let y0 = (ch - dst_h) / 2;
         let x1 = x0 + dst_w;
         let y1 = y0 + dst_h;
+
+        if y0 > 0 {
+            self.fill_rect(0, 0, cw as i32, y0 as i32, Color::BLACK);
+        }
+        if y1 < ch {
+            self.fill_rect(0, y1 as i32, cw as i32, (ch - y1) as i32, Color::BLACK);
+        }
+        if x0 > 0 {
+            self.fill_rect(0, y0 as i32, x0 as i32, dst_h as i32, Color::BLACK);
+        }
+        if x1 < cw {
+            self.fill_rect(x1 as i32, y0 as i32, (cw - x1) as i32, dst_h as i32, Color::BLACK);
+        }
 
         let (px0, px1, py0, py1) = match self.orientation {
             Orientation::Portrait0 => (x0, x1, y0, y1),
@@ -371,7 +380,6 @@ impl<'a> Canvas<'a> {
         };
 
         let step_x = (((src_w as u64) << 16) / (dst_w as u64)) as u32;
-        let step_y = (((src_h as u64) << 16) / (dst_h as u64)) as u32;
         let src_stride = src_w * 3;
         let dst_stride = self.phys_w * 3;
 
@@ -409,31 +417,118 @@ impl<'a> Canvas<'a> {
                 }
             }
             Orientation::Landscape90 => {
-                let fy_start = ((dst_h - 1) as u32).wrapping_mul(step_y);
-                for py in py0..py1 {
-                    let sx = ((py - x0) as u64 * src_w as u64 / dst_w as u64) as usize;
-                    let sx3 = sx * 3;
-                    let drow = &mut self.fb[py * dst_stride + px0 * 3..py * dst_stride + px1 * 3];
-                    let mut fy = fy_start;
-                    for px_out in drow.chunks_exact_mut(3) {
-                        let so = ((fy >> 16) as usize) * src_stride + sx3;
-                        px_out.copy_from_slice(&src_bgr[so..so + 3]);
-                        fy = fy.wrapping_sub(step_y);
+                const TILE: usize = 16;
+                let mut tile = [0u8; TILE * TILE * 3];
+                let mut sy_lut = [0usize; TILE];
+                let mut sx3_lut = [0usize; TILE];
+
+                let mut by = 0;
+                while by < dst_h {
+                    let th = (dst_h - by).min(TILE);
+                    for ty in 0..th {
+                        sy_lut[ty] = if dst_h == src_h {
+                            by + ty
+                        } else {
+                            ((by + ty) as u64 * src_h as u64 / dst_h as u64) as usize
+                        };
                     }
+                    let px_start = self.phys_w - (y0 + by + th);
+
+                    let mut bx = 0;
+                    while bx < dst_w {
+                        let tw = (dst_w - bx).min(TILE);
+                        for tx in 0..tw {
+                            let sx = if dst_w == src_w {
+                                bx + tx
+                            } else {
+                                ((bx + tx) as u64 * src_w as u64 / dst_w as u64) as usize
+                            };
+                            sx3_lut[tx] = sx * 3;
+                        }
+
+                        // 1) Lectura secuencial por filas de `src_bgr` -> transposición en L1
+                        for ty in 0..th {
+                            let row_off = sy_lut[ty] * src_stride;
+                            let rev_ty = th - 1 - ty;
+                            for tx in 0..tw {
+                                let s = row_off + sx3_lut[tx];
+                                let d = (tx * TILE + rev_ty) * 3;
+                                tile[d] = src_bgr[s];
+                                tile[d + 1] = src_bgr[s + 1];
+                                tile[d + 2] = src_bgr[s + 2];
+                            }
+                        }
+
+                        // 2) Escritura secuencial por filas al framebuffer físico
+                        let copy_bytes = th * 3;
+                        for tx in 0..tw {
+                            let py = x0 + bx + tx;
+                            let d0 = py * dst_stride + px_start * 3;
+                            let t0 = tx * (TILE * 3);
+                            self.fb[d0..d0 + copy_bytes]
+                                .copy_from_slice(&tile[t0..t0 + copy_bytes]);
+                        }
+
+                        bx += TILE;
+                    }
+                    by += TILE;
                 }
             }
             Orientation::Landscape270 => {
-                for py in py0..py1 {
-                    let lx = self.phys_h - 1 - py;
-                    let sx = ((lx - x0) as u64 * src_w as u64 / dst_w as u64) as usize;
-                    let sx3 = sx * 3;
-                    let drow = &mut self.fb[py * dst_stride + px0 * 3..py * dst_stride + px1 * 3];
-                    let mut fy = 0u32;
-                    for px_out in drow.chunks_exact_mut(3) {
-                        let so = ((fy >> 16) as usize) * src_stride + sx3;
-                        px_out.copy_from_slice(&src_bgr[so..so + 3]);
-                        fy = fy.wrapping_add(step_y);
+                const TILE: usize = 16;
+                let mut tile = [0u8; TILE * TILE * 3];
+                let mut sy_lut = [0usize; TILE];
+                let mut sx3_lut = [0usize; TILE];
+
+                let mut by = 0;
+                while by < dst_h {
+                    let th = (dst_h - by).min(TILE);
+                    for ty in 0..th {
+                        sy_lut[ty] = if dst_h == src_h {
+                            by + ty
+                        } else {
+                            ((by + ty) as u64 * src_h as u64 / dst_h as u64) as usize
+                        };
                     }
+                    let px_start = y0 + by;
+
+                    let mut bx = 0;
+                    while bx < dst_w {
+                        let tw = (dst_w - bx).min(TILE);
+                        for tx in 0..tw {
+                            let sx = if dst_w == src_w {
+                                bx + tx
+                            } else {
+                                ((bx + tx) as u64 * src_w as u64 / dst_w as u64) as usize
+                            };
+                            sx3_lut[tx] = sx * 3;
+                        }
+
+                        // 1) Lectura secuencial por filas de `src_bgr` -> transposición en L1
+                        for ty in 0..th {
+                            let row_off = sy_lut[ty] * src_stride;
+                            for tx in 0..tw {
+                                let s = row_off + sx3_lut[tx];
+                                let d = (tx * TILE + ty) * 3;
+                                tile[d] = src_bgr[s];
+                                tile[d + 1] = src_bgr[s + 1];
+                                tile[d + 2] = src_bgr[s + 2];
+                            }
+                        }
+
+                        // 2) Escritura secuencial por filas al framebuffer físico
+                        let copy_bytes = th * 3;
+                        for tx in 0..tw {
+                            let py = self.phys_h - 1 - (x0 + bx + tx);
+                            let d0 = py * dst_stride + px_start * 3;
+                            let t0 = tx * (TILE * 3);
+                            self.fb[d0..d0 + copy_bytes]
+                                .copy_from_slice(&tile[t0..t0 + copy_bytes]);
+                        }
+
+                        bx += TILE;
+                    }
+                    by += TILE;
                 }
             }
         }

@@ -1,7 +1,7 @@
 use crate::kernel::{
     ArbiterCommand, AudioCommand, C6Command, DashboardCommand, DateTime, DisplayCommand, Event, EventBus, ExpanderCommand, FsCommand, FsDirKind, FsStr, I2cCommand,
     ImuCommand, LedAction, LedColor, NetCommand, Orientation, PowerCommand, PsramCommand, RtcCommand, SdCommand, SmpCommand,
-    TerminalCommand, TouchCommand, WifiCommand,
+    TerminalCommand, TouchCommand, VideoCommand, WifiCommand,
 };
 use crate::platform::{boot, console, system, timer};
 
@@ -249,11 +249,35 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
             None => console::warn!("shell", "Uso: aud <nombre>"),
         },
         "vid" => match parts.next() {
-            Some(target) => bus.emit(Event::Fs(FsCommand::Open {
-                kind: FsDirKind::Vid,
-                target: FsStr::from_str(target),
-            })),
-            None => console::warn!("shell", "Uso: vid <nombre>"),
+            Some("stop") => bus.emit(Event::Video(VideoCommand::Stop)),
+            Some("pause") => bus.emit(Event::Video(VideoCommand::Pause)),
+            Some("resume") => bus.emit(Event::Video(VideoCommand::Resume)),
+            Some("toggle") => bus.emit(Event::Video(VideoCommand::TogglePause)),
+            Some("status") => bus.emit(Event::Video(VideoCommand::Status)),
+            Some("seek") => match parts.next().and_then(parse_seek_arg) {
+                Some((seconds, absolute)) => {
+                    bus.emit(Event::Video(VideoCommand::Seek { seconds, absolute }));
+                }
+                None => console::warn!("shell", "Uso: vid seek <+seg|-seg|seg|min:seg>"),
+            },
+            Some("--loop") => match parts.next() {
+                Some(target) => bus.emit(Event::Video(VideoCommand::Play {
+                    target: FsStr::from_str(target),
+                    looping: true,
+                })),
+                None => console::warn!("shell", "Uso: vid <nombre> [--loop]"),
+            },
+            Some(target) => {
+                let looping = matches!(parts.next(), Some("--loop"));
+                bus.emit(Event::Video(VideoCommand::Play {
+                    target: FsStr::from_str(target),
+                    looping,
+                }));
+            }
+            None => console::warn!(
+                "shell",
+                "Uso: vid <nombre> [--loop] | vid <pause|resume|toggle|stop|seek <+/-s|s|m:s>|status>"
+            ),
         },
         "arbiter" => match parts.next() {
             None | Some("status") => bus.emit(Event::Arbiter(ArbiterCommand::Status)),
@@ -402,4 +426,25 @@ fn parse_datetime(date: &str, time: &str) -> Option<DateTime> {
         min,
         sec,
     })
+}
+
+fn parse_seek_arg(s: &str) -> Option<(i32, bool)> {
+    if let Some(rest) = s.strip_prefix('+') {
+        let secs = rest.parse::<i32>().ok()?;
+        return Some((secs, false));
+    }
+    if let Some(rest) = s.strip_prefix('-') {
+        let secs = rest.parse::<i32>().ok()?;
+        return Some((-secs, false));
+    }
+    if let Some((m, sec)) = s.split_once(':') {
+        let mins = m.parse::<i32>().ok()?;
+        let secs = sec.parse::<i32>().ok()?;
+        if mins < 0 || !(0..60).contains(&secs) {
+            return None;
+        }
+        return Some((mins.saturating_mul(60).saturating_add(secs), true));
+    }
+    let secs = s.parse::<i32>().ok()?;
+    Some((secs, true))
 }

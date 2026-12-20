@@ -299,6 +299,7 @@ pub enum DisplayCommand {
     DumpRegs,
     Terminal(CommandLine, KbdState),
     ShowImage { raw_offset: u32, raw_len: u32 },
+    ShowVideoFrame { width: u16, height: u16 },
 }
 
 #[derive(Clone, Copy)]
@@ -421,8 +422,30 @@ pub enum AudioCommand {
     Test,
     PlayPsram { offset: u32, len: u32 },
     Stop,
+    VideoStart {
+        sample_rate: u32,
+        channels: u16,
+        bits_per_sample: u16,
+    },
+    VideoPcm {
+        offset: u32,
+        len: u32,
+    },
+    VideoPause(bool),
+    VideoFlush,
 }
 
+#[derive(Clone, Copy)]
+pub enum VideoCommand {
+    Play { target: FsStr<96>, looping: bool },
+    Pause,
+    Resume,
+    TogglePause,
+    Stop,
+    /// Salto relativo (`+10`, `-5`, `absolute: false`) o absoluto (`30`, `1:30`, `absolute: true`).
+    Seek { seconds: i32, absolute: bool },
+    Status,
+}
 pub enum Event {
     BootComplete,
     Tick(u32),
@@ -456,4 +479,5 @@ pub enum Event {
     Wifi(WifiCommand),
     Net(NetCommand),
     Audio(AudioCommand),
+    Video(VideoCommand),
 }

@@ -9,6 +9,7 @@ use esp_hal::{
 use crate::kernel::{
     DashboardCommand, DashboardData, DisplayCommand, DisplayEvent, CommandLine, Event, EventBus, ExpanderCommand, ExpanderEvent, KbdState, Slice,
 };
+use crate::drivers::hw_ppa;
 use crate::platform::{console, psram, system};
 use crate::media::{self, ImageInfo, MediaError};
 use crate::gfx::{self, Canvas, Color, Orientation, Rect, draw_card};
@@ -199,6 +200,7 @@ const CACHE_MAP_ALL_DATA: u32 = 0x33;
 
 unsafe extern "C" {
     fn Cache_WriteBack_Addr(map: u32, addr: u32, size: u32) -> i32;
+    fn Cache_Invalidate_Addr(map: u32, addr: u32, size: u32) -> i32;
 }
 
 /// Commit seguro para ESP32-P4 v1.3:
@@ -215,6 +217,20 @@ fn commit_clean(dpi: &mut DsiDpi<'static>) {
         Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, fb_addr, fb_len);
     }
 
+    dpi.commit();
+
+    // Write-back x2 de los descriptores LLI[0..2] en L2MEM usando el puntero real del VDMA
+    let llp = VDMA::regs().ch(0).llp0().read().bits() & !0x3F;
+    if (0x4FF0_0040..=0x4FFB_FF00).contains(&llp) {
+        unsafe {
+            Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, llp - 0x40, 0xC0);
+            Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, llp - 0x40, 0xC0);
+        }
+    }
+}
+
+/// Commit para frames escritos directamente en PSRAM por DMA/PPA.
+fn commit_dma(dpi: &mut DsiDpi<'static>) {
     dpi.commit();
 
     // Write-back x2 de los descriptores LLI[0..2] en L2MEM usando el puntero real del VDMA
@@ -258,6 +274,10 @@ pub struct Display {
     state: DisplayState,
     orientation: Orientation,
     view: ActiveView,
+    ppa_warned: bool,
+    video_bg_clean: u8,
+    video_last_geom: (u16, u16, Orientation),
+    video_frames: u32,
 }
 
 impl Display {
@@ -266,6 +286,10 @@ impl Display {
             state: DisplayState::Idle { dsi, vdma },
             orientation: Orientation::Portrait0,
             view: ActiveView::None,
+            ppa_warned: false,
+            video_bg_clean: 0,
+            video_last_geom: (0, 0, Orientation::Portrait0),
+            video_frames: 0,
         }
     }
 
@@ -526,6 +550,7 @@ impl Display {
     }
 
     fn redraw_bars(&mut self) {
+        self.video_bg_clean = 0;
         let DisplayState::Active(dpi) = &mut self.state else {
             console::warn!("disp", "Pantalla no iniciada (usa 'disp init')");
             return;
@@ -541,6 +566,7 @@ impl Display {
     }
 
     fn redraw_fill(&mut self, color: u16) {
+        self.video_bg_clean = 0;
         let DisplayState::Active(dpi) = &mut self.state else {
             console::warn!("disp", "Pantalla no iniciada (usa 'disp init')");
             return;
@@ -557,6 +583,7 @@ impl Display {
     }
 
     fn set_orientation(&mut self, orientation: Orientation) {
+        self.video_bg_clean = 0;
         self.orientation = orientation;
         console::info!("disp", "Orientacion -> {}", orientation.as_str());
         if !matches!(self.state, DisplayState::Active(_)) {
@@ -571,6 +598,7 @@ impl Display {
     }
 
     fn redraw_dashboard(&mut self, data: DashboardData) {
+        self.video_bg_clean = 0;
         if matches!(self.view, ActiveView::Terminal(_, _) | ActiveView::Image(_)) {
             return;
         }
@@ -586,6 +614,7 @@ impl Display {
     }
 
     fn redraw_terminal(&mut self, input: CommandLine, kbd: KbdState) {
+        self.video_bg_clean = 0;
         self.view = ActiveView::Terminal(input, kbd);
         let DisplayState::Active(dpi) = &mut self.state else {
             return;
@@ -637,6 +666,7 @@ impl Display {
     }
 
     fn redraw_image(&mut self, info: ImageInfo) {
+        self.video_bg_clean = 0;
         let DisplayState::Active(dpi) = &mut self.state else {
             return;
         };
@@ -647,23 +677,155 @@ impl Display {
             console::warn!("disp", "PSRAM no disponible para superficie de imagen");
             return;
         };
+
         let t0 = system::uptime_ms();
-        {
-            let mut c = Canvas::new(dpi.framebuffer_mut(), WIDTH, HEIGHT, self.orientation);
-            c.blit_bgr_fit(src_bgr, info.width as usize, info.height as usize);
+        let fb = dpi.framebuffer_mut();
+        fill_solid(fb, (0, 0, 0));
+        unsafe {
+            Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, fb.as_ptr() as u32, fb.len() as u32);
         }
-        commit_clean(dpi);
-        console::info!(
-            "disp",
-            "Imagen {}x{} ({}) + commit en {} ms",
-            info.width,
-            info.height,
-            self.orientation.as_str(),
-            system::uptime_ms().saturating_sub(t0),
+
+        let res = hw_ppa::srm_blit_bgr_fit(
+            src_bgr,
+            info.width as usize,
+            info.height as usize,
+            fb,
+            WIDTH,
+            HEIGHT,
+            self.orientation,
+            !media::last_decode_was_hw(),
         );
+        let t1 = system::uptime_ms();
+
+        match res {
+            Ok(()) => {
+                commit_dma(dpi);
+                let t2 = system::uptime_ms();
+                console::info!(
+                    "disp",
+                    "Imagen {}x{} ({}) PPA={}ms commit={}ms",
+                    info.width,
+                    info.height,
+                    self.orientation.as_str(),
+                    t1.saturating_sub(t0),
+                    t2.saturating_sub(t1),
+                );
+            }
+            Err(e) => {
+                if !self.ppa_warned {
+                    self.ppa_warned = true;
+                    console::warn!("disp", "PPA fallo ({:?}), usando CPU fallback", e);
+                }
+                {
+                    let mut c = Canvas::new(dpi.framebuffer_mut(), WIDTH, HEIGHT, self.orientation);
+                    c.blit_bgr_fit(src_bgr, info.width as usize, info.height as usize);
+                }
+                commit_clean(dpi);
+                console::info!(
+                    "disp",
+                    "Imagen {}x{} ({}) CPU+commit={}ms",
+                    info.width,
+                    info.height,
+                    self.orientation.as_str(),
+                    system::uptime_ms().saturating_sub(t0),
+                );
+            }
+        }
+    }
+
+    fn show_video_frame(&mut self, width: u16, height: u16) {
+        let info = ImageInfo {
+            width,
+            height,
+            format: "MJPEG",
+        };
+        self.view = ActiveView::Image(info);
+        let DisplayState::Active(dpi) = &mut self.state else {
+            return;
+        };
+        let px_bytes = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(3);
+        let Some(src_bgr) = (unsafe { psram::slice_at(media::MEDIA_RGB_OFFSET, px_bytes) }) else {
+            return;
+        };
+
+        let geom = (width, height, self.orientation);
+        if self.video_last_geom != geom {
+            self.video_last_geom = geom;
+            self.video_bg_clean = 0;
+        }
+
+        let t0 = system::uptime_ms();
+        let fb = dpi.framebuffer_mut();
+        let fb_bit: u8 = if (src_bgr.as_ptr() as usize).wrapping_sub(fb.as_ptr() as usize)
+            == media::MEDIA_RGB_OFFSET
+        {
+            1
+        } else {
+            2
+        };
+
+        // Limpiar barras negras 1 sola vez por framebuffer (y flushear para que no queden líneas sucias en DCache)
+        if (self.video_bg_clean & fb_bit) == 0 {
+            fill_solid(fb, (0, 0, 0));
+            unsafe {
+                Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, fb.as_ptr() as u32, fb.len() as u32);
+            }
+            self.video_bg_clean |= fb_bit;
+        }
+
+        let res = hw_ppa::srm_blit_bgr_fit(
+            src_bgr,
+            width as usize,
+            height as usize,
+            fb,
+            WIDTH,
+            HEIGHT,
+            self.orientation,
+            !media::last_decode_was_hw(),
+        );
+        let t1 = system::uptime_ms();
+
+        match res {
+            Ok(()) => {
+                commit_dma(dpi);
+                let t2 = system::uptime_ms();
+                self.video_frames = self.video_frames.wrapping_add(1);
+                if self.video_frames % 30 == 1 {
+                    console::info!(
+                        "disp",
+                        "vid-hw: ppa={}ms commit={}ms",
+                        t1.saturating_sub(t0),
+                        t2.saturating_sub(t1),
+                    );
+                }
+            }
+            Err(e) => {
+                if !self.ppa_warned {
+                    self.ppa_warned = true;
+                    console::warn!("disp", "PPA fallo ({:?}), usando CPU fallback", e);
+                }
+                if media::last_decode_was_hw() {
+                    unsafe {
+                        Cache_Invalidate_Addr(
+                            CACHE_MAP_ALL_DATA,
+                            src_bgr.as_ptr() as u32,
+                            px_bytes as u32,
+                        );
+                    }
+                }
+                {
+                    let mut c = Canvas::new(dpi.framebuffer_mut(), WIDTH, HEIGHT, self.orientation);
+                    c.blit_bgr_fit(src_bgr, width as usize, height as usize);
+                }
+                commit_clean(dpi);
+            }
+        }
     }
 
     fn redraw_demo(&mut self) {
+        self.video_bg_clean = 0;
         self.view = ActiveView::Demo;
         let DisplayState::Active(dpi) = &mut self.state else {
             console::warn!("disp", "Pantalla no iniciada (usa 'disp init')");
@@ -777,8 +939,12 @@ impl Slice for Display {
                 DisplayCommand::Demo => self.redraw_demo(),
                 DisplayCommand::SetOrientation(orient) => self.set_orientation(orient),
                 DisplayCommand::Dashboard(data) => self.redraw_dashboard(data),
-                DisplayCommand::Terminal(input, kbd) => self.redraw_terminal(input, kbd),                DisplayCommand::ShowImage { raw_offset, raw_len } => {
+                DisplayCommand::Terminal(input, kbd) => self.redraw_terminal(input, kbd),
+                DisplayCommand::ShowImage { raw_offset, raw_len } => {
                     self.show_image(raw_offset as usize, raw_len as usize);
+                }
+                DisplayCommand::ShowVideoFrame { width, height } => {
+                    self.show_video_frame(width, height);
                 }
             },
             &Event::Dashboard(DashboardCommand::On) => {

@@ -7,7 +7,7 @@ pub use event::{
     ArbiterCommand, AudioCommand, CommandLine, Core1Job, Core1Result, C6Command, DashboardCommand, DashboardData, DateTime, DisplayCommand, DisplayEvent,
     Event, ExpanderCommand, ExpanderEvent, I2cCommand, ImuCommand, ImuData, KbdState, FsCommand, FsDirKind, FsStr,
     LedAction, LedColor, NetCommand, Orientation, PowerCommand, PowerSample, PsramCommand, RtcCommand, SdCommand, SmpCommand,
-    Telemetry, TerminalCommand, TouchCommand, TouchFrame, TouchPoint, WifiCommand,
+    Telemetry, TerminalCommand, TouchCommand, TouchFrame, TouchPoint, VideoCommand, WifiCommand,
 };
 
 use alloc::boxed::Box;

@@ -1,5 +1,6 @@
 pub mod fat32;
 pub mod vfs;
+pub mod video_stream;
 
 use crate::drivers::sd::SdError;
 pub use crate::kernel::FsDirKind as DirKind;

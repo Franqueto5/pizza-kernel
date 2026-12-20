@@ -4,7 +4,10 @@ use esp_hal::peripherals::{DMA_CH0, GPIO30, GPIO31, GPIO32, GPIO33};
 
 use crate::drivers::{es8311, i2s0};
 use crate::kernel::{AudioCommand, Event, EventBus, ExpanderCommand, Slice};
-use crate::media::wav::{self, WavResampler};
+use crate::media::{
+    self,
+    wav::{self, WavInfo, WavResampler},
+};
 use crate::platform::{console, psram, system};
 
 /// Cuarto de onda senoidal (0°..90° en 16 pasos, amplitud pico ±14000 para cero recorte en 2 W 8 Ω).
@@ -41,6 +44,57 @@ struct WavStream {
     tail_silence: u8,
 }
 
+/// Anillo PCM de 1 MiB en PSRAM (`MEDIA_RAW + 4 MiB`, ~5.9 s @ 44.1 kHz stereo 16-bit).
+const VIDEO_PCM_RING_OFFSET: usize = media::MEDIA_RAW_OFFSET + 4 * 1024 * 1024;
+const VIDEO_PCM_RING_CAP: usize = 1024 * 1024;
+
+struct VideoAudioStream {
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    read_pos: usize,
+    write_pos: usize,
+    used: usize,
+    paused: bool,
+    write_idx: usize,
+}
+
+impl VideoAudioStream {
+    fn push_stereo_44k(&mut self, ring: &mut [u8], data: &[u8]) {
+        let free = ring.len().saturating_sub(self.used);
+        let to_write = data.len().min(free) & !3; // siempre múltiplo de 4 B (1 frame stereo)
+        if to_write == 0 {
+            return;
+        }
+        let first = to_write.min(ring.len() - self.write_pos);
+        ring[self.write_pos..self.write_pos + first].copy_from_slice(&data[..first]);
+        let rem = to_write - first;
+        if rem > 0 {
+            ring[..rem].copy_from_slice(&data[first..to_write]);
+        }
+        self.write_pos = (self.write_pos + to_write) % ring.len();
+        self.used += to_write;
+    }
+
+    fn pop_stereo_44k(&mut self, ring: &[u8], out: &mut [u8]) -> usize {
+        let avail = self.used.min(out.len()) & !3;
+        if avail > 0 {
+            let first = avail.min(ring.len() - self.read_pos);
+            out[..first].copy_from_slice(&ring[self.read_pos..self.read_pos + first]);
+            let rem = avail - first;
+            if rem > 0 {
+                out[first..avail].copy_from_slice(&ring[..rem]);
+            }
+            self.read_pos = (self.read_pos + avail) % ring.len();
+            self.used -= avail;
+        }
+        if avail < out.len() {
+            out[avail..].fill(0);
+        }
+        avail
+    }
+}
+
 pub struct Audio {
     // Propiedad exclusiva de pines I2S0 y canal DMA_CH0 para evitar colisiones en compilación
     _dma: DMA_CH0<'static>,
@@ -54,6 +108,7 @@ pub struct Audio {
     amp_on: bool,
     chip_id: [u8; 3],
     stream: Option<WavStream>,
+    video_stream: Option<VideoAudioStream>,
 }
 
 impl Audio {
@@ -76,6 +131,7 @@ impl Audio {
             amp_on: false,
             chip_id: [0; 3],
             stream: None,
+            video_stream: None,
         }
     }
 
@@ -283,7 +339,8 @@ impl Audio {
     }
 
     fn stop_stream(&mut self, quiet: bool) {
-        if self.stream.take().is_some() {
+        let had_any = self.stream.take().is_some() || self.video_stream.take().is_some();
+        if had_any {
             if self.ready {
                 i2s0::clear_ring_now();
             }
@@ -295,8 +352,139 @@ impl Audio {
         }
     }
 
+    fn video_start(
+        &mut self,
+        sample_rate: u32,
+        channels: u16,
+        bits_per_sample: u16,
+        bus: &mut EventBus,
+    ) {
+        if !self.ready {
+            self.init(bus);
+            if !self.ready {
+                return;
+            }
+        }
+        self.stop_stream(true);
+        self.video_stream = Some(VideoAudioStream {
+            sample_rate,
+            channels,
+            bits_per_sample,
+            read_pos: 0,
+            write_pos: 0,
+            used: 0,
+            paused: false,
+            write_idx: i2s0::begin_stream(),
+        });
+    }
+
+    fn video_push_pcm(&mut self, offset: usize, len: usize) {
+        if !self.ready || len == 0 {
+            return;
+        }
+        if offset.saturating_add(len) > VIDEO_PCM_RING_OFFSET {
+            return;
+        }
+        let Some(vs) = self.video_stream.as_mut() else {
+            return;
+        };
+        let Some(src) = (unsafe { psram::slice_at(offset, len) }) else {
+            return;
+        };
+        let Some(ring) = (unsafe { psram::slice_at(VIDEO_PCM_RING_OFFSET, VIDEO_PCM_RING_CAP) }) else {
+            return;
+        };
+
+        // Camino rápido sin resampleo: 44.1 kHz 16-bit stereo directo al anillo.
+        if vs.sample_rate == i2s0::SAMPLE_RATE && vs.channels == 2 && vs.bits_per_sample == 16 {
+            vs.push_stereo_44k(ring, src);
+        } else {
+            let block_align = usize::from(vs.channels) * usize::from(vs.bits_per_sample / 8);
+            if block_align == 0 || len < block_align {
+                return;
+            }
+            let info = WavInfo {
+                sample_rate: vs.sample_rate,
+                channels: vs.channels,
+                bits_per_sample: vs.bits_per_sample,
+                data_offset: 0,
+                data_len: len,
+                total_src_frames: (len / block_align) as u32,
+                duration_ms: 0,
+            };
+            let mut resampler = WavResampler::new(info, i2s0::SAMPLE_RATE);
+            let mut tmp = [0u8; 1024];
+            while !resampler.is_finished() {
+                let produced = resampler.fill_stereo_i16(src, &mut tmp);
+                if produced == 0 {
+                    break;
+                }
+                vs.push_stereo_44k(ring, &tmp[..produced * 4]);
+            }
+        }
+
+        if !vs.paused {
+            self.pump_video_stream();
+        }
+    }
+
+    fn video_pause(&mut self, paused: bool) {
+        let Some(vs) = self.video_stream.as_mut() else {
+            return;
+        };
+        vs.paused = paused;
+        if paused && self.ready {
+            i2s0::clear_ring_now();
+        } else if !paused && self.ready {
+            vs.write_idx = i2s0::begin_stream();
+            self.pump_video_stream();
+        }
+    }
+
+    fn video_flush(&mut self) {
+        let Some(vs) = self.video_stream.as_mut() else {
+            return;
+        };
+        vs.read_pos = 0;
+        vs.write_pos = 0;
+        vs.used = 0;
+        if self.ready {
+            i2s0::clear_ring_now();
+            vs.write_idx = i2s0::begin_stream();
+        }
+    }
+
+    fn pump_video_stream(&mut self) {
+        if !self.ready {
+            return;
+        }
+        let Some(vs) = self.video_stream.as_mut() else {
+            return;
+        };
+        if vs.paused {
+            return;
+        }
+        let Some(ring) = (unsafe { psram::slice_at(VIDEO_PCM_RING_OFFSET, VIDEO_PCM_RING_CAP) }) else {
+            return;
+        };
+
+        let muted = self.muted;
+        let mut write_idx = vs.write_idx;
+        while i2s0::try_write_slot(&mut write_idx, |buf| {
+            vs.pop_stereo_44k(ring, buf);
+            if muted {
+                buf.fill(0);
+            }
+        }) {}
+        vs.write_idx = write_idx;
+    }
+
     fn pump_stream(&mut self) {
         if !self.ready {
+            return;
+        }
+        if self.video_stream.is_some() {
+            self.pump_video_stream();
             return;
         }
         let Some(st) = self.stream.as_mut() else {
@@ -376,7 +564,7 @@ impl Slice for Audio {
         "audio"
     }
 
-fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
+    fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::BootComplete => {
                 console::info!(
@@ -403,6 +591,16 @@ fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
                     self.play_psram(offset as usize, len as usize, bus);
                 }
                 AudioCommand::Stop => self.stop_stream(false),
+                AudioCommand::VideoStart {
+                    sample_rate,
+                    channels,
+                    bits_per_sample,
+                } => self.video_start(sample_rate, channels, bits_per_sample, bus),
+                AudioCommand::VideoPcm { offset, len } => {
+                    self.video_push_pcm(offset as usize, len as usize);
+                }
+                AudioCommand::VideoPause(paused) => self.video_pause(paused),
+                AudioCommand::VideoFlush => self.video_flush(),
             },
             _ => {}
         }

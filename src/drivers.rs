@@ -4,6 +4,8 @@ pub mod c6_proto;
 pub mod display;
 pub mod es8311;
 pub mod expander;
+pub mod hw_jpeg;
+pub mod hw_ppa;
 pub mod gpio;
 pub mod i2c;
 pub mod i2s0;

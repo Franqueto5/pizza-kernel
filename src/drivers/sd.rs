@@ -65,6 +65,7 @@ pub struct SdCard {
     info: Option<CardInfo>,
     vol: Option<Fat32Volume>,
     stream_write: Option<crate::fs::vfs::ActiveStreamWrite>,
+    video: Option<crate::fs::video_stream::ActiveVideo>,
 }
 impl SdCard {
     #[allow(clippy::too_many_arguments)]
@@ -90,6 +91,7 @@ impl SdCard {
             info: None,
             vol: None,
             stream_write: None,
+            video: None,
         }
     }
 
@@ -110,6 +112,7 @@ impl SdCard {
     fn init_card(&mut self) -> Result<CardInfo, SdError> {
         self.info = None;
         self.vol = None;
+        self.stream_write = None;
         self.stream_write = None;
         Self::enable_ldo_vo4_3v3();
         if !self.is_inserted() {
@@ -352,6 +355,33 @@ impl SdCard {
     }
 }
 
+fn check_card_status(resp0: u32) -> Result<(), SdError> {
+    if (resp0 & 0xFFFF_E008) != 0 {
+        return Err(SdError::CardStatus(resp0));
+    }
+    Ok(())
+}
+
+fn retry_sd_io<F>(mut op: F) -> Result<(), SdError>
+where
+    F: FnMut() -> Result<u32, SdHostError>,
+{
+    let mut last_err = SdError::Timeout;
+    for attempt in 0..3u8 {
+        match op().map_err(SdError::from).and_then(check_card_status) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e;
+                let _ = sdhost::wait_not_busy(250);
+                if attempt < 2 {
+                    console::warn!("sd", "Error transitorio SD ({:?}), reintento {}/2...", e, attempt + 1);
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 impl BlockDevice for SdCard {
     fn num_blocks(&self) -> u64 {
         self.info.map(|i| i.total_sectors).unwrap_or(0)
@@ -366,11 +396,7 @@ impl BlockDevice for SdCard {
         } else {
             lba.checked_mul(512).ok_or(SdError::UnsupportedCard)?
         };
-        let resp0 = sdhost::read_bytes_dma(0, 17, addr, buf)?;
-        if (resp0 & 0xFFFF_E008) != 0 {
-            return Err(SdError::CardStatus(resp0));
-        }
-        Ok(())
+        retry_sd_io(|| sdhost::read_bytes_dma(0, 17, addr, buf))
     }
 
     fn write_block(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), SdError> {
@@ -385,12 +411,9 @@ impl BlockDevice for SdCard {
         } else {
             lba.checked_mul(512).ok_or(SdError::UnsupportedCard)?
         };
-        let resp0 = sdhost::write_block_dma(0, 24, addr, buf)?;
-        if (resp0 & 0xFFFF_E008) != 0 {
-            return Err(SdError::CardStatus(resp0));
-        }
-        Ok(())
+        retry_sd_io(|| sdhost::write_block_dma(0, 24, addr, buf))
     }
+
     fn write_zero_blocks(&mut self, lba: u32, count: u32) -> Result<(), SdError> {
         let _write_lease =
             arbiter::try_acquire(ResourceId::SdWrite, Owner::Core0Sd, Access::WriteExclusive)
@@ -408,10 +431,7 @@ impl BlockDevice for SdCard {
                     .checked_mul(512)
                     .ok_or(SdError::UnsupportedCard)?
             };
-            let resp0 = sdhost::write_zero_blocks_dma(0, addr, chunk)?;
-            if (resp0 & 0xFFFF_E008) != 0 {
-                return Err(SdError::CardStatus(resp0));
-            }
+            retry_sd_io(|| sdhost::write_zero_blocks_dma(0, addr, chunk))?;
             done += chunk as u32;
         }
         Ok(())
@@ -440,11 +460,9 @@ impl BlockDevice for SdCard {
             };
             let byte_off = (done as usize) * 512;
             let byte_len = (chunk as usize) * 512;
-            let resp0 =
-                sdhost::read_blocks_dma(0, addr, &mut buf[byte_off..byte_off + byte_len])?;
-            if (resp0 & 0xFFFF_E008) != 0 {
-                return Err(SdError::CardStatus(resp0));
-            }
+            retry_sd_io(|| {
+                sdhost::read_blocks_dma(0, addr, &mut buf[byte_off..byte_off + byte_len])
+            })?;
             done += chunk;
         }
         Ok(())
@@ -476,15 +494,13 @@ impl BlockDevice for SdCard {
             };
             let byte_off = (done as usize) * 512;
             let byte_len = (chunk as usize) * 512;
-            let resp0 = sdhost::write_blocks_dma(0, addr, &buf[byte_off..byte_off + byte_len])?;
-            if (resp0 & 0xFFFF_E008) != 0 {
-                return Err(SdError::CardStatus(resp0));
-            }
+            retry_sd_io(|| {
+                sdhost::write_blocks_dma(0, addr, &buf[byte_off..byte_off + byte_len])
+            })?;
             done += chunk;
         }
         Ok(())
     }
-    
 }
 
 impl Slice for SdCard {
@@ -507,6 +523,7 @@ impl Slice for SdCard {
                 SdCommand::Dump(lba) => self.dump_sector(lba),
                 SdCommand::Format => {
                     self.vol = None;
+                    self.video = None;
                     match crate::fs::fat32::format_fat32(self) {
                         Ok(rep) => {
                             console::info!(
@@ -529,6 +546,20 @@ impl Slice for SdCard {
                 crate::fs::vfs::handle_command(&mut vol, &mut stream, self, cmd, bus);
                 self.vol = vol;
                 self.stream_write = stream;
+            }
+            &Event::Video(cmd) => {
+                let vol = self.vol.take();
+                let mut video = self.video.take();
+                crate::fs::video_stream::handle_command(&vol, &mut video, self, cmd, bus);
+                self.vol = vol;
+                self.video = video;
+            }
+            Event::FastTick if self.video.is_some() => {
+                let vol = self.vol.take();
+                let mut video = self.video.take();
+                crate::fs::video_stream::tick(&vol, &mut video, self, bus);
+                self.vol = vol;
+                self.video = video;
             }
             _ => {}
         }
