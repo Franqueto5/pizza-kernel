@@ -554,7 +554,7 @@ impl Slice for SdCard {
                 self.vol = vol;
                 self.video = video;
             }
-            Event::FastTick if self.video.is_some() => {
+            Event::MediaTick if self.video.is_some() => {
                 let vol = self.vol.take();
                 let mut video = self.video.take();
                 crate::fs::video_stream::tick(&vol, &mut video, self, bus);

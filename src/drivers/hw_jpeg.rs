@@ -606,7 +606,7 @@ fn reset_dma2d_ch0() {
     reg_modify(DMA2D_IN_CONF0_CH0, 1 << 24, 0);
 }
 
-fn configure_dma2d_ch0(hdr: &ParsedHeader, tx_desc_addr: u32, rx_desc_addr: u32) {
+fn configure_dma2d_ch0(hdr: &ParsedHeader, tx_desc_addr: u32, rx_desc_addr: u32, rgb565: bool) {
     reset_dma2d_ch0();
 
     // TX CH0: burst 128 B (4 << 6), dscr_burst_en (1 << 2), macro_block NONE (3 << 9), reorder=0
@@ -631,8 +631,12 @@ fn configure_dma2d_ch0(hdr: &ParsedHeader, tx_desc_addr: u32, rx_desc_addr: u32)
         SampleMode::Yuv444 => 2,
         SampleMode::Yuv422 | SampleMode::Yuv420 => 0,
     };
-    // OUTPUT_SEL[1:0] = 1 (RGB888) | 3B_PROC_EN[2] = 1 | INPUT_SEL[5:3]
-    reg_write(DMA2D_IN_COLOR_CONVERT_CH0, 1 | (1 << 2) | (input_sel << 3));
+    // OUTPUT_SEL[1:0]: 0 = RGB565, 1 = RGB888 | 3B_PROC_EN[2] = 1 | INPUT_SEL[5:3]
+    let output_sel: u32 = if rgb565 { 0 } else { 1 };
+    reg_write(
+        DMA2D_IN_COLOR_CONVERT_CH0,
+        output_sel | (1 << 2) | (input_sel << 3),
+    );
     reg_write(DMA2D_IN_SCRAMBLE_CH0, 0);
 
     // Matriz BT.601 (PARAM0..5)
@@ -656,6 +660,7 @@ fn configure_dma2d_ch0(hdr: &ParsedHeader, tx_desc_addr: u32, rx_desc_addr: u32)
 /// Decodifica un JPEG Baseline en `raw` hacia `out_bgr` (BGR888 empaquetado `origin_w x origin_h`).
 /// `out_bgr` debe estar alineado a 64 B (ej. `MEDIA_RGB` en PSRAM).
 /// Devuelve `(width, height)` en píxeles.
+#[allow(dead_code)]
 pub fn decode_bgr888(raw: &[u8], out_bgr: &mut [u8]) -> Result<(u16, u16), HwJpegError> {
     decode_bgr888_ex(raw, out_bgr, true, true)
 }
@@ -669,7 +674,18 @@ pub fn decode_bgr888_ex(
     out_dirty: bool,
     cpu_will_read: bool,
 ) -> Result<(u16, u16), HwJpegError> {
-    let out_addr = out_bgr.as_mut_ptr() as usize;
+    decode_ex(raw, out_bgr, out_dirty, cpu_will_read, false)
+}
+
+/// Decodifica JPEG Baseline a `BGR888` (`rgb565 = false`, 3 B/px) o `RGB565` (`rgb565 = true`, 2 B/px).
+pub fn decode_ex(
+    raw: &[u8],
+    out_buf: &mut [u8],
+    out_dirty: bool,
+    cpu_will_read: bool,
+    rgb565: bool,
+) -> Result<(u16, u16), HwJpegError> {
+    let out_addr = out_buf.as_mut_ptr() as usize;
     if (out_addr & 63) != 0 {
         return Err(HwJpegError::Unsupported);
     }
@@ -677,9 +693,11 @@ pub fn decode_bgr888_ex(
     ensure_init();
     let hdr = parse_headers(raw)?;
 
-    let out_bytes = (hdr.process_w as usize) * (hdr.process_h as usize) * 3;
+    let bpp = if rgb565 { 2usize } else { 3usize };
+    let pbyte: u32 = if rgb565 { 3 } else { 4 }; // 3 = 2 B/px, 4 = 3 B/px
+    let out_bytes = (hdr.process_w as usize) * (hdr.process_h as usize) * bpp;
     let out_aligned = (out_bytes + 63) & !63;
-    if out_bgr.len() < out_aligned {
+    if out_buf.len() < out_aligned {
         return Err(HwJpegError::BufferTooSmall);
     }
 
@@ -689,29 +707,27 @@ pub fn decode_bgr888_ex(
         return Err(HwJpegError::InvalidHeader);
     }
 
-    // 1) Preparar descriptores TX (1D) y RX (2D multi-bloque BGR888)
     let lo14 = scan_len & 0x3FFF;
     let hi14 = (scan_len >> 14) & 0x3FFF;
     let tx_ptr = &raw mut TX_DESC;
     let rx_ptr = &raw mut RX_DESC;
 
     unsafe {
-        (*tx_ptr).w0 = lo14 | (lo14 << 14) | (1 << 31); // en_2d=0, suc_eof=0, owner=DMA
-        (*tx_ptr).w1 = hi14 | (hi14 << 14) | (1 << 28); // pbyte=1
-        (*tx_ptr).w2 = 0;                               // mode=SINGLE
+        (*tx_ptr).w0 = lo14 | (lo14 << 14) | (1 << 31);
+        (*tx_ptr).w1 = hi14 | (hi14 << 14) | (1 << 28);
+        (*tx_ptr).w2 = 0;
         (*tx_ptr).buffer = scan_slice.as_ptr() as u32;
         (*tx_ptr).next = 0;
 
         let dma_vb = hdr.mcuy as u32;
         let dma_hb = hdr.mcux as u32;
-        (*rx_ptr).w0 = dma_vb | (dma_hb << 14) | (1 << 29) | (1 << 31); // en_2d=1, owner=DMA
-        (*rx_ptr).w1 = (hdr.process_h as u32) | ((hdr.process_w as u32) << 14) | (4 << 28); // pbyte=4 (3 B/px)
-        (*rx_ptr).w2 = 1 << 28;                                                             // mode=MULTIPLE
+        (*rx_ptr).w0 = dma_vb | (dma_hb << 14) | (1 << 29) | (1 << 31);
+        (*rx_ptr).w1 = (hdr.process_h as u32) | ((hdr.process_w as u32) << 14) | (pbyte << 28);
+        (*rx_ptr).w2 = 1 << 28;
         (*rx_ptr).buffer = out_addr as u32;
         (*rx_ptr).next = 0;
     }
 
-    // 2) Sincronizar cachés antes del DMA
     compiler_fence(Ordering::SeqCst);
     cache_wb_aligned(scan_slice.as_ptr() as usize, scan_slice.len());
     if out_dirty {
@@ -720,15 +736,13 @@ pub fn decode_bgr888_ex(
     cache_wb_aligned(tx_ptr as usize, 64);
     cache_wb_aligned(rx_ptr as usize, 64);
 
-    // 3) Configurar JPEG + 2D-DMA y disparar en orden: TX -> RX -> JPEG start
     configure_jpeg_hw(&hdr);
-    configure_dma2d_ch0(&hdr, tx_ptr as u32, rx_ptr as u32);
+    configure_dma2d_ch0(&hdr, tx_ptr as u32, rx_ptr as u32, rgb565);
 
-    reg_modify(DMA2D_OUT_LINK_CONF_CH0, 0, 1 << 21); // OUTLINK_START
-    reg_modify(DMA2D_IN_LINK_CONF_CH0, 0, 1 << 22);  // INLINK_START
+    reg_modify(DMA2D_OUT_LINK_CONF_CH0, 0, 1 << 21);
+    reg_modify(DMA2D_IN_LINK_CONF_CH0, 0, 1 << 22);
     reg_modify(JPEG_CONFIG, 0, JPEG_CFG_START);
 
-    // 4) Esperar fin de RX o error con timeout
     let t0 = system::uptime_ms();
     loop {
         let rx_raw = reg_read(DMA2D_IN_INT_RAW_CH0);
@@ -753,24 +767,22 @@ pub fn decode_bgr888_ex(
         core::hint::spin_loop();
     }
 
-    // 5) Invalidar caché de salida solo si la CPU la va a leer o si hay que compactar padding
     compiler_fence(Ordering::SeqCst);
     let needs_compact = hdr.process_w > hdr.origin_w;
     if cpu_will_read || needs_compact {
         cache_inv_aligned(out_addr, out_aligned);
     }
 
-    // 6) Si hubo padding horizontal por redondeo de MCU, compactar filas in-place
     if needs_compact {
-        let src_stride = (hdr.process_w as usize) * 3;
-        let dst_stride = (hdr.origin_w as usize) * 3;
+        let src_stride = (hdr.process_w as usize) * bpp;
+        let dst_stride = (hdr.origin_w as usize) * bpp;
         for y in 1..(hdr.origin_h as usize) {
             let src = y * src_stride;
             let dst = y * dst_stride;
-            out_bgr.copy_within(src..src + dst_stride, dst);
+            out_buf.copy_within(src..src + dst_stride, dst);
         }
         if !cpu_will_read {
-            let packed_bytes = (hdr.origin_w as usize) * (hdr.origin_h as usize) * 3;
+            let packed_bytes = (hdr.origin_w as usize) * (hdr.origin_h as usize) * bpp;
             cache_wb_aligned(out_addr, packed_bytes);
         }
     }

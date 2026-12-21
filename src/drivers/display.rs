@@ -7,18 +7,18 @@ use esp_hal::{
     peripherals::{HP_SYS_CLKRST, MIPI_DSI, MIPI_DSI_BRIDGE, MIPI_DSI_HOST, PMU, VDMA, VDMA_CH0},
 };
 use crate::kernel::{
-    DashboardCommand, DashboardData, DisplayCommand, DisplayEvent, CommandLine, Event, EventBus, ExpanderCommand, ExpanderEvent, KbdState, Slice,
+    Core1Job, DashboardCommand, DashboardData, DisplayCommand, DisplayEvent, CommandLine, Event, EventBus, ExpanderCommand, ExpanderEvent, KbdState, Slice,
 };
 use crate::drivers::hw_ppa;
-use crate::platform::{console, psram, system};
+use crate::platform::{console, psram, smp, system};
 use crate::media::{self, ImageInfo, MediaError};
 use crate::gfx::{self, Canvas, Color, Orientation, Rect, draw_card};
 use core::fmt::Write;
 pub const WIDTH: usize = 800;
 pub const HEIGHT: usize = 1280;
-const FB_BYTES: usize = WIDTH * HEIGHT * 3; // Framebuffer en PSRAM: RGB888 = 3_072_000 B
+const FB_BYTES: usize = WIDTH * HEIGHT * 2; // Framebuffer en PSRAM: RGB565 = 2_048_000 B
 const FB0_OFFSET: usize = 0;
-const FB1_OFFSET: usize = 3 * 1024 * 1024;  // 3 MiB (alineado a 64 B, > 3_072_000 B)
+const FB1_OFFSET: usize = 2 * 1024 * 1024;  // 2 MiB (alineado a 64 B, > 2_048_000 B)
 
 // Relación exacta sin deriva de redondeo entre byte clock y DPI clock:
 // - 1200 Mbps / 8 = 150 MHz byte clock
@@ -26,7 +26,7 @@ const FB1_OFFSET: usize = 3 * 1024 * 1024;  // 3 MiB (alineado a 64 B, > 3_072_0
 // - hline = 880 * 2.5 = 2200, hsa = 50, hbp = 50 (cero error fraccional por línea)
 // - Ancho de banda: 2400 Mbps disponibles vs 60 MHz * 24 bpp = 1440 Mbps requeridos.
 const DSI_LANE_BITRATE_MBPS: f32 = 1200.0;
-const DPI_CLOCK_MHZ: f32 = 60.0;
+const DPI_CLOCK_MHZ: f32 = 40.0;
 
 /// Secuencia oficial de inicialización del JD9365DA-H3 (2 lanes, RGB888, Seeed D1001).
 /// Nota: el panel reporta FMT(0x0C) = 0x70 (RGB888) y el Bridge en silicio v1.3 no tiene
@@ -61,9 +61,11 @@ const fn rgb565_to_rgb888(c: u16) -> (u8, u8, u8) {
 }
 
 fn fill_solid(fb: &mut [u8], (r, g, b): (u8, u8, u8)) {
-    // 4 píxeles = 12 bytes (3_072_000 es múltiplo exacto de 12)
-    let pat = [b, g, r, b, g, r, b, g, r, b, g, r];
-    for chunk in fb.chunks_exact_mut(12) {
+    let px = (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3);
+    let [lo, hi] = px.to_le_bytes();
+    // 4 píxeles = 8 bytes (2_048_000 es múltiplo exacto de 8)
+    let pat = [lo, hi, lo, hi, lo, hi, lo, hi];
+    for chunk in fb.chunks_exact_mut(8) {
         chunk.copy_from_slice(&pat);
     }
 }
@@ -81,7 +83,7 @@ fn draw_color_bars(fb: &mut [u8]) {
     ];
 
     let band_h = HEIGHT / PALETTE.len();
-    let row_bytes = WIDTH * 3;
+    let row_bytes = WIDTH * 2;
     for (idx, &color) in PALETTE.iter().enumerate() {
         let start = idx * band_h * row_bytes;
         let end = start + band_h * row_bytes;
@@ -270,6 +272,57 @@ enum ActiveView {
     Image(ImageInfo),
 }
 
+static PPA_CORE1_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn orient_to_u8(o: Orientation) -> u8 {
+    match o {
+        Orientation::Portrait0 => 0,
+        Orientation::Landscape90 => 1,
+        Orientation::Portrait180 => 2,
+        Orientation::Landscape270 => 3,
+    }
+}
+
+fn u8_to_orient(v: u8) -> Orientation {
+    match v {
+        1 => Orientation::Landscape90,
+        2 => Orientation::Portrait180,
+        3 => Orientation::Landscape270,
+        _ => Orientation::Portrait0,
+    }
+}
+
+fn ppa_core1_task(args: [usize; 4]) -> u32 {
+    let src_ptr = args[0] as *const u8;
+    let dst_ptr = args[1] as *mut u8;
+    let src_w = args[2] & 0xFFFF;
+    let src_h = (args[2] >> 16) & 0xFFFF;
+    let orient = u8_to_orient((args[3] & 0xFF) as u8);
+    let src_needs_wb = ((args[3] >> 8) & 1) != 0;
+    let src_rgb565 = ((args[3] >> 9) & 1) != 0;
+
+    let bpp = if src_rgb565 { 2usize } else { 3usize };
+    let src_bytes = src_w.saturating_mul(src_h).saturating_mul(bpp);
+    let src = unsafe { core::slice::from_raw_parts(src_ptr, src_bytes) };
+    let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, FB_BYTES) };
+
+    let t0 = system::uptime_ms();
+    let res = hw_ppa::srm_blit_fit_ex(
+        src,
+        src_w,
+        src_h,
+        dst,
+        WIDTH,
+        HEIGHT,
+        orient,
+        src_needs_wb,
+        src_rgb565,
+    );
+    let dt = system::uptime_ms().saturating_sub(t0) as u32;
+    PPA_CORE1_MS.store(dt, core::sync::atomic::Ordering::Relaxed);
+    if res.is_ok() { 0 } else { 1 }
+}
+
 pub struct Display {
     state: DisplayState,
     orientation: Orientation,
@@ -278,6 +331,7 @@ pub struct Display {
     video_bg_clean: u8,
     video_last_geom: (u16, u16, Orientation),
     video_frames: u32,
+    ppa_inflight: Option<u32>,
 }
 
 impl Display {
@@ -290,6 +344,7 @@ impl Display {
             video_bg_clean: 0,
             video_last_geom: (0, 0, Orientation::Portrait0),
             video_frames: 0,
+            ppa_inflight: None,
         }
     }
 
@@ -492,8 +547,8 @@ impl Display {
             virtual_channel: 0,
             pixel_clock_mhz: DPI_CLOCK_MHZ,
             dpi_clk_src: DpiClockSource::PllF240m,
-            in_color_format: ColorFormat::Rgb888,
-            out_color_format: ColorFormat::Rgb888,
+            in_color_format: ColorFormat::Rgb565,
+            out_color_format: ColorFormat::Rgb565,
             timing: FrameTiming {
                 h_active: WIDTH as u32,
                 hsw: 20,
@@ -529,7 +584,7 @@ impl Display {
                 let bridge = MIPI_DSI_BRIDGE::regs();
                 console::info!(
                     "disp",
-                    "DPI activo ({}Mbps / {}MHz RGB888) -> hline={} st=({:X},{:X}) brg_int=0x{:02X} fifo={}",
+                    "DPI activo ({}Mbps / {}MHz RGB565) -> hline={} st=({:X},{:X}) brg_int=0x{:02X} fifo={}",
                     DSI_LANE_BITRATE_MBPS as u32,
                     DPI_CLOCK_MHZ as u32,
                     host.vid_hline_time().read().bits(),
@@ -598,10 +653,10 @@ impl Display {
     }
 
     fn redraw_dashboard(&mut self, data: DashboardData) {
-        self.video_bg_clean = 0;
         if matches!(self.view, ActiveView::Terminal(_, _) | ActiveView::Image(_)) {
             return;
         }
+        self.video_bg_clean = 0;
         self.view = ActiveView::Dashboard(data);
         let DisplayState::Active(dpi) = &mut self.state else {
             return;
@@ -733,7 +788,47 @@ impl Display {
         }
     }
 
-    fn show_video_frame(&mut self, width: u16, height: u16) {
+    /// Si Core 1 ya terminó el PPA en curso, hace `commit_dma` sin bloquear.
+    fn poll_ppa_inflight(&mut self) {
+        let Some(seq) = self.ppa_inflight else {
+            return;
+        };
+        if smp::is_done(seq) {
+            self.finish_ppa_inflight();
+        }
+    }
+
+    /// Espera al PPA en curso en Core 1 (si hay uno) y commitea el framebuffer listo.
+    fn finish_ppa_inflight(&mut self) {
+        let Some(seq) = self.ppa_inflight.take() else {
+            return;
+        };
+        let status = smp::wait_seq(seq, 200);
+        let DisplayState::Active(dpi) = &mut self.state else {
+            return;
+        };
+        if status == Some(0) {
+            let t0 = system::uptime_ms();
+            commit_dma(dpi);
+            let commit_ms = system::uptime_ms().saturating_sub(t0);
+            self.video_frames = self.video_frames.wrapping_add(1);
+            if self.video_frames % 30 == 1 {
+                console::info!(
+                    "disp",
+                    "vid-hw[C1]: ppa={}ms commit={}ms",
+                    PPA_CORE1_MS.load(core::sync::atomic::Ordering::Relaxed),
+                    commit_ms,
+                );
+            }
+        } else if !self.ppa_warned {
+            self.ppa_warned = true;
+            console::warn!("disp", "PPA en Core 1 fallo o timeout (status={:?})", status);
+        }
+    }
+
+    fn show_video_frame(&mut self, width: u16, height: u16, rgb_offset: usize) {
+        self.finish_ppa_inflight();
+
         let info = ImageInfo {
             width,
             height,
@@ -743,10 +838,13 @@ impl Display {
         let DisplayState::Active(dpi) = &mut self.state else {
             return;
         };
+
+        let src_rgb565 = media::last_decode_is_rgb565();
+        let bpp = if src_rgb565 { 2usize } else { 3usize };
         let px_bytes = (width as usize)
             .saturating_mul(height as usize)
-            .saturating_mul(3);
-        let Some(src_bgr) = (unsafe { psram::slice_at(media::MEDIA_RGB_OFFSET, px_bytes) }) else {
+            .saturating_mul(bpp);
+        let Some(src_bgr) = (unsafe { psram::slice_at(rgb_offset, px_bytes) }) else {
             return;
         };
 
@@ -756,17 +854,16 @@ impl Display {
             self.video_bg_clean = 0;
         }
 
-        let t0 = system::uptime_ms();
         let fb = dpi.framebuffer_mut();
         let fb_bit: u8 = if (src_bgr.as_ptr() as usize).wrapping_sub(fb.as_ptr() as usize)
-            == media::MEDIA_RGB_OFFSET
+            == rgb_offset
         {
             1
         } else {
             2
         };
 
-        // Limpiar barras negras 1 sola vez por framebuffer (y flushear para que no queden líneas sucias en DCache)
+        // Limpiar barras negras 1 sola vez por framebuffer y flushear DCache
         if (self.video_bg_clean & fb_bit) == 0 {
             fill_solid(fb, (0, 0, 0));
             unsafe {
@@ -775,7 +872,24 @@ impl Display {
             self.video_bg_clean |= fb_bit;
         }
 
-        let res = hw_ppa::srm_blit_bgr_fit(
+        let src_needs_wb = !media::last_decode_was_hw();
+        let args = [
+            src_bgr.as_ptr() as usize,
+            fb.as_mut_ptr() as usize,
+            (width as usize) | ((height as usize) << 16),
+            (orient_to_u8(self.orientation) as usize)
+                | ((src_needs_wb as usize) << 8)
+                | ((src_rgb565 as usize) << 9),
+        ];
+
+        // Despachar PPA SRM a Core 1 y devolver el control a Core 0 de inmediato
+        if let Some(seq) = smp::submit_fn(Core1Job::Custom, ppa_core1_task, args, false) {
+            self.ppa_inflight = Some(seq);
+            return;
+        }
+
+        // Fallback síncrono en Core 0 si Core 1 estuviera offline o con la cola llena
+        let res = hw_ppa::srm_blit_fit_ex(
             src_bgr,
             width as usize,
             height as usize,
@@ -783,43 +897,33 @@ impl Display {
             WIDTH,
             HEIGHT,
             self.orientation,
-            !media::last_decode_was_hw(),
+            src_needs_wb,
+            src_rgb565,
         );
-        let t1 = system::uptime_ms();
-
         match res {
-            Ok(()) => {
-                commit_dma(dpi);
-                let t2 = system::uptime_ms();
-                self.video_frames = self.video_frames.wrapping_add(1);
-                if self.video_frames % 30 == 1 {
-                    console::info!(
-                        "disp",
-                        "vid-hw: ppa={}ms commit={}ms",
-                        t1.saturating_sub(t0),
-                        t2.saturating_sub(t1),
-                    );
-                }
-            }
+            Ok(()) => commit_dma(dpi),
             Err(e) => {
                 if !self.ppa_warned {
                     self.ppa_warned = true;
                     console::warn!("disp", "PPA fallo ({:?}), usando CPU fallback", e);
                 }
-                if media::last_decode_was_hw() {
-                    unsafe {
-                        Cache_Invalidate_Addr(
-                            CACHE_MAP_ALL_DATA,
-                            src_bgr.as_ptr() as u32,
-                            px_bytes as u32,
-                        );
+                if !src_rgb565 {
+                    if media::last_decode_was_hw() {
+                        unsafe {
+                            Cache_Invalidate_Addr(
+                                CACHE_MAP_ALL_DATA,
+                                src_bgr.as_ptr() as u32,
+                                px_bytes as u32,
+                            );
+                        }
                     }
+                    {
+                        let mut c =
+                            Canvas::new(dpi.framebuffer_mut(), WIDTH, HEIGHT, self.orientation);
+                        c.blit_bgr_fit(src_bgr, width as usize, height as usize);
+                    }
+                    commit_clean(dpi);
                 }
-                {
-                    let mut c = Canvas::new(dpi.framebuffer_mut(), WIDTH, HEIGHT, self.orientation);
-                    c.blit_bgr_fit(src_bgr, width as usize, height as usize);
-                }
-                commit_clean(dpi);
             }
         }
     }
@@ -929,24 +1033,34 @@ impl Slice for Display {
                     "Driver JD9365 MIPI-DSI registrado (usa 'disp init' o 'disp bist')"
                 );
             }
-            &Event::Display(cmd) => match cmd {
-                DisplayCommand::Init => self.start_init(false, bus),
-                DisplayCommand::InitBist => self.start_init(true, bus),
-                DisplayCommand::Bars => self.redraw_bars(),
-                DisplayCommand::Fill(color) => self.redraw_fill(color),
-                DisplayCommand::ToggleVpg => self.toggle_vpg(),
-                DisplayCommand::DumpRegs => dump_dsi_regs(),
-                DisplayCommand::Demo => self.redraw_demo(),
-                DisplayCommand::SetOrientation(orient) => self.set_orientation(orient),
-                DisplayCommand::Dashboard(data) => self.redraw_dashboard(data),
-                DisplayCommand::Terminal(input, kbd) => self.redraw_terminal(input, kbd),
-                DisplayCommand::ShowImage { raw_offset, raw_len } => {
-                    self.show_image(raw_offset as usize, raw_len as usize);
+            Event::MediaTick => {
+                self.poll_ppa_inflight();
+            }
+            &Event::Display(cmd) => {
+                let is_noop_dash = matches!(cmd, DisplayCommand::Dashboard(_))
+                    && matches!(self.view, ActiveView::Image(_));
+                if !matches!(cmd, DisplayCommand::ShowVideoFrame { .. }) && !is_noop_dash {
+                    self.finish_ppa_inflight();
                 }
-                DisplayCommand::ShowVideoFrame { width, height } => {
-                    self.show_video_frame(width, height);
+                match cmd {
+                    DisplayCommand::Init => self.start_init(false, bus),
+                    DisplayCommand::InitBist => self.start_init(true, bus),
+                    DisplayCommand::Bars => self.redraw_bars(),
+                    DisplayCommand::Fill(color) => self.redraw_fill(color),
+                    DisplayCommand::ToggleVpg => self.toggle_vpg(),
+                    DisplayCommand::DumpRegs => dump_dsi_regs(),
+                    DisplayCommand::Demo => self.redraw_demo(),
+                    DisplayCommand::SetOrientation(orient) => self.set_orientation(orient),
+                    DisplayCommand::Dashboard(data) => self.redraw_dashboard(data),
+                    DisplayCommand::Terminal(input, kbd) => self.redraw_terminal(input, kbd),
+                    DisplayCommand::ShowImage { raw_offset, raw_len } => {
+                        self.show_image(raw_offset as usize, raw_len as usize);
+                    }
+                    DisplayCommand::ShowVideoFrame { width, height, rgb_offset } => {
+                        self.show_video_frame(width, height, rgb_offset as usize);
+                    }
                 }
-            },
+            }
             &Event::Dashboard(DashboardCommand::On) => {
                 if matches!(self.view, ActiveView::Terminal(_, _) | ActiveView::Image(_)) {
                     self.view = ActiveView::None;

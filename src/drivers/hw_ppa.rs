@@ -50,6 +50,7 @@ const DMA2D_IN_PERI_SEL_CH1: usize = DMA2D_BASE + 0x63C;
 
 const PERI_PPA_SRM: u32 = 1; // SOC_DMA2D_TRIG_PERIPH_PPA_SRM_TX/RX
 const PBYTE_RGB888: u32 = 4; // DMA2D_DESCRIPTOR_PBYTE_3B0_PER_PIXEL
+const PBYTE_RGB565: u32 = 3; // DMA2D_DESCRIPTOR_PBYTE_2B0_PER_PIXEL
 
 unsafe extern "C" {
     fn Cache_WriteBack_Addr(map: u32, addr: u32, size: u32) -> i32;
@@ -174,6 +175,22 @@ pub fn srm_blit_bgr_fit(
     orientation: Orientation,
     src_needs_wb: bool,
 ) -> Result<(), HwPpaError> {
+    srm_blit_fit_ex(src, src_w, src_h, dst_fb, dst_w, dst_h, orientation, src_needs_wb, false)
+}
+
+/// Igual a `srm_blit_bgr_fit`, pero permite entrada `RGB565` (`src_rgb565 = true`, 2 B/px)
+/// convirtiendo al vuelo a `RGB888` en el framebuffer destino.
+pub fn srm_blit_fit_ex(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_fb: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    orientation: Orientation,
+    src_needs_wb: bool,
+    src_rgb565: bool,
+) -> Result<(), HwPpaError> {
     if src_w == 0
         || src_h == 0
         || src_w > DMA2D_MAX_14BIT
@@ -186,8 +203,9 @@ pub fn srm_blit_bgr_fit(
         return Err(HwPpaError::UnsupportedGeometry);
     }
 
-    let src_bytes = src_w.saturating_mul(src_h).saturating_mul(3);
-    let dst_bytes = dst_w.saturating_mul(dst_h).saturating_mul(3);
+    let src_bpp = if src_rgb565 { 2usize } else { 3usize };
+    let src_bytes = src_w.saturating_mul(src_h).saturating_mul(src_bpp);
+    let dst_bytes = dst_w.saturating_mul(dst_h).saturating_mul(2);
     if src.len() < src_bytes || dst_fb.len() < dst_bytes {
         return Err(HwPpaError::UnsupportedGeometry);
     }
@@ -256,9 +274,10 @@ pub fn srm_blit_bgr_fit(
             | (1 << 29) // dma2d_en
             | (1 << 30) // suc_eof
             | (1 << 31); // owner = DMA
+        let src_pbyte = if src_rgb565 { PBYTE_RGB565 } else { PBYTE_RGB888 };
         (*tx).w1 = ((src_h as u32) & 0x3FFF)
             | (((src_w as u32) & 0x3FFF) << 14)
-            | (PBYTE_RGB888 << 28);
+            | (src_pbyte << 28);
         (*tx).w2 = 0; // x=0, y=0, mode=SINGLE
         (*tx).buf = src.as_ptr() as u32;
         (*tx).next = 0;
@@ -271,7 +290,7 @@ pub fn srm_blit_bgr_fit(
             | (1 << 31); // owner = DMA
         (*rx).w1 = ((dst_h as u32) & 0x3FFF)
             | (((dst_w as u32) & 0x3FFF) << 14)
-            | (PBYTE_RGB888 << 28);
+            | (PBYTE_RGB565 << 28);
         (*rx).w2 = ((out_y as u32) & 0x3FFF) | (((out_x as u32) & 0x3FFF) << 14);
         (*rx).buf = dst_fb.as_mut_ptr() as u32;
         (*rx).next = 0;
@@ -305,7 +324,9 @@ pub fn srm_blit_bgr_fit(
         wr(DMA2D_IN_LINK_CONF_CH1, (1 << 20) | (1 << 22)); // INLINK_AUTO_RET | INLINK_START
 
         // 4) Configurar motor PPA SRM (RGB888 -> RGB888)
-        wr(PPA_SR_COLOR_MODE, 1 | (1 << 4));
+        // RX: 2=RGB565 o 1=RGB888 | TX: 2=RGB565
+        let rx_cm: u32 = if src_rgb565 { 2 } else { 1 };
+        wr(PPA_SR_COLOR_MODE, rx_cm | (2 << 4));
         wr(PPA_SR_FIX_ALPHA, 0);
 
         // Workaround hardware DIG-734 (ESP32-P4 v1.3, MB 16x16, RGB888 = 24 bpp)
@@ -320,7 +341,7 @@ pub fn srm_blit_bgr_fit(
         };
         let h_left = h_in_left * scale_int as usize + (h_in_left * scale_frag as usize) / 16;
         let bypass_mb_order =
-            ((out_phys_w > 32) || (in_bh > 16)) && (w_left * h_left * 24 < 12 * 128);
+            ((out_phys_w > 32) || (in_bh > 16)) && (w_left * h_left * 16 < 12 * 128);
         wr(PPA_SR_BYTE_ORDER, if bypass_mb_order { 1 << 2 } else { 0 });
 
         let sr_cfg = scale_int

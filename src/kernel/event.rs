@@ -299,7 +299,7 @@ pub enum DisplayCommand {
     DumpRegs,
     Terminal(CommandLine, KbdState),
     ShowImage { raw_offset: u32, raw_len: u32 },
-    ShowVideoFrame { width: u16, height: u16 },
+    ShowVideoFrame { width: u16, height: u16, rgb_offset: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -319,12 +319,15 @@ pub enum SmpCommand {
 #[repr(u32)]
 pub enum Core1Job {
     BackgroundWork = 1,
+    Custom = 2,
 }
 
 impl Core1Job {
+    #[allow(dead_code)]
     pub const fn from_u32(v: u32) -> Option<Self> {
         match v {
             1 => Some(Self::BackgroundWork),
+            2 => Some(Self::Custom),
             _ => None,
         }
     }
@@ -467,6 +470,7 @@ pub enum Event {
     Dashboard(DashboardCommand),
     DisplayEvent(DisplayEvent),
     FastTick,
+    MediaTick,
     TouchFrame(TouchFrame),
     Terminal(TerminalCommand),
     RunCommand(CommandLine),

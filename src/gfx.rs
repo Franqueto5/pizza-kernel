@@ -49,6 +49,14 @@ impl Color {
     pub const fn to_bgr(self) -> [u8; 3] {
         [self.b, self.g, self.r]
     }
+
+    #[inline]
+    pub const fn to_rgb565_le(self) -> [u8; 2] {
+        let px = (((self.r as u16) & 0xF8) << 8)
+            | (((self.g as u16) & 0xFC) << 3)
+            | ((self.b as u16) >> 3);
+        px.to_le_bytes()
+    }
 }
 
 /// Rotación lógica en sentido horario respecto al panel físico (800x1280).
@@ -131,9 +139,9 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn clear(&mut self, color: Color) {
-        let [b, g, r] = color.to_bgr();
-        let pat = [b, g, r, b, g, r, b, g, r, b, g, r];
-        for chunk in self.fb.chunks_exact_mut(12) {
+        let [lo, hi] = color.to_rgb565_le();
+        let pat = [lo, hi, lo, hi, lo, hi, lo, hi];
+        for chunk in self.fb.chunks_exact_mut(8) {
             chunk.copy_from_slice(&pat);
         }
     }
@@ -153,8 +161,8 @@ impl<'a> Canvas<'a> {
             Orientation::Portrait180 => (self.phys_w - 1 - lx, self.phys_h - 1 - ly),
             Orientation::Landscape270 => (ly, self.phys_h - 1 - lx),
         };
-        let off = (py * self.phys_w + px) * 3;
-        self.fb[off..off + 3].copy_from_slice(&color.to_bgr());
+        let off = (py * self.phys_w + px) * 2;
+        self.fb[off..off + 2].copy_from_slice(&color.to_rgb565_le());
     }
 
     /// Rectángulo relleno con clipping lógico + proyección O(1) al rectángulo físico + escritura x4 px.
@@ -182,17 +190,17 @@ impl<'a> Canvas<'a> {
             Orientation::Landscape270 => (y0, y1, self.phys_h - x1, self.phys_h - x0),
         };
 
-        let [b, g, r] = color.to_bgr();
-        let pat4 = [b, g, r, b, g, r, b, g, r, b, g, r];
-        let pat1 = [b, g, r];
-        let row_stride = self.phys_w * 3;
+        let [lo, hi] = color.to_rgb565_le();
+        let pat4 = [lo, hi, lo, hi, lo, hi, lo, hi];
+        let pat1 = [lo, hi];
+        let row_stride = self.phys_w * 2;
         for row in py0..py1 {
-            let slice = &mut self.fb[row * row_stride + px0 * 3..row * row_stride + px1 * 3];
-            let mut chunks = slice.chunks_exact_mut(12);
+            let slice = &mut self.fb[row * row_stride + px0 * 2..row * row_stride + px1 * 2];
+            let mut chunks = slice.chunks_exact_mut(8);
             for c4 in &mut chunks {
                 c4.copy_from_slice(&pat4);
             }
-            for c1 in chunks.into_remainder().chunks_exact_mut(3) {
+            for c1 in chunks.into_remainder().chunks_exact_mut(2) {
                 c1.copy_from_slice(&pat1);
             }
         }
@@ -379,25 +387,29 @@ impl<'a> Canvas<'a> {
             Orientation::Landscape270 => (y0, y1, self.phys_h - x1, self.phys_h - x0),
         };
 
+        #[inline(always)]
+        fn bgr_to_565(b: u8, g: u8, r: u8) -> [u8; 2] {
+            let px = (((r as u16) & 0xF8) << 8)
+                | (((g as u16) & 0xFC) << 3)
+                | ((b as u16) >> 3);
+            px.to_le_bytes()
+        }
+
         let step_x = (((src_w as u64) << 16) / (dst_w as u64)) as u32;
         let src_stride = src_w * 3;
-        let dst_stride = self.phys_w * 3;
+        let dst_stride = self.phys_w * 2;
 
         match self.orientation {
             Orientation::Portrait0 => {
                 for py in py0..py1 {
                     let sy = ((py - y0) as u64 * src_h as u64 / dst_h as u64) as usize;
                     let srow = &src_bgr[sy * src_stride..(sy + 1) * src_stride];
-                    let drow = &mut self.fb[py * dst_stride + px0 * 3..py * dst_stride + px1 * 3];
-                    if dst_w == src_w {
-                        drow.copy_from_slice(srow);
-                    } else {
-                        let mut fx = 0u32;
-                        for px_out in drow.chunks_exact_mut(3) {
-                            let sx3 = ((fx >> 16) as usize) * 3;
-                            px_out.copy_from_slice(&srow[sx3..sx3 + 3]);
-                            fx = fx.wrapping_add(step_x);
-                        }
+                    let drow = &mut self.fb[py * dst_stride + px0 * 2..py * dst_stride + px1 * 2];
+                    let mut fx = 0u32;
+                    for px_out in drow.chunks_exact_mut(2) {
+                        let s = ((fx >> 16) as usize) * 3;
+                        px_out.copy_from_slice(&bgr_to_565(srow[s], srow[s + 1], srow[s + 2]));
+                        fx = fx.wrapping_add(step_x);
                     }
                 }
             }
@@ -407,18 +419,18 @@ impl<'a> Canvas<'a> {
                     let ly = self.phys_h - 1 - py;
                     let sy = ((ly - y0) as u64 * src_h as u64 / dst_h as u64) as usize;
                     let srow = &src_bgr[sy * src_stride..(sy + 1) * src_stride];
-                    let drow = &mut self.fb[py * dst_stride + px0 * 3..py * dst_stride + px1 * 3];
+                    let drow = &mut self.fb[py * dst_stride + px0 * 2..py * dst_stride + px1 * 2];
                     let mut fx = fx_start;
-                    for px_out in drow.chunks_exact_mut(3) {
-                        let sx3 = ((fx >> 16) as usize) * 3;
-                        px_out.copy_from_slice(&srow[sx3..sx3 + 3]);
+                    for px_out in drow.chunks_exact_mut(2) {
+                        let s = ((fx >> 16) as usize) * 3;
+                        px_out.copy_from_slice(&bgr_to_565(srow[s], srow[s + 1], srow[s + 2]));
                         fx = fx.wrapping_sub(step_x);
                     }
                 }
             }
             Orientation::Landscape90 => {
                 const TILE: usize = 16;
-                let mut tile = [0u8; TILE * TILE * 3];
+                let mut tile = [0u8; TILE * TILE * 2];
                 let mut sy_lut = [0usize; TILE];
                 let mut sx3_lut = [0usize; TILE];
 
@@ -446,25 +458,23 @@ impl<'a> Canvas<'a> {
                             sx3_lut[tx] = sx * 3;
                         }
 
-                        // 1) Lectura secuencial por filas de `src_bgr` -> transposición en L1
                         for ty in 0..th {
                             let row_off = sy_lut[ty] * src_stride;
                             let rev_ty = th - 1 - ty;
                             for tx in 0..tw {
                                 let s = row_off + sx3_lut[tx];
-                                let d = (tx * TILE + rev_ty) * 3;
-                                tile[d] = src_bgr[s];
-                                tile[d + 1] = src_bgr[s + 1];
-                                tile[d + 2] = src_bgr[s + 2];
+                                let d = (tx * TILE + rev_ty) * 2;
+                                let p = bgr_to_565(src_bgr[s], src_bgr[s + 1], src_bgr[s + 2]);
+                                tile[d] = p[0];
+                                tile[d + 1] = p[1];
                             }
                         }
 
-                        // 2) Escritura secuencial por filas al framebuffer físico
-                        let copy_bytes = th * 3;
+                        let copy_bytes = th * 2;
                         for tx in 0..tw {
                             let py = x0 + bx + tx;
-                            let d0 = py * dst_stride + px_start * 3;
-                            let t0 = tx * (TILE * 3);
+                            let d0 = py * dst_stride + px_start * 2;
+                            let t0 = tx * (TILE * 2);
                             self.fb[d0..d0 + copy_bytes]
                                 .copy_from_slice(&tile[t0..t0 + copy_bytes]);
                         }
@@ -476,7 +486,7 @@ impl<'a> Canvas<'a> {
             }
             Orientation::Landscape270 => {
                 const TILE: usize = 16;
-                let mut tile = [0u8; TILE * TILE * 3];
+                let mut tile = [0u8; TILE * TILE * 2];
                 let mut sy_lut = [0usize; TILE];
                 let mut sx3_lut = [0usize; TILE];
 
@@ -504,24 +514,22 @@ impl<'a> Canvas<'a> {
                             sx3_lut[tx] = sx * 3;
                         }
 
-                        // 1) Lectura secuencial por filas de `src_bgr` -> transposición en L1
                         for ty in 0..th {
                             let row_off = sy_lut[ty] * src_stride;
                             for tx in 0..tw {
                                 let s = row_off + sx3_lut[tx];
-                                let d = (tx * TILE + ty) * 3;
-                                tile[d] = src_bgr[s];
-                                tile[d + 1] = src_bgr[s + 1];
-                                tile[d + 2] = src_bgr[s + 2];
+                                let d = (tx * TILE + ty) * 2;
+                                let p = bgr_to_565(src_bgr[s], src_bgr[s + 1], src_bgr[s + 2]);
+                                tile[d] = p[0];
+                                tile[d + 1] = p[1];
                             }
                         }
 
-                        // 2) Escritura secuencial por filas al framebuffer físico
-                        let copy_bytes = th * 3;
+                        let copy_bytes = th * 2;
                         for tx in 0..tw {
                             let py = self.phys_h - 1 - (x0 + bx + tx);
-                            let d0 = py * dst_stride + px_start * 3;
-                            let t0 = tx * (TILE * 3);
+                            let d0 = py * dst_stride + px_start * 2;
+                            let t0 = tx * (TILE * 2);
                             self.fb[d0..d0 + copy_bytes]
                                 .copy_from_slice(&tile[t0..t0 + copy_bytes]);
                         }
@@ -533,69 +541,67 @@ impl<'a> Canvas<'a> {
             }
         }
     }
-
 }
-
-pub struct TextWriter<'a, 'b> {
-    canvas: &'b mut Canvas<'a>,
-    bounds: Rect,
-    x: i32,
-    y: i32,
-    scale: i32,
-    fg: Color,
-    bg: Option<Color>,
-}
-
-impl TextWriter<'_, '_> {
-    fn newline(&mut self) {
-        self.x = self.bounds.x;
-        self.y += 10 * self.scale;
+    pub struct TextWriter<'a, 'b> {
+        canvas: &'b mut Canvas<'a>,
+        bounds: Rect,
+        x: i32,
+        y: i32,
+        scale: i32,
+        fg: Color,
+        bg: Option<Color>,
     }
 
-    fn put_char_clipped(&mut self, ch: char) {
-        let step_x = 8 * self.scale;
-        let max_x = self.bounds.x + self.bounds.w;
-        let max_y = self.bounds.y + self.bounds.h;
-
-        if self.x + step_x > max_x {
-            self.newline();
-        }
-        if self.y + 8 * self.scale > max_y {
-            return;
-        }
-        self.canvas
-            .draw_char(self.x, self.y, ch, self.scale, self.fg, self.bg);
-        self.x += step_x;
-    }
-}
-
-impl fmt::Write for TextWriter<'_, '_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let step_x = 8 * self.scale;
-        let max_x = self.bounds.x + self.bounds.w;
-        if self.bounds.w < step_x || self.bounds.h < 8 * self.scale {
-            return Ok(());
+    impl TextWriter<'_, '_> {
+        fn newline(&mut self) {
+            self.x = self.bounds.x;
+            self.y += 10 * self.scale;
         }
 
-        let mut chars = s.chars().peekable();
-        while let Some(&ch) = chars.peek() {
-            if ch == '\n' {
-                chars.next();
+        fn put_char_clipped(&mut self, ch: char) {
+            let step_x = 8 * self.scale;
+            let max_x = self.bounds.x + self.bounds.w;
+            let max_y = self.bounds.y + self.bounds.h;
+
+            if self.x + step_x > max_x {
                 self.newline();
-                continue;
             }
-            if ch == ' ' {
-                chars.next();
-                // Evitar espacio colgando al comienzo de una línea recién envuelta
-                if self.x > self.bounds.x {
-                    if self.x + step_x <= max_x {
-                        self.put_char_clipped(' ');
-                    } else {
-                        self.newline();
-                    }
+            if self.y + 8 * self.scale > max_y {
+                return;
+            }
+            self.canvas
+                .draw_char(self.x, self.y, ch, self.scale, self.fg, self.bg);
+            self.x += step_x;
+        }
+    }
+
+    impl fmt::Write for TextWriter<'_, '_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let step_x = 8 * self.scale;
+            let max_x = self.bounds.x + self.bounds.w;
+            if self.bounds.w < step_x || self.bounds.h < 8 * self.scale {
+                return Ok(());
+            }
+
+            let mut chars = s.chars().peekable();
+            while let Some(&ch) = chars.peek() {
+                if ch == '\n' {
+                    chars.next();
+                    self.newline();
+                    continue;
                 }
-                continue;
-            }
+                if ch == ' ' {
+                    chars.next();
+                    // Evitar espacio colgando al comienzo de una línea recién envuelta
+                    if self.x > self.bounds.x {
+                        if self.x + step_x <= max_x {
+                            self.put_char_clipped(' ');
+                        } else {
+                            self.newline();
+                        }
+                    }
+                    continue;
+                }
 
             // Medir la siguiente palabra sin allocar (clone del iterador es O(1) en stack)
             let word_chars = chars

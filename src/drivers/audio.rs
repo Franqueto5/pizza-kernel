@@ -56,6 +56,8 @@ struct VideoAudioStream {
     write_pos: usize,
     used: usize,
     paused: bool,
+    primed: bool,
+    pushed_bytes: u32,
     write_idx: usize,
 }
 
@@ -74,6 +76,7 @@ impl VideoAudioStream {
         }
         self.write_pos = (self.write_pos + to_write) % ring.len();
         self.used += to_write;
+        self.pushed_bytes = self.pushed_bytes.wrapping_add(to_write as u32);
     }
 
     fn pop_stereo_44k(&mut self, ring: &[u8], out: &mut [u8]) -> usize {
@@ -374,6 +377,8 @@ impl Audio {
             write_pos: 0,
             used: 0,
             paused: false,
+            primed: false,
+            pushed_bytes: 0,
             write_idx: i2s0::begin_stream(),
         });
     }
@@ -436,6 +441,7 @@ impl Audio {
         if paused && self.ready {
             i2s0::clear_ring_now();
         } else if !paused && self.ready {
+            vs.primed = false;
             vs.write_idx = i2s0::begin_stream();
             self.pump_video_stream();
         }
@@ -448,6 +454,7 @@ impl Audio {
         vs.read_pos = 0;
         vs.write_pos = 0;
         vs.used = 0;
+        vs.primed = false;
         if self.ready {
             i2s0::clear_ring_now();
             vs.write_idx = i2s0::begin_stream();
@@ -468,14 +475,35 @@ impl Audio {
             return;
         };
 
+        if !vs.primed {
+            if vs.used < 26_460 {
+                return;
+            }
+            vs.primed = true;
+            vs.write_idx = i2s0::begin_stream();
+        }
+
         let muted = self.muted;
         let mut write_idx = vs.write_idx;
-        while i2s0::try_write_slot(&mut write_idx, |buf| {
-            vs.pop_stereo_44k(ring, buf);
-            if muted {
-                buf.fill(0);
+        while vs.used >= i2s0::SLOT_BYTES {
+            if !i2s0::try_write_slot(&mut write_idx, |buf| {
+                vs.pop_stereo_44k(ring, buf);
+                if muted {
+                    buf.fill(0);
+                }
+            }) {
+                break;
             }
-        }) {}
+        }
+        let ahead = (write_idx + i2s0::RING_SLOTS - i2s0::active_dma_slot()) % i2s0::RING_SLOTS;
+        if ahead == 1 {
+            let _ = i2s0::try_write_slot(&mut write_idx, |buf| {
+                vs.pop_stereo_44k(ring, buf);
+                if muted {
+                    buf.fill(0);
+                }
+            });
+        }
         vs.write_idx = write_idx;
     }
 
@@ -557,6 +585,19 @@ impl Audio {
                 s.resampler.info.bits_per_sample,
             );
         }
+        if let Some(vs) = &self.video_stream {
+            console::info!(
+                "audio",
+                "Stream VideoAudio: {} Hz {}ch {}b | ring={}/{} B | pushed={} B | paused={}",
+                vs.sample_rate,
+                vs.channels,
+                vs.bits_per_sample,
+                vs.used,
+                VIDEO_PCM_RING_CAP,
+                vs.pushed_bytes,
+                vs.paused,
+            );
+        }
     }
 }
 impl Slice for Audio {
@@ -572,7 +613,7 @@ impl Slice for Audio {
                     "Driver Audio ES8311 + I2S0 bare-metal (GPIO33/32/31/30) registrado (usa 'audio init')"
                 );
             }
-            Event::FastTick => self.pump_stream(),
+            Event::MediaTick => self.pump_stream(),
             &Event::Audio(cmd) => match cmd {
                 AudioCommand::Init => self.init(bus),
                 AudioCommand::Status => self.log_status(),

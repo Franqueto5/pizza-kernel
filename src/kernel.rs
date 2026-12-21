@@ -54,6 +54,10 @@ impl Kernel {
         self.dispatch_pending();
 
         loop {
+            if timer::take_media_tick() {
+                self.bus.emit(Event::MediaTick);
+            }
+            
             if timer::take_fast_tick() {
                 self.bus.emit(Event::FastTick);
             }
@@ -70,7 +74,7 @@ impl Kernel {
                 self.bus.emit(Event::PowerButtonPressed);
             }
 
-            if let Some(res) = smp::take_done() {
+            while let Some(res) = smp::take_done() {
                 self.bus.emit(Event::Core1Done(res));
             }
 
