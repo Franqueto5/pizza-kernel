@@ -1,0 +1,1 @@
+B:\ESP32\ proyects\Board\pizza-kernel\sdk\examples\hello_rs\target\riscv32imafc-unknown-none-elf\release\hello_rs: B:\ESP32\ proyects\Board\pizza-kernel\sdk\examples\hello_rs\src\main.rs B:\ESP32\ proyects\Board\pizza-kernel\sdk\pizza-sdk\src\ffi.rs B:\ESP32\ proyects\Board\pizza-kernel\sdk\pizza-sdk\src\lib.rs

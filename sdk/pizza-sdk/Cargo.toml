@@ -1,0 +1,5 @@
+[package]
+name = "pizza-sdk"
+version = "0.1.0"
+edition = "2024"
+description = "Safe #![no_std] Rust SDK for PizzaOS Native ABI v1 (/bin ELF32 RISC-V apps)"

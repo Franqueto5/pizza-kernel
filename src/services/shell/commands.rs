@@ -1,7 +1,9 @@
+use alloc::boxed::Box;
+
 use crate::kernel::{
-    ArbiterCommand, AudioCommand, C6Command, DashboardCommand, DateTime, DisplayCommand, Event, EventBus, ExpanderCommand, FsCommand, FsDirKind, FsStr, I2cCommand,
+    ArbiterCommand, AudioCommand, C6Command, CompositorCommand, DashboardCommand, DateTime, DisplayCommand, Event, EventBus, ExpanderCommand, FsCommand, FsDirKind, FsStr, I2cCommand,
     ImuCommand, LedAction, LedColor, NetCommand, Orientation, PowerCommand, PsramCommand, RtcCommand, SdCommand, SmpCommand,
-    TerminalCommand, TouchCommand, VideoCommand, WifiCommand,
+    TerminalCommand, TouchCommand, VideoCommand, VideoPlayRequest, WgetRequest, WifiCommand, WifiConnectRequest,
 };
 use crate::platform::{boot, console, system, timer};
 
@@ -15,7 +17,7 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "help" => {
             console::info!(
                 "shell",
-                "Comandos: help | info | mem | uptime | hb | led <color|on|off|toggle|status> | i2c <scan|whoami> | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term | smp | sd | wifi | net | ping| dns | wget | audio | aud"
+                "Comandos: help | info | mem | uptime | led <color|on|off|toggle|status> | i2c scan [0|1] | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term | smp | sd | wifi | net | ping | dns | wget | audio | aud"
             );
         }
         "info" => {
@@ -36,9 +38,6 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
                 system::uptime_ms(),
                 timer::ticks()
             );
-        }
-        "hb" => {
-            bus.emit(Event::ToggleHeartbeat);
         }
         "led" => match parts.next() {
             Some("off") => bus.emit(Event::Led(LedAction::Set(LedColor::Off))),
@@ -65,8 +64,7 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
                 };
                 bus.emit(Event::I2c(I2cCommand::Scan(bus_id)));
             }
-            Some("whoami") => bus.emit(Event::I2c(I2cCommand::WhoAmI)),
-            _ => console::warn!("shell", "Uso: i2c <scan [0|1]|whoami>"),
+            _ => console::warn!("shell", "Uso: i2c scan [0|1]"),
         },
         "exp" => match parts.next() {
             Some("status") => bus.emit(Event::Expander(ExpanderCommand::Status)),
@@ -120,32 +118,32 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "disp" => match parts.next() {
             Some("init") => bus.emit(Event::Display(DisplayCommand::Init)),
             Some("bist") => bus.emit(Event::Display(DisplayCommand::InitBist)),
-            Some("bars") => bus.emit(Event::Display(DisplayCommand::Bars)),
-            Some("demo") => bus.emit(Event::Display(DisplayCommand::Demo)),
+            Some("bars") => bus.emit(Event::Compositor(CompositorCommand::ShowBars)),
+            Some("demo") => bus.emit(Event::Compositor(CompositorCommand::ShowDemo)),
             Some("vpg") => bus.emit(Event::Display(DisplayCommand::ToggleVpg)),
             Some("regs") => bus.emit(Event::Display(DisplayCommand::DumpRegs)),
-                        Some("rot") => match parts.next() {
-                Some("0") => bus.emit(Event::Display(DisplayCommand::SetOrientation(
+            Some("rot") => match parts.next() {
+                Some("0") => bus.emit(Event::Compositor(CompositorCommand::SetOrientation(
                     Orientation::Portrait0,
                 ))),
-                Some("90") => bus.emit(Event::Display(DisplayCommand::SetOrientation(
+                Some("90") => bus.emit(Event::Compositor(CompositorCommand::SetOrientation(
                     Orientation::Landscape90,
                 ))),
-                Some("180") => bus.emit(Event::Display(DisplayCommand::SetOrientation(
+                Some("180") => bus.emit(Event::Compositor(CompositorCommand::SetOrientation(
                     Orientation::Portrait180,
                 ))),
-                Some("270") => bus.emit(Event::Display(DisplayCommand::SetOrientation(
+                Some("270") => bus.emit(Event::Compositor(CompositorCommand::SetOrientation(
                     Orientation::Landscape270,
                 ))),
                 _ => console::warn!("shell", "Uso: disp rot <0|90|180|270>"),
             },
             Some("fill") => match parts.next() {
-                Some("red") => bus.emit(Event::Display(DisplayCommand::Fill(0xF800))),
-                Some("green") => bus.emit(Event::Display(DisplayCommand::Fill(0x07E0))),
-                Some("blue") => bus.emit(Event::Display(DisplayCommand::Fill(0x001F))),
-                Some("white") => bus.emit(Event::Display(DisplayCommand::Fill(0xFFFF))),
-                Some("black") => bus.emit(Event::Display(DisplayCommand::Fill(0x0000))),
-                Some("pizza") => bus.emit(Event::Display(DisplayCommand::Fill(0xF460))),
+                Some("red") => bus.emit(Event::Compositor(CompositorCommand::ShowFill(0xF800))),
+                Some("green") => bus.emit(Event::Compositor(CompositorCommand::ShowFill(0x07E0))),
+                Some("blue") => bus.emit(Event::Compositor(CompositorCommand::ShowFill(0x001F))),
+                Some("white") => bus.emit(Event::Compositor(CompositorCommand::ShowFill(0xFFFF))),
+                Some("black") => bus.emit(Event::Compositor(CompositorCommand::ShowFill(0x0000))),
+                Some("pizza") => bus.emit(Event::Compositor(CompositorCommand::ShowFill(0xF460))),
                 _ => console::warn!(
                     "shell",
                     "Uso: disp fill red-green-blue-white-black-pizza>"
@@ -196,10 +194,10 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         },
         "ls" => {
             let arg = parts.next().unwrap_or("");
-            bus.emit(Event::Fs(FsCommand::Ls(FsStr::from_str(arg))));
+            bus.emit(Event::Fs(Box::new(FsCommand::Ls(FsStr::from_str(arg)))));
         }
         "cat" => match parts.next() {
-            Some(path) => bus.emit(Event::Fs(FsCommand::Cat(FsStr::from_str(path)))),
+            Some(path) => bus.emit(Event::Fs(Box::new(FsCommand::Cat(FsStr::from_str(path))))),
             None => console::warn!("shell", "Uso: cat /<cfg|logs>/<archivo>"),
         },
         "write" => {
@@ -214,38 +212,51 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
                     if text.is_empty() {
                         console::warn!("shell", "Uso: write /<carpeta>/<archivo> <texto>");
                     } else {
-                        bus.emit(Event::Fs(FsCommand::Write {
+                        bus.emit(Event::Fs(Box::new(FsCommand::Write {
                             path: FsStr::from_str(path),
                             text: FsStr::from_str(text),
-                        }));
+                        })));
                     }
                 }
                 None => console::warn!("shell", "Uso: write /<carpeta>/<archivo> <texto>"),
             }
         }
         "rm" => match parts.next() {
-            Some(path) => bus.emit(Event::Fs(FsCommand::Rm(FsStr::from_str(path)))),
+            Some(path) => bus.emit(Event::Fs(Box::new(FsCommand::Rm(FsStr::from_str(path))))),
             None => console::warn!("shell", "Uso: rm /<carpeta>/<archivo>"),
         },
-        "bin" => match parts.next() {
-            Some(target) => bus.emit(Event::Fs(FsCommand::Open {
-                kind: FsDirKind::Bin,
-                target: FsStr::from_str(target),
-            })),
-            None => console::warn!("shell", "Uso: bin <nombre>"),
-        },
+        "bin" => {
+            let rest = line
+                .trim_start()
+                .strip_prefix("bin")
+                .unwrap_or("")
+                .trim_start();
+            if rest.is_empty() {
+                console::warn!("shell", "Uso: bin <nombre> [args...]");
+            } else {
+                let (target, args) = match rest.split_once(char::is_whitespace) {
+                    Some((t, a)) => (t, a.trim()),
+                    None => (rest, ""),
+                };
+                crate::kernel::runtime::exec::set_pending_args(args);
+                bus.emit(Event::Fs(Box::new(FsCommand::Open {
+                    kind: FsDirKind::Bin,
+                    target: FsStr::from_str(target),
+                })));
+            }
+        }
         "img" => match parts.next() {
-            Some(target) => bus.emit(Event::Fs(FsCommand::Open {
+            Some(target) => bus.emit(Event::Fs(Box::new(FsCommand::Open {
                 kind: FsDirKind::Img,
                 target: FsStr::from_str(target),
-            })),
+            }))),
             None => console::warn!("shell", "Uso: img <nombre>"),
         },
         "aud" => match parts.next() {
-            Some(target) => bus.emit(Event::Fs(FsCommand::Open {
+            Some(target) => bus.emit(Event::Fs(Box::new(FsCommand::Open {
                 kind: FsDirKind::Aud,
                 target: FsStr::from_str(target),
-            })),
+            }))),
             None => console::warn!("shell", "Uso: aud <nombre>"),
         },
         "vid" => match parts.next() {
@@ -261,18 +272,22 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
                 None => console::warn!("shell", "Uso: vid seek <+seg|-seg|seg|min:seg>"),
             },
             Some("--loop") => match parts.next() {
-                Some(target) => bus.emit(Event::Video(VideoCommand::Play {
-                    target: FsStr::from_str(target),
-                    looping: true,
-                })),
+                Some(target) => bus.emit(Event::Video(VideoCommand::Play(Box::new(
+                    VideoPlayRequest {
+                        target: FsStr::from_str(target),
+                        looping: true,
+                    },
+                )))),
                 None => console::warn!("shell", "Uso: vid <nombre> [--loop]"),
             },
             Some(target) => {
                 let looping = matches!(parts.next(), Some("--loop"));
-                bus.emit(Event::Video(VideoCommand::Play {
-                    target: FsStr::from_str(target),
-                    looping,
-                }));
+                bus.emit(Event::Video(VideoCommand::Play(Box::new(
+                    VideoPlayRequest {
+                        target: FsStr::from_str(target),
+                        looping,
+                    },
+                ))));
             }
             None => console::warn!(
                 "shell",
@@ -310,10 +325,12 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
                     }
                 }
                 match ssid {
-                    Some(s) if !s.is_empty() => bus.emit(Event::Wifi(WifiCommand::Connect {
-                        ssid: FsStr::from_str(s),
-                        pwd: FsStr::from_str(pwd),
-                    })),
+                    Some(s) if !s.is_empty() => bus.emit(Event::Wifi(WifiCommand::Connect(
+                        Box::new(WifiConnectRequest {
+                            ssid: FsStr::from_str(s),
+                            pwd: FsStr::from_str(pwd),
+                        }),
+                    ))),
                     _ => console::warn!("shell", "Uso: wifi -ssid:<red> [-pwd:<clave>]"),
                 }
             }
@@ -339,12 +356,14 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         },
         "wget" => match (parts.next(), parts.next()) {
             (Some(url), Some(dst)) => match crate::net::parse_wget_args(url, dst) {
-                Ok((host, port, url_path, dst_path)) => bus.emit(Event::Net(NetCommand::Wget {
-                    host,
-                    port,
-                    url_path,
-                    dst_path,
-                })),
+                Ok((host, port, url_path, dst_path)) => bus.emit(Event::Net(NetCommand::Wget(
+                    Box::new(WgetRequest {
+                        host,
+                        port,
+                        url_path,
+                        dst_path,
+                    }),
+                ))),
                 Err(msg) => console::warn!("shell", "wget: {}", msg),
             },
             _ => console::warn!(

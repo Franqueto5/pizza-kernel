@@ -4,33 +4,31 @@ use esp_hal::{
         Config as DsiConfig, DataLanes, MipiDsi,
         dpi::{ColorFormat, DpiClockSource, DpiConfig, DsiDpi, FrameTiming},
     },
-    peripherals::{HP_SYS_CLKRST, MIPI_DSI, MIPI_DSI_BRIDGE, MIPI_DSI_HOST, PMU, VDMA, VDMA_CH0},
+    peripherals::{HP_SYS_CLKRST, MIPI_DSI, MIPI_DSI_BRIDGE, MIPI_DSI_HOST, VDMA, VDMA_CH0},
 };
 use crate::kernel::{
-    Core1Job, DashboardCommand, DashboardData, DisplayCommand, DisplayEvent, CommandLine, Event, EventBus, ExpanderCommand, ExpanderEvent, KbdState, Slice,
+    CommandLine, Core1Job, DashboardData, DisplayCommand, DisplayEvent, Event, EventBus, EventMask,
+    ExpanderCommand, ExpanderEvent, KbdState, Slice,
 };
 use crate::drivers::hw_ppa;
-use crate::platform::{console, psram, smp, system};
-use crate::media::{self, ImageInfo, MediaError};
+use crate::platform::{boot, cache, console, psram, smp, system};
 use crate::gfx::{self, Canvas, Color, Orientation, Rect, draw_card};
 use core::fmt::Write;
-pub const WIDTH: usize = 800;
-pub const HEIGHT: usize = 1280;
-const FB_BYTES: usize = WIDTH * HEIGHT * 2; // Framebuffer en PSRAM: RGB565 = 2_048_000 B
-const FB0_OFFSET: usize = 0;
-const FB1_OFFSET: usize = 2 * 1024 * 1024;  // 2 MiB (alineado a 64 B, > 2_048_000 B)
 
-// Relación exacta sin deriva de redondeo entre byte clock y DPI clock:
-// - 1200 Mbps / 8 = 150 MHz byte clock
-// - DPI = 60 MHz (240 / 4 exacto) -> ratio = 150 / 60 = 2.5 exacto
-// - hline = 880 * 2.5 = 2200, hsa = 50, hbp = 50 (cero error fraccional por línea)
-// - Ancho de banda: 2400 Mbps disponibles vs 60 MHz * 24 bpp = 1440 Mbps requeridos.
+pub const WIDTH: usize = gfx::PANEL_W;
+pub const HEIGHT: usize = gfx::PANEL_H;
+const FB_BYTES: usize = psram::map::FB_BYTES; // Framebuffer en PSRAM: RGB565 = 2_048_000 B
+const FB0_OFFSET: usize = psram::map::FB0_OFFSET;
+const FB1_OFFSET: usize = psram::map::FB1_OFFSET;
+
+// Relación entre byte clock y DPI clock para RGB565 (16 bpp en entrada -> 24 bpp en enlace DSI):
+// - 1200 Mbps / 8 = 150 MHz byte clock (2 lanes = 2400 Mbps totales)
+// - DPI = 40 MHz (240 / 6 exacto) -> ratio = 150 / 40 = 3.75 exacto (~35 Hz estables sin underrun)
 const DSI_LANE_BITRATE_MBPS: f32 = 1200.0;
 const DPI_CLOCK_MHZ: f32 = 40.0;
+const DSI_CMD_TIMEOUT_MS: u64 = 50;
 
-/// Secuencia oficial de inicialización del JD9365DA-H3 (2 lanes, RGB888, Seeed D1001).
-/// Nota: el panel reporta FMT(0x0C) = 0x70 (RGB888) y el Bridge en silicio v1.3 no tiene
-/// conversión `dpi_type` independiente, por lo que entrada y salida van en RGB888 (3 MB/FB).
+/// Secuencia oficial de inicialización del JD9365DA-H3 (2 lanes, enlace RGB888 con FB RGB565, Seeed D1001).
 const JD9365_INIT_PRE_DISPON: &[(u8, u8, u32)] = &[
     // (cmd, param, delay_ms)
     (0xE0, 0x00, 0),   // User page 0
@@ -92,6 +90,30 @@ fn draw_color_bars(fb: &mut [u8]) {
 }
 
 /// Lee 1..=3 bytes de un registro DCS del JD9365 por BTA con timeout seguro.
+fn wait_dsi_cmd_not_full() -> bool {
+    let h = MIPI_DSI_HOST::regs();
+    let t0 = system::uptime_ms();
+    while h.cmd_pkt_status().read().gen_cmd_full().bit_is_set() {
+        if system::uptime_ms().saturating_sub(t0) > DSI_CMD_TIMEOUT_MS {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+fn wait_dsi_cmd_empty() -> bool {
+    let h = MIPI_DSI_HOST::regs();
+    let t0 = system::uptime_ms();
+    while !h.cmd_pkt_status().read().gen_cmd_empty().bit_is_set() {
+        if system::uptime_ms().saturating_sub(t0) > DSI_CMD_TIMEOUT_MS {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
 fn read_panel_reg(reg: u8, len: u8) -> Option<[u8; 3]> {
     let h = MIPI_DSI_HOST::regs();
     h.mode_cfg().modify(|_, w| w.cmd_video_mode().set_bit());
@@ -99,7 +121,9 @@ fn read_panel_reg(reg: u8, len: u8) -> Option<[u8; 3]> {
     h.gen_vcid().modify(|_, w| unsafe { w.rx().bits(0) });
 
     // SET_MAXIMUM_RETURN_PKT_SIZE = len (DT 0x37)
-    while h.cmd_pkt_status().read().gen_cmd_full().bit_is_set() {}
+    if !wait_dsi_cmd_not_full() {
+        return None;
+    }
     h.gen_hdr().write(|w| unsafe {
         w.gen_vc().bits(0);
         w.gen_dt().bits(0x37);
@@ -108,7 +132,9 @@ fn read_panel_reg(reg: u8, len: u8) -> Option<[u8; 3]> {
     });
 
     // DCS_READ_0 registro `reg` (DT 0x06)
-    while h.cmd_pkt_status().read().gen_cmd_full().bit_is_set() {}
+    if !wait_dsi_cmd_not_full() {
+        return None;
+    }
     h.gen_hdr().write(|w| unsafe {
         w.gen_vc().bits(0);
         w.gen_dt().bits(0x06);
@@ -197,26 +223,18 @@ fn dump_dsi_regs() {
     );
 }
 
-// Mapa de caché del ESP32-P4 usado por esp-hal (L1 DCache + L2 Cache).
-const CACHE_MAP_ALL_DATA: u32 = 0x33;
-
-unsafe extern "C" {
-    fn Cache_WriteBack_Addr(map: u32, addr: u32, size: u32) -> i32;
-    fn Cache_Invalidate_Addr(map: u32, addr: u32, size: u32) -> i32;
-}
-
 /// Commit seguro para ESP32-P4 v1.3:
 /// 1) Completa el doble write-back del framebuffer (errata del silicio P4).
 /// 2) Vacía `LLI_STORAGE` (2 descriptores de 64 B en SRAM interna) desde L1 DCache
 ///    para que el VDMA vea el cambio de buffer en el próximo frame inmediato.
 fn commit_clean(dpi: &mut DsiDpi<'static>) {
     let fb = dpi.framebuffer_mut();
-    let fb_addr = fb.as_ptr() as u32;
-    let fb_len = fb.len() as u32;
+    let fb_addr = fb.as_ptr() as usize;
+    let fb_len = fb.len();
 
     // 1ª pasada sobre el framebuffer (la 2ª la ejecuta dpi.commit() internamente)
     unsafe {
-        Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, fb_addr, fb_len);
+        cache::writeback_map(cache::CACHE_MAP_ALL_DATA, fb_addr, fb_len, false);
     }
 
     dpi.commit();
@@ -225,8 +243,30 @@ fn commit_clean(dpi: &mut DsiDpi<'static>) {
     let llp = VDMA::regs().ch(0).llp0().read().bits() & !0x3F;
     if (0x4FF0_0040..=0x4FFB_FF00).contains(&llp) {
         unsafe {
-            Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, llp - 0x40, 0xC0);
-            Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, llp - 0x40, 0xC0);
+            cache::writeback_map(cache::CACHE_MAP_ALL_DATA, (llp - 0x40) as usize, 0xC0, true);
+        }
+    }
+}
+
+/// Commit con 1ª pasada de DCache acotada al rango físico de scanlines modificados (`C3-M10`).
+fn commit_dirty(dpi: &mut DsiDpi<'static>, dirty_range: Option<(usize, usize)>) {
+    let fb = dpi.framebuffer_mut();
+    let fb_addr = fb.as_ptr() as usize;
+    let fb_len = fb.len();
+    let (off, len) = dirty_range.unwrap_or((0, fb_len));
+    if len > 0 && off < fb_len {
+        let wb_len = len.min(fb_len - off);
+        unsafe {
+            cache::writeback_map(cache::CACHE_MAP_ALL_DATA, fb_addr + off, wb_len, false);
+        }
+    }
+
+    dpi.commit();
+
+    let llp = VDMA::regs().ch(0).llp0().read().bits() & !0x3F;
+    if (0x4FF0_0040..=0x4FFB_FF00).contains(&llp) {
+        unsafe {
+            cache::writeback_map(cache::CACHE_MAP_ALL_DATA, (llp - 0x40) as usize, 0xC0, true);
         }
     }
 }
@@ -239,8 +279,7 @@ fn commit_dma(dpi: &mut DsiDpi<'static>) {
     let llp = VDMA::regs().ch(0).llp0().read().bits() & !0x3F;
     if (0x4FF0_0040..=0x4FFB_FF00).contains(&llp) {
         unsafe {
-            Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, llp - 0x40, 0xC0);
-            Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, llp - 0x40, 0xC0);
+            cache::writeback_map(cache::CACHE_MAP_ALL_DATA, (llp - 0x40) as usize, 0xC0, true);
         }
     }
 }
@@ -263,13 +302,17 @@ enum DisplayState {
     Failed,
 }
 
-#[derive(Clone, Copy)]
-enum ActiveView {
-    None,
-    Demo,
-    Dashboard(DashboardData),
-    Terminal(CommandLine, KbdState),
-    Image(ImageInfo),
+const CACHE_TAG_NONE: u8 = 0;
+const CACHE_TAG_DASHBOARD: u8 = 1;
+const CACHE_TAG_TERMINAL: u8 = 2;
+
+#[inline]
+fn fb_slot(fb: &[u8]) -> (usize, u8) {
+    if fb.as_ptr() as usize == psram::base() + FB0_OFFSET {
+        (0, 1)
+    } else {
+        (1, 2)
+    }
 }
 
 static PPA_CORE1_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -326,12 +369,14 @@ fn ppa_core1_task(args: [usize; 4]) -> u32 {
 pub struct Display {
     state: DisplayState,
     orientation: Orientation,
-    view: ActiveView,
     ppa_warned: bool,
     video_bg_clean: u8,
     video_last_geom: (u16, u16, Orientation),
     video_frames: u32,
     ppa_inflight: Option<u32>,
+    fb_cache_tag: u8,
+    fb_cache_mask: u8,
+    term_last_kbd: [Option<KbdState>; 2],
 }
 
 impl Display {
@@ -339,13 +384,22 @@ impl Display {
         Self {
             state: DisplayState::Idle { dsi, vdma },
             orientation: Orientation::Portrait0,
-            view: ActiveView::None,
             ppa_warned: false,
             video_bg_clean: 0,
             video_last_geom: (0, 0, Orientation::Portrait0),
             video_frames: 0,
             ppa_inflight: None,
+            fb_cache_tag: CACHE_TAG_NONE,
+            fb_cache_mask: 0,
+            term_last_kbd: [None, None],
         }
+    }
+
+    #[inline]
+    fn invalidate_fb_cache(&mut self) {
+        self.fb_cache_tag = CACHE_TAG_NONE;
+        self.fb_cache_mask = 0;
+        self.term_last_kbd = [None, None];
     }
 
     fn start_init(&mut self, bist_mode: bool, bus: &mut EventBus) {
@@ -359,7 +413,7 @@ impl Display {
         console::info!(
             "disp",
             "Iniciando secuencia LCD ({}) vía EventBus...",
-            if bist_mode { "BIST" } else { "DPI RGB888" }
+            if bist_mode { "BIST" } else { "DPI RGB565" }
         );
         self.state = DisplayState::WaitingPower {
             dsi,
@@ -456,12 +510,10 @@ impl Display {
                     console::warn!("disp", "Fallo DBI cmd 0x{:02X}: {:?}", cmd, e);
                     return;
                 }
-                while !MIPI_DSI_HOST::regs()
-                    .cmd_pkt_status()
-                    .read()
-                    .gen_cmd_empty()
-                    .bit_is_set()
-                {}
+                if !wait_dsi_cmd_empty() {
+                    console::warn!("disp", "Timeout FIFO DBI tras cmd 0x{:02X}", cmd);
+                    return;
+                }
                 if delay_ms > 0 {
                     system::delay_ms(delay_ms);
                 }
@@ -474,12 +526,10 @@ impl Display {
                         console::warn!("disp", "Fallo BIST cmd 0x{:02X}: {:?}", cmd, e);
                         return;
                     }
-                    while !MIPI_DSI_HOST::regs()
-                        .cmd_pkt_status()
-                        .read()
-                        .gen_cmd_empty()
-                        .bit_is_set()
-                    {}
+                    if !wait_dsi_cmd_empty() {
+                        console::warn!("disp", "Timeout FIFO BIST tras cmd 0x{:02X}", cmd);
+                        return;
+                    }
                     if delay_ms > 0 {
                         system::delay_ms(delay_ms);
                     }
@@ -487,19 +537,9 @@ impl Display {
             }
 
             let _ = dbi.write_cmd(0xE0, &[0x00]);
-            while !MIPI_DSI_HOST::regs()
-                .cmd_pkt_status()
-                .read()
-                .gen_cmd_empty()
-                .bit_is_set()
-            {}
+            let _ = wait_dsi_cmd_empty();
             let _ = dbi.write_cmd(0x29, &[]);
-            while !MIPI_DSI_HOST::regs()
-                .cmd_pkt_status()
-                .read()
-                .gen_cmd_empty()
-                .bit_is_set()
-            {}
+            let _ = wait_dsi_cmd_empty();
             system::delay_ms(50);
 
             let pwr = read_panel_reg(0x0A, 1).map(|b| b[0]);
@@ -527,11 +567,7 @@ impl Display {
         draw_color_bars(fb1);
 
         // 3) Workarounds de clocks para ESP32-P4 silicio v1.3
-        PMU::regs().imm_hp_ck_power().write(|w| unsafe {
-            w.tie_high_xpd_pll().bits(0xF);
-            w.tie_high_xpd_pll_i2c().bits(0xF);
-            w.tie_high_global_pll_icg().bits(0xF)
-        });
+        boot::ensure_hp_plls_on();
         HP_SYS_CLKRST::regs()
             .ref_clk_ctrl1()
             .modify(|_, w| w.ref_240m_clk_en().set_bit());
@@ -540,8 +576,8 @@ impl Display {
             .modify(|_, w| w.gdma_cpu_clk_en().set_bit());
 
         // 4) Configurar modo video DPI:
-        //    - in/out_color_format: Rgb888 (3 MB en PSRAM, coincide con FMT(0x0C)=0x70 y silicio v1.3)
-        //    - 1200 Mbps / 60 MHz -> ratio 2.5 exacto (hline=2200, hsa=50, hbp=50)
+        //    - in_color_format: Rgb565 (2 MB en PSRAM), out_color_format: Rgb888 (panel FMT=0x70)
+        //    - 1200 Mbps / 40 MHz -> ratio 3.75 exacto (~35 Hz sin underrun)
         //    - Sin modificar `vid_mode_cfg` después de `dsi_bus.dpi()`
         let dpi_cfg = DpiConfig {
             virtual_channel: 0,
@@ -595,6 +631,7 @@ impl Display {
                 );
 
                 self.state = DisplayState::Active(dpi);
+                self.publish_surface();
                 bus.emit(Event::Expander(ExpanderCommand::Backlight(true)));
                 bus.emit(Event::DisplayEvent(DisplayEvent::Ready));
             }
@@ -606,6 +643,7 @@ impl Display {
 
     fn redraw_bars(&mut self) {
         self.video_bg_clean = 0;
+        self.invalidate_fb_cache();
         let DisplayState::Active(dpi) = &mut self.state else {
             console::warn!("disp", "Pantalla no iniciada (usa 'disp init')");
             return;
@@ -622,6 +660,7 @@ impl Display {
 
     fn redraw_fill(&mut self, color: u16) {
         self.video_bg_clean = 0;
+        self.invalidate_fb_cache();
         let DisplayState::Active(dpi) = &mut self.state else {
             console::warn!("disp", "Pantalla no iniciada (usa 'disp init')");
             return;
@@ -637,40 +676,69 @@ impl Display {
         );
     }
 
-    fn set_orientation(&mut self, orientation: Orientation) {
-        self.video_bg_clean = 0;
-        self.orientation = orientation;
-        console::info!("disp", "Orientacion -> {}", orientation.as_str());
-        if !matches!(self.state, DisplayState::Active(_)) {
-            return;
-        }
-        match self.view {
-            ActiveView::Dashboard(data) => self.redraw_dashboard(data),
-            ActiveView::Demo | ActiveView::None => self.redraw_demo(),
-            ActiveView::Terminal(input, kbd) => self.redraw_terminal(input, kbd),
-            ActiveView::Image(info) => self.redraw_image(info),
+    fn publish_surface(&mut self) {
+        if let DisplayState::Active(dpi) = &mut self.state {
+            let fb = dpi.framebuffer_mut();
+            crate::kernel::runtime::display::publish(
+                fb.as_mut_ptr() as *mut u16,
+                gfx::PANEL_W as u16,
+                gfx::PANEL_H as u16,
+                self.orientation,
+                true,
+            );
         }
     }
 
-    fn redraw_dashboard(&mut self, data: DashboardData) {
-        if matches!(self.view, ActiveView::Terminal(_, _) | ActiveView::Image(_)) {
-            return;
+    fn app_present(&mut self, dirty_offset: u32, dirty_len: u32) {
+        if let DisplayState::Active(dpi) = &mut self.state {
+            let range = if dirty_len == 0 {
+                None
+            } else {
+                Some((dirty_offset as usize, dirty_len as usize))
+            };
+            commit_dirty(dpi, range);
+            self.publish_surface();
         }
+    }
+
+    fn set_orientation(&mut self, orientation: Orientation) {
         self.video_bg_clean = 0;
-        self.view = ActiveView::Dashboard(data);
+        self.invalidate_fb_cache();
+        self.orientation = orientation;
+        self.publish_surface();
+    }
+
+    fn redraw_dashboard(&mut self, data: DashboardData) {
+        self.video_bg_clean = 0;
+        if self.fb_cache_tag != CACHE_TAG_DASHBOARD {
+            self.fb_cache_tag = CACHE_TAG_DASHBOARD;
+            self.fb_cache_mask = 0;
+        }
         let DisplayState::Active(dpi) = &mut self.state else {
             return;
         };
-        {
-            let mut c = Canvas::new(dpi.framebuffer_mut(), WIDTH, HEIGHT, self.orientation);
-            gfx::dashboard::render(&mut c, &data);
-        }
-        commit_clean(dpi);
+        let dirty = {
+            let fb = dpi.framebuffer_mut();
+            let (_, fb_bit) = fb_slot(fb);
+            let mut c = Canvas::new(fb, WIDTH, HEIGHT, self.orientation);
+            if (self.fb_cache_mask & fb_bit) == 0 {
+                gfx::dashboard::render(&mut c, &data);
+                self.fb_cache_mask |= fb_bit;
+            } else {
+                gfx::dashboard::render_dynamic(&mut c, &data);
+            }
+            c.dirty_byte_range()
+        };
+        commit_dirty(dpi, dirty);
     }
 
     fn redraw_terminal(&mut self, input: CommandLine, kbd: KbdState) {
         self.video_bg_clean = 0;
-        self.view = ActiveView::Terminal(input, kbd);
+        if self.fb_cache_tag != CACHE_TAG_TERMINAL {
+            self.fb_cache_tag = CACHE_TAG_TERMINAL;
+            self.fb_cache_mask = 0;
+            self.term_last_kbd = [None, None];
+        }
         let DisplayState::Active(dpi) = &mut self.state else {
             return;
         };
@@ -679,56 +747,44 @@ impl Display {
         for i in 0..snap.len() {
             line_refs[i] = snap.line(i);
         }
-        {
-            let mut c = Canvas::new(dpi.framebuffer_mut(), WIDTH, HEIGHT, self.orientation);
-            gfx::terminal::render(&mut c, input.as_str(), &line_refs[..snap.len()], kbd);
-        }
-        commit_clean(dpi);
+        let dirty = {
+            let fb = dpi.framebuffer_mut();
+            let (fb_idx, fb_bit) = fb_slot(fb);
+            let mut c = Canvas::new(fb, WIDTH, HEIGHT, self.orientation);
+            if (self.fb_cache_mask & fb_bit) == 0 {
+                gfx::terminal::render(&mut c, input.as_str(), &line_refs[..snap.len()], kbd);
+                self.fb_cache_mask |= fb_bit;
+                self.term_last_kbd[fb_idx] = Some(kbd);
+            } else {
+                gfx::terminal::render_log_panel_only(&mut c, input.as_str(), &line_refs[..snap.len()]);
+                if self.term_last_kbd[fb_idx] != Some(kbd) {
+                    gfx::terminal::render_keyboard_only(&mut c, kbd);
+                    self.term_last_kbd[fb_idx] = Some(kbd);
+                }
+            }
+            c.dirty_byte_range()
+        };
+        commit_dirty(dpi, dirty);
     }
 
-    fn show_image(&mut self, raw_offset: usize, raw_len: usize) {
-        if !matches!(self.state, DisplayState::Active(_)) {
-            console::warn!("disp", "Pantalla no iniciada (usa 'disp init' o boton power)");
-            return;
-        }
-        let t0 = system::uptime_ms();
-        match media::decode_from_psram(raw_offset, raw_len) {
-            Ok(info) => {
-                console::info!(
-                    "media",
-                    "Decodificado {} {}x{} en {} ms",
-                    info.format,
-                    info.width,
-                    info.height,
-                    system::uptime_ms().saturating_sub(t0),
-                );
-                self.view = ActiveView::Image(info);
-                self.redraw_image(info);
-            }
-            Err(MediaError::Unsupported(msg)) => {
-                console::warn!("media", "Formato no soportado: {}", msg);
-            }
-            Err(MediaError::Corrupt(msg)) => {
-                console::warn!("media", "Imagen invalida/corrupta: {}", msg);
-            }
-            Err(MediaError::TooLarge) => {
-                console::warn!("media", "Imagen excede buffer PSRAM (max 8 MiB BGR)");
-            }
-            Err(MediaError::NoPsram) => {
-                console::warn!("media", "PSRAM no disponible para decodificar imagen");
-            }
-        }
-    }
-
-    fn redraw_image(&mut self, info: ImageInfo) {
+    fn blit_image(
+        &mut self,
+        width: u16,
+        height: u16,
+        rgb_offset: usize,
+        used_hw: bool,
+        is_rgb565: bool,
+    ) {
         self.video_bg_clean = 0;
+        self.invalidate_fb_cache();
         let DisplayState::Active(dpi) = &mut self.state else {
             return;
         };
-        let px_bytes = (info.width as usize)
-            .saturating_mul(info.height as usize)
-            .saturating_mul(3);
-        let Some(src_bgr) = (unsafe { psram::slice_at(media::MEDIA_RGB_OFFSET, px_bytes) }) else {
+        let bpp = if is_rgb565 { 2usize } else { 3usize };
+        let px_bytes = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(bpp);
+        let Some(src_bgr) = (unsafe { psram::slice_at(rgb_offset, px_bytes) }) else {
             console::warn!("disp", "PSRAM no disponible para superficie de imagen");
             return;
         };
@@ -737,18 +793,19 @@ impl Display {
         let fb = dpi.framebuffer_mut();
         fill_solid(fb, (0, 0, 0));
         unsafe {
-            Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, fb.as_ptr() as u32, fb.len() as u32);
+            cache::writeback_map(cache::CACHE_MAP_ALL_DATA, fb.as_ptr() as usize, fb.len(), true);
         }
 
-        let res = hw_ppa::srm_blit_bgr_fit(
+        let res = hw_ppa::srm_blit_fit_ex(
             src_bgr,
-            info.width as usize,
-            info.height as usize,
+            width as usize,
+            height as usize,
             fb,
             WIDTH,
             HEIGHT,
             self.orientation,
-            !media::last_decode_was_hw(),
+            !used_hw,
+            is_rgb565,
         );
         let t1 = system::uptime_ms();
 
@@ -759,8 +816,8 @@ impl Display {
                 console::info!(
                     "disp",
                     "Imagen {}x{} ({}) PPA={}ms commit={}ms",
-                    info.width,
-                    info.height,
+                    width,
+                    height,
                     self.orientation.as_str(),
                     t1.saturating_sub(t0),
                     t2.saturating_sub(t1),
@@ -771,19 +828,31 @@ impl Display {
                     self.ppa_warned = true;
                     console::warn!("disp", "PPA fallo ({:?}), usando CPU fallback", e);
                 }
-                {
-                    let mut c = Canvas::new(dpi.framebuffer_mut(), WIDTH, HEIGHT, self.orientation);
-                    c.blit_bgr_fit(src_bgr, info.width as usize, info.height as usize);
+                if !is_rgb565 {
+                    if used_hw {
+                        unsafe {
+                            cache::invalidate_map(
+                                cache::CACHE_MAP_ALL_DATA,
+                                src_bgr.as_ptr() as usize,
+                                px_bytes,
+                                true,
+                            );
+                        }
+                    }
+                    {
+                        let mut c = Canvas::new(dpi.framebuffer_mut(), WIDTH, HEIGHT, self.orientation);
+                        c.blit_bgr_fit(src_bgr, width as usize, height as usize);
+                    }
+                    commit_clean(dpi);
+                    console::info!(
+                        "disp",
+                        "Imagen {}x{} ({}) CPU+commit={}ms",
+                        width,
+                        height,
+                        self.orientation.as_str(),
+                        system::uptime_ms().saturating_sub(t0),
+                    );
                 }
-                commit_clean(dpi);
-                console::info!(
-                    "disp",
-                    "Imagen {}x{} ({}) CPU+commit={}ms",
-                    info.width,
-                    info.height,
-                    self.orientation.as_str(),
-                    system::uptime_ms().saturating_sub(t0),
-                );
             }
         }
     }
@@ -826,20 +895,22 @@ impl Display {
         }
     }
 
-    fn show_video_frame(&mut self, width: u16, height: u16, rgb_offset: usize) {
+    fn show_video_frame(
+        &mut self,
+        width: u16,
+        height: u16,
+        rgb_offset: usize,
+        used_hw: bool,
+        is_rgb565: bool,
+    ) {
         self.finish_ppa_inflight();
+        self.invalidate_fb_cache();
 
-        let info = ImageInfo {
-            width,
-            height,
-            format: "MJPEG",
-        };
-        self.view = ActiveView::Image(info);
         let DisplayState::Active(dpi) = &mut self.state else {
             return;
         };
 
-        let src_rgb565 = media::last_decode_is_rgb565();
+        let src_rgb565 = is_rgb565;
         let bpp = if src_rgb565 { 2usize } else { 3usize };
         let px_bytes = (width as usize)
             .saturating_mul(height as usize)
@@ -855,24 +926,18 @@ impl Display {
         }
 
         let fb = dpi.framebuffer_mut();
-        let fb_bit: u8 = if (src_bgr.as_ptr() as usize).wrapping_sub(fb.as_ptr() as usize)
-            == rgb_offset
-        {
-            1
-        } else {
-            2
-        };
+        let (_, fb_bit) = fb_slot(fb);
 
         // Limpiar barras negras 1 sola vez por framebuffer y flushear DCache
         if (self.video_bg_clean & fb_bit) == 0 {
             fill_solid(fb, (0, 0, 0));
             unsafe {
-                Cache_WriteBack_Addr(CACHE_MAP_ALL_DATA, fb.as_ptr() as u32, fb.len() as u32);
+                cache::writeback_map(cache::CACHE_MAP_ALL_DATA, fb.as_ptr() as usize, fb.len(), true);
             }
             self.video_bg_clean |= fb_bit;
         }
 
-        let src_needs_wb = !media::last_decode_was_hw();
+        let src_needs_wb = !used_hw;
         let args = [
             src_bgr.as_ptr() as usize,
             fb.as_mut_ptr() as usize,
@@ -883,7 +948,7 @@ impl Display {
         ];
 
         // Despachar PPA SRM a Core 1 y devolver el control a Core 0 de inmediato
-        if let Some(seq) = smp::submit_fn(Core1Job::Custom, ppa_core1_task, args, false) {
+        if let Some(seq) = smp::submit_fn(Core1Job::Custom, ppa_core1_task, args, true) {
             self.ppa_inflight = Some(seq);
             return;
         }
@@ -908,12 +973,13 @@ impl Display {
                     console::warn!("disp", "PPA fallo ({:?}), usando CPU fallback", e);
                 }
                 if !src_rgb565 {
-                    if media::last_decode_was_hw() {
+                    if used_hw {
                         unsafe {
-                            Cache_Invalidate_Addr(
-                                CACHE_MAP_ALL_DATA,
-                                src_bgr.as_ptr() as u32,
-                                px_bytes as u32,
+                            cache::invalidate_map(
+                                cache::CACHE_MAP_ALL_DATA,
+                                src_bgr.as_ptr() as usize,
+                                px_bytes,
+                                true,
                             );
                         }
                     }
@@ -930,7 +996,7 @@ impl Display {
 
     fn redraw_demo(&mut self) {
         self.video_bg_clean = 0;
-        self.view = ActiveView::Demo;
+        self.invalidate_fb_cache();
         let DisplayState::Active(dpi) = &mut self.state else {
             console::warn!("disp", "Pantalla no iniciada (usa 'disp init')");
             return;
@@ -1025,6 +1091,13 @@ impl Slice for Display {
         "display"
     }
 
+    fn interests(&self) -> EventMask {
+        EventMask::BOOT_COMPLETE
+            .union(EventMask::CORE1_DONE)
+            .union(EventMask::DISPLAY)
+            .union(EventMask::EXPANDER_EVENT)
+    }
+
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::BootComplete => {
@@ -1033,13 +1106,11 @@ impl Slice for Display {
                     "Driver JD9365 MIPI-DSI registrado (usa 'disp init' o 'disp bist')"
                 );
             }
-            Event::MediaTick => {
+            &Event::Core1Done(res) if matches!(res.job, Core1Job::Custom) => {
                 self.poll_ppa_inflight();
             }
             &Event::Display(cmd) => {
-                let is_noop_dash = matches!(cmd, DisplayCommand::Dashboard(_))
-                    && matches!(self.view, ActiveView::Image(_));
-                if !matches!(cmd, DisplayCommand::ShowVideoFrame { .. }) && !is_noop_dash {
+                if !matches!(cmd, DisplayCommand::ShowVideoFrame { .. }) {
                     self.finish_ppa_inflight();
                 }
                 match cmd {
@@ -1053,17 +1124,35 @@ impl Slice for Display {
                     DisplayCommand::SetOrientation(orient) => self.set_orientation(orient),
                     DisplayCommand::Dashboard(data) => self.redraw_dashboard(data),
                     DisplayCommand::Terminal(input, kbd) => self.redraw_terminal(input, kbd),
-                    DisplayCommand::ShowImage { raw_offset, raw_len } => {
-                        self.show_image(raw_offset as usize, raw_len as usize);
+                    DisplayCommand::BlitImage {
+                        width,
+                        height,
+                        rgb_offset,
+                        used_hw,
+                        is_rgb565,
+                    } => {
+                        self.blit_image(width, height, rgb_offset as usize, used_hw, is_rgb565);
                     }
-                    DisplayCommand::ShowVideoFrame { width, height, rgb_offset } => {
-                        self.show_video_frame(width, height, rgb_offset as usize);
+                    DisplayCommand::ShowVideoFrame {
+                        width,
+                        height,
+                        rgb_offset,
+                        used_hw,
+                        is_rgb565,
+                    } => {
+                        self.show_video_frame(
+                            width,
+                            height,
+                            rgb_offset as usize,
+                            used_hw,
+                            is_rgb565,
+                        );
                     }
-                }
-            }
-            &Event::Dashboard(DashboardCommand::On) => {
-                if matches!(self.view, ActiveView::Terminal(_, _) | ActiveView::Image(_)) {
-                    self.view = ActiveView::None;
+                    DisplayCommand::AppSyncSurface => self.publish_surface(),
+                    DisplayCommand::AppPresent {
+                        dirty_offset,
+                        dirty_len,
+                    } => self.app_present(dirty_offset, dirty_len),
                 }
             }
             &Event::ExpanderEvent(ev) => match ev {

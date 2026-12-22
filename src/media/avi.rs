@@ -32,11 +32,18 @@ pub struct VideoInfo {
 
 #[derive(Clone, Copy, Debug)]
 pub enum AviChunk {
-    /// Frame JPEG completo en `dst[..len]` (`len == 0` = frame vacío/duplicado).
+    /// Frame JPEG completo en `video_dst[..len]` (`len == 0` = frame vacío/duplicado o salteado).
     VideoFrame { len: usize },
-    /// Bloque PCM crudo en `dst[..len]`.
-    AudioPcm { len: usize },
+    /// Bloque PCM crudo escrito directamente en `audio_ring[offset..offset + len]`.
+    AudioPcm { offset: usize, len: usize },
     /// Fin del stream (`movi` terminado o EOF).
+    Eof,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SkippedChunk {
+    VideoFrame,
+    AudioPcm,
     Eof,
 }
 
@@ -192,14 +199,72 @@ impl AviDemuxer {
         Err(MediaError::Corrupt("AVI sin bloque 'movi'"))
     }
 
-    /// Lee el siguiente chunk relevante (frame de video o bloque de audio PCM) hacia `dst`.
+    /// Saltea el siguiente chunk relevante sin leer su payload a PSRAM (para `seek` rápido).
+    pub fn skip_next_chunk<R: ByteReader>(
+        &mut self,
+        r: &mut R,
+    ) -> Result<SkippedChunk, MediaError> {
+        if self.info.is_raw_mjpeg {
+            return self.skip_raw_mjpeg(r);
+        }
+
+        loop {
+            if r.pos() >= self.movi_end || r.remaining() < 8 {
+                return Ok(SkippedChunk::Eof);
+            }
+
+            let (fourcc, size) = read_chunk_hdr(r)?;
+
+            if &fourcc == b"LIST" {
+                if size < 4 {
+                    skip_exact(r, size.saturating_add(size & 1))?;
+                } else {
+                    let mut list_type = [0u8; 4];
+                    read_exact(r, &mut list_type)?;
+                }
+                continue;
+            }
+
+            if &fourcc == b"idx1" {
+                return Ok(SkippedChunk::Eof);
+            }
+
+            let padded = size.saturating_add(size & 1);
+            let stream_id = parse_hex2(fourcc[0], fourcc[1]);
+            let kind = &fourcc[2..4];
+
+            skip_exact(r, padded)?;
+
+            if stream_id == Some(self.video_stream_id) && (kind == b"dc" || kind == b"db") {
+                return Ok(SkippedChunk::VideoFrame);
+            }
+            if self.info.audio.is_some()
+                && stream_id == Some(self.audio_stream_id)
+                && kind == b"wb"
+            {
+                return Ok(SkippedChunk::AudioPcm);
+            }
+        }
+    }
+
+    /// Lee el siguiente chunk relevante: video hacia `video_dst` (o lo saltea en SD si `skip_video`)
+    /// y audio PCM directamente hacia el anillo compartido `audio_ring` sin copia intermedia.
     pub fn next_chunk<R: ByteReader>(
         &mut self,
         r: &mut R,
-        dst: &mut [u8],
+        video_dst: &mut [u8],
+        audio_ring: &mut [u8],
+        audio_pos: &mut usize,
+        skip_video: bool,
     ) -> Result<AviChunk, MediaError> {
         if self.info.is_raw_mjpeg {
-            return self.next_raw_mjpeg(r, dst);
+            if skip_video {
+                return match self.skip_raw_mjpeg(r)? {
+                    SkippedChunk::VideoFrame => Ok(AviChunk::VideoFrame { len: 0 }),
+                    _ => Ok(AviChunk::Eof),
+                };
+            }
+            return self.next_raw_mjpeg(r, video_dst);
         }
 
         loop {
@@ -229,15 +294,18 @@ impl AviDemuxer {
             let kind = &fourcc[2..4];
 
             if stream_id == Some(self.video_stream_id) && (kind == b"dc" || kind == b"db") {
-                if size == 0 {
+                if size == 0 || skip_video {
+                    if size > 0 {
+                        skip_exact(r, size.saturating_add(pad))?;
+                    }
                     return Ok(AviChunk::VideoFrame { len: 0 });
                 }
                 let len = size as usize;
-                if len > dst.len() {
+                if len > video_dst.len() {
                     skip_exact(r, size.saturating_add(pad))?;
                     return Err(MediaError::TooLarge);
                 }
-                read_exact(r, &mut dst[..len])?;
+                read_exact(r, &mut video_dst[..len])?;
                 if pad != 0 {
                     let _ = r.skip(1);
                 }
@@ -252,19 +320,58 @@ impl AviDemuxer {
                     continue;
                 }
                 let len = size as usize;
-                if len > dst.len() {
+                if len > audio_ring.len() {
                     skip_exact(r, size.saturating_add(pad))?;
                     continue;
                 }
-                read_exact(r, &mut dst[..len])?;
+                if *audio_pos + len > audio_ring.len() {
+                    *audio_pos = 0;
+                }
+                let off = *audio_pos;
+                read_exact(r, &mut audio_ring[off..off + len])?;
+                *audio_pos = off + len;
                 if pad != 0 {
                     let _ = r.skip(1);
                 }
-                return Ok(AviChunk::AudioPcm { len });
+                return Ok(AviChunk::AudioPcm { offset: off, len });
             }
 
             // Chunk desconocido (`JUNK`, `00pc`, otra pista): saltear.
             skip_exact(r, size.saturating_add(pad))?;
+        }
+    }
+
+    fn skip_raw_mjpeg<R: ByteReader>(&mut self, r: &mut R) -> Result<SkippedChunk, MediaError> {
+        let mut started = false;
+        let mut prev: u8 = 0;
+
+        loop {
+            if self.carry_pos >= self.carry_len {
+                let n = r
+                    .read(&mut self.carry)
+                    .map_err(|_| MediaError::Corrupt("error leyendo MJPEG"))?;
+                if n == 0 {
+                    return Ok(if started {
+                        SkippedChunk::VideoFrame
+                    } else {
+                        SkippedChunk::Eof
+                    });
+                }
+                self.carry_pos = 0;
+                self.carry_len = n;
+            }
+
+            let b = self.carry[self.carry_pos];
+            self.carry_pos += 1;
+
+            if !started {
+                if prev == 0xFF && b == 0xD8 {
+                    started = true;
+                }
+            } else if prev == 0xFF && b == 0xD9 {
+                return Ok(SkippedChunk::VideoFrame);
+            }
+            prev = b;
         }
     }
 

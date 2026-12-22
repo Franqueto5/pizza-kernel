@@ -1,15 +1,19 @@
 /// Driver bare-metal ESP32-P4 v1.3 para `I2S0` Master TX (44.1 kHz 16-bit Philips, MCLK = 256*Fs)
 /// alimentado por un anillo circular continuo AHB-GDMA (CH0 -> periférico 3 = I2S0) en L2MEM.
 
-use esp_hal::peripherals::{GPIO, IO_MUX};
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::platform::{console, system};
+use esp_hal::{
+    handler,
+    interrupt,
+    peripherals::{GPIO, IO_MUX, Interrupt},
+};
+
+use crate::platform::{cache, console, dma_irq, mmio, system};
 
 pub const SAMPLE_RATE: u32 = 44_100;
 pub const RING_SLOTS: usize = 8;
 pub const SLOT_BYTES: usize = 2048; // 512 frames stereo 16-bit (~11.6 ms/slot, ~93 ms totales)
-
-const CACHE_MAP_DATA: u32 = (1 << 4) | (1 << 5); // L1 DCache + L2 Cache
 
 // Direcciones base verificadas para ESP32-P4 v1.3 (hw_ver1 / ESP-IDF v5.4)
 const LP_CLKRST_HP_CLK_CTRL: usize = 0x5011_1040; // bit 12 = hp_pad_i2s0_mclk_en
@@ -28,7 +32,39 @@ const I2S_TX_TDM_CTRL: usize = I2S0_BASE + 0x54;
 
 const AHB_DMA_BASE: usize = 0x5008_5000;
 const DMA_OUT_INT_RAW_CH0: usize = AHB_DMA_BASE + 0x30;
+const DMA_OUT_INT_ENA_CH0: usize = AHB_DMA_BASE + 0x38;
 const DMA_OUT_INT_CLR_CH0: usize = AHB_DMA_BASE + 0x3C;
+const DMA_OUT_EOF_BIT: u32 = 1 << 1;
+
+static EOF_IRQ_BOUND: AtomicBool = AtomicBool::new(false);
+static EOF_IRQ_ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[handler]
+fn on_i2s0_dma_irq() {
+    unsafe {
+        mmio_write(DMA_OUT_INT_CLR_CH0, DMA_OUT_EOF_BIT);
+    }
+    dma_irq::notify_audio_eof();
+}
+
+/// Habilita o enmascara la interrupción `OUT_EOF` de AHB-GDMA CH0.
+/// En reposo permanece apagada para no despertar Core 0 mientras el anillo emite silencio.
+pub fn set_eof_irq_enabled(enabled: bool) {
+    let prev = EOF_IRQ_ENABLED.swap(enabled, Ordering::AcqRel);
+    if prev == enabled {
+        return;
+    }
+    unsafe {
+        if enabled {
+            mmio_write(DMA_OUT_INT_CLR_CH0, DMA_OUT_EOF_BIT);
+            mmio_write(DMA_OUT_INT_ENA_CH0, DMA_OUT_EOF_BIT);
+        } else {
+            mmio_write(DMA_OUT_INT_ENA_CH0, 0);
+            mmio_write(DMA_OUT_INT_CLR_CH0, DMA_OUT_EOF_BIT);
+            dma_irq::clear_audio_eof();
+        }
+    }
+}
 const DMA_OUT_CONF0_CH0: usize = AHB_DMA_BASE + 0xD0;
 const DMA_OUT_CONF1_CH0: usize = AHB_DMA_BASE + 0xD4;
 const DMA_OUT_LINK_CH0: usize = AHB_DMA_BASE + 0xE0;
@@ -44,10 +80,6 @@ const SIG_I2S0_BCK_OUT: u16 = 25;
 const SIG_I2S0_MCLK_OUT: u16 = 26;
 const SIG_I2S0_WS_OUT: u16 = 27;
 const SIG_I2S0_SD_OUT: u16 = 28;
-
-unsafe extern "C" {
-    fn Cache_WriteBack_Addr(map: u32, addr: u32, size: u32) -> i32;
-}
 
 /// Descriptor AHB-GDMA (12 B útiles + padding a 64 B = 1 línea de caché exclusiva).
 #[repr(C, align(64))]
@@ -72,21 +104,7 @@ const EMPTY_DESC: DmaDesc = DmaDesc {
 static mut DESCS: [DmaDesc; RING_SLOTS] = [EMPTY_DESC; RING_SLOTS];
 static mut BUFS: [SlotBuf; RING_SLOTS] = [const { SlotBuf([0u8; SLOT_BYTES]) }; RING_SLOTS];
 
-#[inline]
-unsafe fn mmio_read(addr: usize) -> u32 {
-    unsafe { (addr as *const u32).read_volatile() }
-}
-
-#[inline]
-unsafe fn mmio_write(addr: usize, val: u32) {
-    unsafe { (addr as *mut u32).write_volatile(val) }
-}
-
-#[inline]
-unsafe fn mmio_rmw(addr: usize, mask: u32, val: u32) {
-    let cur = unsafe { mmio_read(addr) };
-    unsafe { mmio_write(addr, (cur & !mask) | (val & mask)) };
-}
+use mmio::{read as mmio_read, rmw as mmio_rmw, write as mmio_write};
 
 fn route_out_pin(pin: usize, sig: u16) {
     IO_MUX::regs().gpio(pin).modify(|_, w| unsafe {
@@ -219,15 +237,10 @@ pub fn init(mclk_pin: usize, sclk_pin: usize, lrck_pin: usize, sdin_pin: usize) 
                 _pad: [0; 13],
             };
         }
-        Cache_WriteBack_Addr(
-            CACHE_MAP_DATA,
-            buf_base as u32,
-            (RING_SLOTS * SLOT_BYTES) as u32,
-        );
-        Cache_WriteBack_Addr(
-            CACHE_MAP_DATA,
-            desc_base as u32,
-            (RING_SLOTS * core::mem::size_of::<DmaDesc>()) as u32,
+        cache::writeback(buf_base as usize, RING_SLOTS * SLOT_BYTES);
+        cache::writeback(
+            desc_base as usize,
+            RING_SLOTS * core::mem::size_of::<DmaDesc>(),
         );
 
         // 4) Configurar y arrancar AHB-GDMA TX CH0 conectado a I2S0 (periférico 3)
@@ -236,7 +249,11 @@ pub fn init(mclk_pin: usize, sclk_pin: usize, lrck_pin: usize, sdin_pin: usize) 
         mmio_write(DMA_OUT_PERI_SEL_CH0, GDMA_PERIPH_I2S0);
         mmio_write(DMA_OUT_CONF0_CH0, 1 << 5); // OUT_DATA_BURST_EN = 1, sin auto-wrback
         mmio_write(DMA_OUT_CONF1_CH0, 0); // OUT_CHECK_OWNER = 0 (anillo infinito)
+        mmio_write(DMA_OUT_INT_ENA_CH0, 0);
         mmio_write(DMA_OUT_INT_CLR_CH0, 0xFFFF);
+        if !EOF_IRQ_BOUND.swap(true, Ordering::AcqRel) {
+            interrupt::bind_handler(Interrupt::AHB_PDMA_OUT_CH0, on_i2s0_dma_irq);
+        }
         mmio_write(DMA_OUT_LINK_ADDR_CH0, desc_base as u32);
         mmio_write(DMA_OUT_LINK_CH0, 1 << 1); // OUTLINK_START = 1
 
@@ -308,7 +325,7 @@ pub fn write_slot_blocking(
         let slot_ptr = (&raw mut BUFS) as *mut SlotBuf;
         let arr = &mut (*slot_ptr.add(target)).0;
         fill(arr);
-        Cache_WriteBack_Addr(CACHE_MAP_DATA, arr.as_mut_ptr() as u32, SLOT_BYTES as u32);
+        cache::writeback(arr.as_mut_ptr() as usize, SLOT_BYTES);
     }
     *write_idx = (target + 1) % RING_SLOTS;
     true
@@ -337,7 +354,7 @@ pub fn try_write_slot(
         let slot_ptr = (&raw mut BUFS) as *mut SlotBuf;
         let arr = &mut (*slot_ptr.add(target)).0;
         fill(arr);
-        Cache_WriteBack_Addr(CACHE_MAP_DATA, arr.as_mut_ptr() as u32, SLOT_BYTES as u32);
+        cache::writeback(arr.as_mut_ptr() as usize, SLOT_BYTES);
     }
     *write_idx = (target + 1) % RING_SLOTS;
     true
@@ -350,11 +367,7 @@ pub fn clear_ring_now() {
         for i in 0..RING_SLOTS {
             (*buf_base.add(i)).0.fill(0);
         }
-        Cache_WriteBack_Addr(
-            CACHE_MAP_DATA,
-            buf_base as u32,
-            (RING_SLOTS * SLOT_BYTES) as u32,
-        );
+        cache::writeback(buf_base as usize, RING_SLOTS * SLOT_BYTES);
     }
 }
 

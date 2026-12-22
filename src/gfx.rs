@@ -8,7 +8,13 @@ pub use layout::{Rect, draw_card};
 
 use core::fmt;
 
-/// Color RGB888 (24 bits). El MIPI-DSI Bridge del ESP32-P4 lee los bytes en orden [B, G, R].
+/// Geometría física única del panel JD9365DA-H3 compartida entre drivers y servicios (`C3-P06`).
+pub const PANEL_W: usize = 800;
+pub const PANEL_H: usize = 1280;
+pub const PANEL_W_I32: i32 = PANEL_W as i32;
+pub const PANEL_H_I32: i32 = PANEL_H as i32;
+
+/// Color RGB lógico (24 bits), convertido a RGB565 LE (2 bytes/px) al escribir en el framebuffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Color {
     pub r: u8,
@@ -34,22 +40,6 @@ impl Color {
         Self { r, g, b }
     }
 
-    pub const fn from_rgb565(c: u16) -> Self {
-        let r5 = ((c >> 11) & 0x1F) as u8;
-        let g6 = ((c >> 5) & 0x3F) as u8;
-        let b5 = (c & 0x1F) as u8;
-        Self {
-            r: (r5 << 3) | (r5 >> 2),
-            g: (g6 << 2) | (g6 >> 4),
-            b: (b5 << 3) | (b5 >> 2),
-        }
-    }
-
-    #[inline]
-    pub const fn to_bgr(self) -> [u8; 3] {
-        [self.b, self.g, self.r]
-    }
-
     #[inline]
     pub const fn to_rgb565_le(self) -> [u8; 2] {
         let px = (((self.r as u16) & 0xF8) << 8)
@@ -59,51 +49,17 @@ impl Color {
     }
 }
 
-/// Rotación lógica en sentido horario respecto al panel físico (800x1280).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Orientation {
-    Portrait0,
-    Landscape90,
-    Portrait180,
-    Landscape270,
-}
+pub use crate::kernel::Orientation;
 
-#[allow(dead_code)]
-impl Orientation {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Portrait0 => "0 deg Portrait",
-            Self::Landscape90 => "90 deg Landscape",
-            Self::Portrait180 => "180 deg Portrait",
-            Self::Landscape270 => "270 deg Landscape",
-        }
-    }
-    pub const fn logical_size(self, phys_w: i32, phys_h: i32) -> (i32, i32) {
-        match self {
-            Self::Portrait0 | Self::Portrait180 => (phys_w, phys_h),
-            Self::Landscape90 | Self::Landscape270 => (phys_h, phys_w),
-        }
-    }
-
-    /// Convierte coordenadas físicas del panel táctil `(px, py)` a coordenadas lógicas rotadas.
-    pub fn map_touch(self, px: u16, py: u16, phys_w: i32, phys_h: i32) -> (i32, i32) {
-        let px = (px as i32).clamp(0, phys_w - 1);
-        let py = (py as i32).clamp(0, phys_h - 1);
-        match self {
-            Self::Portrait0 => (px, py),
-            Self::Landscape90 => (py, phys_w - 1 - px),
-            Self::Portrait180 => (phys_w - 1 - px, phys_h - 1 - py),
-            Self::Landscape270 => (phys_h - 1 - py, px),
-        }
-    }
-}
-
-/// Lienzo 2D zero-alloc prestado sobre un framebuffer RGB888 en PSRAM, con rotación lógica.
+/// Lienzo 2D zero-alloc prestado sobre un framebuffer RGB565 (16 bpp) en PSRAM, con rotación lógica
+/// y rastreo de scanlines físicos sucios (`C3-M10`) para acotar el write-back de caché.
 pub struct Canvas<'a> {
     fb: &'a mut [u8],
     phys_w: usize,
     phys_h: usize,
     orientation: Orientation,
+    dirty_py0: usize,
+    dirty_py1: usize,
 }
 
 #[allow(dead_code)]
@@ -114,6 +70,34 @@ impl<'a> Canvas<'a> {
             phys_w,
             phys_h,
             orientation,
+            dirty_py0: phys_h,
+            dirty_py1: 0,
+        }
+    }
+
+    #[inline]
+    fn mark_dirty_rows(&mut self, py0: usize, py1: usize) {
+        if py0 < self.dirty_py0 {
+            self.dirty_py0 = py0;
+        }
+        if py1 > self.dirty_py1 {
+            self.dirty_py1 = py1.min(self.phys_h);
+        }
+    }
+
+    /// Devuelve `(offset_bytes, len_bytes)` del rango físico tocado en el framebuffer RGB565,
+    /// o `None` si no se dibujó ningún píxel.
+    pub fn dirty_byte_range(&self) -> Option<(usize, usize)> {
+        if self.dirty_py0 >= self.dirty_py1 {
+            return None;
+        }
+        let row_stride = self.phys_w * 2;
+        let start = self.dirty_py0 * row_stride;
+        let end = (self.dirty_py1 * row_stride).min(self.fb.len());
+        if end > start {
+            Some((start, end - start))
+        } else {
+            None
         }
     }
 
@@ -144,6 +128,7 @@ impl<'a> Canvas<'a> {
         for chunk in self.fb.chunks_exact_mut(8) {
             chunk.copy_from_slice(&pat);
         }
+        self.mark_dirty_rows(0, self.phys_h);
     }
 
     #[inline]
@@ -163,6 +148,7 @@ impl<'a> Canvas<'a> {
         };
         let off = (py * self.phys_w + px) * 2;
         self.fb[off..off + 2].copy_from_slice(&color.to_rgb565_le());
+        self.mark_dirty_rows(py, py + 1);
     }
 
     /// Rectángulo relleno con clipping lógico + proyección O(1) al rectángulo físico + escritura x4 px.
@@ -204,6 +190,7 @@ impl<'a> Canvas<'a> {
                 c1.copy_from_slice(&pat1);
             }
         }
+        self.mark_dirty_rows(py0, py1);
     }
 
     /// Marco rectangular de grosor `t` píxeles.
@@ -257,7 +244,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-        /// Dibuja un carácter 8x8 escalado por `scale`. Si `bg` es `Some`, limpia el fondo de la celda.
+    /// Dibuja un carácter 8x8 escalado por `scale`. Si `bg` es `Some`, limpia el fondo de la celda.
     pub fn draw_char(
         &mut self,
         x: i32,
@@ -339,7 +326,8 @@ impl<'a> Canvas<'a> {
         self.orientation
     }
 
-    /// Dibuja una imagen BGR888 escalada con aspect-fit y centrada (letterbox negro si sobra).
+    /// Dibuja una imagen BGR888 escalada con aspect-fit y centrada (letterbox negro si sobra),
+    /// convirtiendo al vuelo a RGB565 LE en el framebuffer.
     /// Recorre el framebuffer en orden físico `(py, px)` para maximizar localidad de caché PSRAM.
     pub fn blit_bgr_fit(&mut self, src_bgr: &[u8], src_w: usize, src_h: usize) {
         if src_w == 0
@@ -540,68 +528,70 @@ impl<'a> Canvas<'a> {
                 }
             }
         }
+        self.mark_dirty_rows(0, self.phys_h);
     }
 }
-    pub struct TextWriter<'a, 'b> {
-        canvas: &'b mut Canvas<'a>,
-        bounds: Rect,
-        x: i32,
-        y: i32,
-        scale: i32,
-        fg: Color,
-        bg: Option<Color>,
+
+pub struct TextWriter<'a, 'b> {
+    canvas: &'b mut Canvas<'a>,
+    bounds: Rect,
+    x: i32,
+    y: i32,
+    scale: i32,
+    fg: Color,
+    bg: Option<Color>,
+}
+
+impl TextWriter<'_, '_> {
+    fn newline(&mut self) {
+        self.x = self.bounds.x;
+        self.y += 10 * self.scale;
     }
 
-    impl TextWriter<'_, '_> {
-        fn newline(&mut self) {
-            self.x = self.bounds.x;
-            self.y += 10 * self.scale;
+    fn put_char_clipped(&mut self, ch: char) {
+        let step_x = 8 * self.scale;
+        let max_x = self.bounds.x + self.bounds.w;
+        let max_y = self.bounds.y + self.bounds.h;
+
+        if self.x + step_x > max_x {
+            self.newline();
+        }
+        if self.y + 8 * self.scale > max_y {
+            return;
+        }
+        self.canvas
+            .draw_char(self.x, self.y, ch, self.scale, self.fg, self.bg);
+        self.x += step_x;
+    }
+}
+
+impl fmt::Write for TextWriter<'_, '_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let step_x = 8 * self.scale;
+        let max_x = self.bounds.x + self.bounds.w;
+        if self.bounds.w < step_x || self.bounds.h < 8 * self.scale {
+            return Ok(());
         }
 
-        fn put_char_clipped(&mut self, ch: char) {
-            let step_x = 8 * self.scale;
-            let max_x = self.bounds.x + self.bounds.w;
-            let max_y = self.bounds.y + self.bounds.h;
-
-            if self.x + step_x > max_x {
+        let mut chars = s.chars().peekable();
+        while let Some(&ch) = chars.peek() {
+            if ch == '\n' {
+                chars.next();
                 self.newline();
+                continue;
             }
-            if self.y + 8 * self.scale > max_y {
-                return;
-            }
-            self.canvas
-                .draw_char(self.x, self.y, ch, self.scale, self.fg, self.bg);
-            self.x += step_x;
-        }
-    }
-
-    impl fmt::Write for TextWriter<'_, '_> {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            let step_x = 8 * self.scale;
-            let max_x = self.bounds.x + self.bounds.w;
-            if self.bounds.w < step_x || self.bounds.h < 8 * self.scale {
-                return Ok(());
-            }
-
-            let mut chars = s.chars().peekable();
-            while let Some(&ch) = chars.peek() {
-                if ch == '\n' {
-                    chars.next();
-                    self.newline();
-                    continue;
-                }
-                if ch == ' ' {
-                    chars.next();
-                    // Evitar espacio colgando al comienzo de una línea recién envuelta
-                    if self.x > self.bounds.x {
-                        if self.x + step_x <= max_x {
-                            self.put_char_clipped(' ');
-                        } else {
-                            self.newline();
-                        }
+            if ch == ' ' {
+                chars.next();
+                // Evitar espacio colgando al comienzo de una línea recién envuelta
+                if self.x > self.bounds.x {
+                    if self.x + step_x <= max_x {
+                        self.put_char_clipped(' ');
+                    } else {
+                        self.newline();
                     }
-                    continue;
                 }
+                continue;
+            }
 
             // Medir la siguiente palabra sin allocar (clone del iterador es O(1) en stack)
             let word_chars = chars

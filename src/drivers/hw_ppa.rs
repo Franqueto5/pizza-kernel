@@ -1,15 +1,16 @@
 //! Driver bare-metal del motor PPA SRM (Scale-Rotate-Mirror) del ESP32-P4 (silicio v1.3)
 //! acoplado a 2D-DMA canal 1 (TX CH1 / RX CH1) para no interferir con `hw_jpeg` (CH0).
 
-use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use esp_hal::peripherals::HP_SYS_CLKRST;
+use esp_hal::{
+    handler,
+    interrupt,
+    peripherals::{HP_SYS_CLKRST, Interrupt},
+};
 
 use crate::gfx::Orientation;
-use crate::platform::system;
-
-const CACHE_MAP_DATA: u32 = (1 << 4) | (1 << 5); // L1 DCache + L2 Cache
+use crate::platform::{boot, cache, mmio, smp, system};
 const DMA2D_MAX_14BIT: usize = 0x3FFF;
 const PPA_TIMEOUT_MS: u64 = 100;
 
@@ -19,6 +20,7 @@ const DMA2D_BASE: usize = 0x5008_8000;
 
 // Registros PPA SRM (`ppa_reg.h`)
 const PPA_INT_RAW: usize = PPA_BASE + 0x10;
+const PPA_INT_ENA: usize = PPA_BASE + 0x18;
 const PPA_INT_CLR: usize = PPA_BASE + 0x1C;
 const PPA_SR_COLOR_MODE: usize = PPA_BASE + 0x20;
 const PPA_SR_BYTE_ORDER: usize = PPA_BASE + 0x28;
@@ -43,6 +45,31 @@ const DMA2D_OUT_DSCR_PORT_BLK_CH1: usize = DMA2D_BASE + 0x16C;
 const DMA2D_IN_CONF0_CH1: usize = DMA2D_BASE + 0x600;
 const DMA2D_IN_INT_RAW_CH1: usize = DMA2D_BASE + 0x604;
 const DMA2D_IN_INT_CLR_CH1: usize = DMA2D_BASE + 0x610;
+
+const PPA_IRQ_MASK: u32 = (1 << 0) | (1 << 2); // SR_EOF | SR_PARAM_CFG_ERR
+
+static PPA_IRQ_HART: AtomicU8 = AtomicU8::new(0xFF);
+static PPA_IRQ_FIRED: AtomicBool = AtomicBool::new(false);
+
+#[handler]
+fn on_ppa_irq() {
+    unsafe { mmio::write(PPA_INT_ENA, 0) };
+    PPA_IRQ_FIRED.store(true, Ordering::Release);
+}
+
+fn ensure_ppa_irq_on_core1() -> bool {
+    let hart = smp::hart_id() as u8;
+    if hart != 1 {
+        return false;
+    }
+    if PPA_IRQ_HART.load(Ordering::Acquire) == 1 {
+        return true;
+    }
+    unsafe { mmio::write(PPA_INT_ENA, 0) };
+    interrupt::bind_handler(Interrupt::PPA, on_ppa_irq);
+    PPA_IRQ_HART.store(1, Ordering::Release);
+    true
+}
 const DMA2D_IN_LINK_CONF_CH1: usize = DMA2D_BASE + 0x61C;
 const DMA2D_IN_LINK_ADDR_CH1: usize = DMA2D_BASE + 0x620;
 const DMA2D_IN_STATE_CH1: usize = DMA2D_BASE + 0x624;
@@ -51,10 +78,6 @@ const DMA2D_IN_PERI_SEL_CH1: usize = DMA2D_BASE + 0x63C;
 const PERI_PPA_SRM: u32 = 1; // SOC_DMA2D_TRIG_PERIPH_PPA_SRM_TX/RX
 const PBYTE_RGB888: u32 = 4; // DMA2D_DESCRIPTOR_PBYTE_3B0_PER_PIXEL
 const PBYTE_RGB565: u32 = 3; // DMA2D_DESCRIPTOR_PBYTE_2B0_PER_PIXEL
-
-unsafe extern "C" {
-    fn Cache_WriteBack_Addr(map: u32, addr: u32, size: u32) -> i32;
-}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
@@ -103,23 +126,23 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 #[inline(always)]
 unsafe fn rd(addr: usize) -> u32 {
-    unsafe { read_volatile(addr as *const u32) }
+    unsafe { mmio::read(addr) }
 }
 
 #[inline(always)]
 unsafe fn wr(addr: usize, val: u32) {
-    unsafe { write_volatile(addr as *mut u32, val) }
+    unsafe { mmio::write(addr, val) }
 }
 
 fn ensure_init() {
-    if INITIALIZED.load(Ordering::Relaxed) {
+    if INITIALIZED.load(Ordering::Acquire) {
         return;
     }
+    boot::ensure_dma2d_init();
+
     let clk = HP_SYS_CLKRST::regs();
-    clk.soc_clk_ctrl1().modify(|_, w| {
-        w.ppa_sys_clk_en().set_bit();
-        w.dma2d_sys_clk_en().set_bit()
-    });
+    clk.soc_clk_ctrl1()
+        .modify(|_, w| w.ppa_sys_clk_en().set_bit());
     clk.hp_rst_en1().modify(|_, w| w.rst_en_ppa().set_bit());
     clk.hp_rst_en1().modify(|_, w| w.rst_en_ppa().clear_bit());
 
@@ -130,7 +153,7 @@ fn ensure_init() {
         wr(DMA2D_OUT_PERI_SEL_CH1, PERI_PPA_SRM);
         wr(DMA2D_IN_PERI_SEL_CH1, PERI_PPA_SRM);
     }
-    INITIALIZED.store(true, Ordering::Relaxed);
+    INITIALIZED.store(true, Ordering::Release);
 }
 
 unsafe fn reset_dma2d_ch1() {
@@ -160,26 +183,12 @@ unsafe fn reset_dma2d_ch1() {
     }
 }
 
-/// Escala con aspect-ratio fit, rota según `orientation` y centra un buffer BGR888
-/// directamente en el framebuffer físico `dst_fb` (PSRAM) usando PPA SRM + 2D-DMA CH1.
+/// Escala con aspect-ratio fit, rota según `orientation` y centra un buffer `BGR888`
+/// (`src_rgb565 = false`, 3 B/px) o `RGB565` (`src_rgb565 = true`, 2 B/px) directamente
+/// en el framebuffer `RGB565` destino (`dst_fb` en PSRAM) usando PPA SRM + 2D-DMA CH1.
 ///
 /// Si `src_needs_wb` es `false` (ej. recién decodificado por `JPEG-HW` en PSRAM),
 /// evita el write-back de caché sobre el buffer origen (zero-copy real).
-pub fn srm_blit_bgr_fit(
-    src: &[u8],
-    src_w: usize,
-    src_h: usize,
-    dst_fb: &mut [u8],
-    dst_w: usize,
-    dst_h: usize,
-    orientation: Orientation,
-    src_needs_wb: bool,
-) -> Result<(), HwPpaError> {
-    srm_blit_fit_ex(src, src_w, src_h, dst_fb, dst_w, dst_h, orientation, src_needs_wb, false)
-}
-
-/// Igual a `srm_blit_bgr_fit`, pero permite entrada `RGB565` (`src_rgb565 = true`, 2 B/px)
-/// convirtiendo al vuelo a `RGB888` en el framebuffer destino.
 pub fn srm_blit_fit_ex(
     src: &[u8],
     src_w: usize,
@@ -257,7 +266,7 @@ pub fn srm_blit_fit_ex(
 
     unsafe {
         if src_needs_wb {
-            Cache_WriteBack_Addr(CACHE_MAP_DATA, src.as_ptr() as u32, src_bytes as u32);
+            cache::writeback(src.as_ptr() as usize, src_bytes);
         }
 
         // 1) Reset del motor SRM y de 2D-DMA CH1
@@ -296,10 +305,8 @@ pub fn srm_blit_fit_ex(
         (*rx).next = 0;
         
 
-        Cache_WriteBack_Addr(CACHE_MAP_DATA, tx as u32, 64);
-        Cache_WriteBack_Addr(CACHE_MAP_DATA, tx as u32, 64);
-        Cache_WriteBack_Addr(CACHE_MAP_DATA, rx as u32, 64);
-        Cache_WriteBack_Addr(CACHE_MAP_DATA, rx as u32, 64);
+        cache::writeback(tx as usize, 64);
+        cache::writeback(rx as usize, 64);
 
         // 3) Configurar 2D-DMA CH1 (TX en modo dscr-port 18x18 para RGB888 + MB 16x16 en P4 v1.3)
         wr(DMA2D_OUT_PERI_SEL_CH1, PERI_PPA_SRM);
@@ -323,7 +330,7 @@ pub fn srm_blit_fit_ex(
         wr(DMA2D_OUT_LINK_CONF_CH1, 1 << 21); // OUTLINK_START
         wr(DMA2D_IN_LINK_CONF_CH1, (1 << 20) | (1 << 22)); // INLINK_AUTO_RET | INLINK_START
 
-        // 4) Configurar motor PPA SRM (RGB888 -> RGB888)
+        // 4) Configurar motor PPA SRM (RGB888/RGB565 -> RGB565)
         // RX: 2=RGB565 o 1=RGB888 | TX: 2=RGB565
         let rx_cm: u32 = if src_rgb565 { 2 } else { 1 };
         wr(PPA_SR_COLOR_MODE, rx_cm | (2 << 4));
@@ -349,31 +356,50 @@ pub fn srm_blit_fit_ex(
             | (scale_int << 12)
             | (scale_frag << 20)
             | (rot_bits << 24);
+        let use_irq = ensure_ppa_irq_on_core1();
+        if use_irq {
+            PPA_IRQ_FIRED.store(false, Ordering::Release);
+            wr(PPA_INT_CLR, 0x7);
+            wr(PPA_INT_ENA, PPA_IRQ_MASK);
+        }
+
         wr(PPA_SR_SCAL_ROTATE, sr_cfg);
         wr(PPA_SR_SCAL_ROTATE, sr_cfg | (1 << 27)); // SCAL_ROTATE_START
 
-        // 5) Esperar fin de transferencia en 2D-DMA RX CH1
+        // 5) Esperar fin de transferencia en PPA + 2D-DMA RX CH1 (IRQ + wfi() en Core 1)
         let t0 = system::uptime_ms();
         loop {
             let dma_raw = rd(DMA2D_IN_INT_RAW_CH1);
             if (dma_raw & ((1 << 2) | (1 << 3))) != 0 {
+                if use_irq {
+                    wr(PPA_INT_ENA, 0);
+                }
                 wr(DMA2D_IN_INT_CLR_CH1, 0x3FFF);
                 wr(DMA2D_OUT_INT_CLR_CH1, 0x1FFF);
                 wr(PPA_INT_CLR, 0x7);
                 return Err(HwPpaError::DmaError(dma_raw));
             }
             if (dma_raw & (1 << 1)) != 0 {
+                if use_irq {
+                    wr(PPA_INT_ENA, 0);
+                }
                 break; // IN_SUC_EOF
             }
             let ppa_raw = rd(PPA_INT_RAW);
             if (ppa_raw & (1 << 2)) != 0 {
                 let err_st = rd(PPA_SR_PARAM_ERR_ST);
+                if use_irq {
+                    wr(PPA_INT_ENA, 0);
+                }
                 wr(DMA2D_IN_INT_CLR_CH1, 0x3FFF);
                 wr(DMA2D_OUT_INT_CLR_CH1, 0x1FFF);
                 wr(PPA_INT_CLR, 0x7);
                 return Err(HwPpaError::ParamError(err_st));
             }
             if system::uptime_ms().wrapping_sub(t0) > PPA_TIMEOUT_MS {
+                if use_irq {
+                    wr(PPA_INT_ENA, 0);
+                }
                 let err = HwPpaError::Timeout {
                     in_raw: rd(DMA2D_IN_INT_RAW_CH1),
                     out_raw: rd(DMA2D_OUT_INT_RAW_CH1),
@@ -387,6 +413,15 @@ pub fn srm_blit_fit_ex(
                 reset_dma2d_ch1();
                 wr(PPA_INT_CLR, 0x7);
                 return Err(err);
+            }
+            if use_irq {
+                let saved = system::local_irq_disable();
+                if !PPA_IRQ_FIRED.load(Ordering::Acquire) {
+                    system::wait_for_interrupt();
+                }
+                system::local_irq_restore(saved);
+            } else {
+                core::hint::spin_loop();
             }
         }
 

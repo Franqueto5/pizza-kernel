@@ -15,6 +15,28 @@ pub enum Bus {
 }
 
 static READY: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static BUS_LOCK: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+struct BusGuard(usize);
+
+impl Drop for BusGuard {
+    #[inline]
+    fn drop(&mut self) {
+        BUS_LOCK[self.0].store(false, Ordering::Release);
+    }
+}
+
+#[inline]
+fn lock_bus(bus: Bus) -> BusGuard {
+    let idx = bus as usize;
+    while BUS_LOCK[idx]
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    BusGuard(idx)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum I2cError {
@@ -23,6 +45,10 @@ pub enum I2cError {
     Nack,
     ArbitrationLost,
     Timeout,
+}
+
+pub fn is_ready(bus: Bus) -> bool {
+    READY[bus as usize].load(Ordering::Acquire)
 }
 
 pub(super) fn mark_ready(bus: Bus) {
@@ -97,6 +123,7 @@ pub fn write_bus(bus: Bus, addr: u8, bytes: &[u8]) -> Result<(), I2cError> {
     if bytes.len() >= TX_FIFO_SIZE {
         return Err(I2cError::InvalidLen);
     }
+    let _guard = lock_bus(bus);
     prepare_bus(bus)?;
 
     let regs = match bus {
@@ -139,6 +166,7 @@ pub fn write_read_bus(
     {
         return Err(I2cError::InvalidLen);
     }
+    let _guard = lock_bus(bus);
     prepare_bus(bus)?;
 
     let regs = match bus {

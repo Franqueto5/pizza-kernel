@@ -1,5 +1,5 @@
 use crate::drivers::i2c::{self, I2cError};
-use crate::kernel::{DateTime, Event, EventBus, RtcCommand, Slice, Telemetry};
+use crate::kernel::{DateTime, Event, EventBus, EventMask, RtcCommand, Slice, Telemetry};
 use crate::platform::console;
 
 const PCF8563_ADDR: u8 = 0x51;
@@ -76,6 +76,10 @@ impl Rtc {
 impl Slice for Rtc {
     fn name(&self) -> &'static str {
         "rtc"
+    }
+
+    fn interests(&self) -> EventMask {
+        EventMask::BOOT_COMPLETE.union(EventMask::RTC)
     }
 
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {

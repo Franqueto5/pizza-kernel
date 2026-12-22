@@ -8,11 +8,13 @@
 //!   devuelve `HwJpegError::Unsupported` para fallback transparente al decoder SW.
 
 use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
-use esp_hal::peripherals::HP_SYS_CLKRST;
+use esp_hal::{
+    handler,
+    interrupt,
+    peripherals::{HP_SYS_CLKRST, Interrupt},
+};
 
-use crate::platform::system;
-
-const CACHE_MAP_DATA: u32 = (1 << 4) | (1 << 5); // L1 DCache + L2 Cache (sin tocar ICache)
+use crate::platform::{boot, cache, mmio, system};
 const DMA2D_MAX_14BIT: u32 = 0x3FFF;
 const DECODE_TIMEOUT_MS: u64 = 150;
 
@@ -33,6 +35,7 @@ const JPEG_C0: usize = JPEG_BASE + 0x24;
 const JPEG_C1: usize = JPEG_BASE + 0x28;
 const JPEG_C2: usize = JPEG_BASE + 0x2C;
 const JPEG_INT_RAW: usize = JPEG_BASE + 0x38;
+const JPEG_INT_ENA: usize = JPEG_BASE + 0x3C;
 const JPEG_INT_CLR: usize = JPEG_BASE + 0x44;
 const JPEG_DHT_TOTLEN_DC0: usize = JPEG_BASE + 0x58;
 const JPEG_DHT_VAL_DC0: usize = JPEG_BASE + 0x5C;
@@ -64,6 +67,16 @@ const DMA2D_OUT_PERI_SEL_CH0: usize = DMA2D_BASE + 0x038;
 const DMA2D_IN_CONF0_CH0: usize = DMA2D_BASE + 0x500;
 const DMA2D_IN_INT_RAW_CH0: usize = DMA2D_BASE + 0x504;
 const DMA2D_IN_INT_CLR_CH0: usize = DMA2D_BASE + 0x510;
+
+const JPEG_DEC_OUT_EOF: u32 = 1 << 9;
+
+static JPEG_IRQ_FIRED: AtomicBool = AtomicBool::new(false);
+
+#[handler]
+fn on_jpeg_irq() {
+    unsafe { mmio::write(JPEG_INT_ENA, 0) };
+    JPEG_IRQ_FIRED.store(true, Ordering::Release);
+}
 const DMA2D_IN_LINK_CONF_CH0: usize = DMA2D_BASE + 0x51C;
 const DMA2D_IN_LINK_ADDR_CH0: usize = DMA2D_BASE + 0x520;
 const DMA2D_IN_STATE_CH0: usize = DMA2D_BASE + 0x524;
@@ -76,10 +89,6 @@ const DMA2D_IN_COLOR_PARAM2_CH0: usize = DMA2D_BASE + 0x55C;
 const DMA2D_IN_COLOR_PARAM3_CH0: usize = DMA2D_BASE + 0x560;
 const DMA2D_IN_COLOR_PARAM4_CH0: usize = DMA2D_BASE + 0x564;
 const DMA2D_IN_COLOR_PARAM5_CH0: usize = DMA2D_BASE + 0x568;
-
-const DMA2D_RST_CONF: usize = DMA2D_BASE + 0xA04;
-const DMA2D_OUT_ARB_CONFIG: usize = DMA2D_BASE + 0xA18;
-const DMA2D_IN_ARB_CONFIG: usize = DMA2D_BASE + 0xA1C;
 
 // IDs de periférico 2D-DMA (soc/dma2d_channel.h)
 const PERI_JPEG_TX: u32 = 0;
@@ -123,25 +132,19 @@ const ZIGZAG_ORDER: [u8; 64] = [
     58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-unsafe extern "C" {
-    fn Cache_WriteBack_Addr(map: u32, addr: u32, size: u32) -> i32;
-    fn Cache_Invalidate_Addr(map: u32, addr: u32, size: u32) -> i32;
-}
-
 #[inline(always)]
 fn reg_read(addr: usize) -> u32 {
-    unsafe { (addr as *const u32).read_volatile() }
+    unsafe { mmio::read(addr) }
 }
 
 #[inline(always)]
 fn reg_write(addr: usize, val: u32) {
-    unsafe { (addr as *mut u32).write_volatile(val) }
+    unsafe { mmio::write(addr, val) }
 }
 
 #[inline(always)]
 fn reg_modify(addr: usize, clear: u32, set: u32) {
-    let v = (reg_read(addr) & !clear) | set;
-    reg_write(addr, v);
+    unsafe { mmio::rmw(addr, clear | set, set) }
 }
 
 #[inline(always)]
@@ -252,58 +255,32 @@ pub fn ensure_init() {
         return;
     }
 
+    boot::ensure_dma2d_init();
+
     let clkrst = HP_SYS_CLKRST::regs();
-    clkrst.soc_clk_ctrl1().modify(|_, w| {
-        w.dma2d_sys_clk_en().set_bit();
-        w.jpeg_sys_clk_en().set_bit()
-    });
-    clkrst.hp_rst_en0().modify(|_, w| {
-        w.rst_en_dma2d().set_bit();
-        w.rst_en_jpeg().set_bit()
-    });
-    clkrst.hp_rst_en0().modify(|_, w| {
-        w.rst_en_dma2d().clear_bit();
-        w.rst_en_jpeg().clear_bit()
-    });
+    clkrst
+        .soc_clk_ctrl1()
+        .modify(|_, w| w.jpeg_sys_clk_en().set_bit());
+    clkrst
+        .hp_rst_en0()
+        .modify(|_, w| w.rst_en_jpeg().set_bit());
+    clkrst
+        .hp_rst_en0()
+        .modify(|_, w| w.rst_en_jpeg().clear_bit());
 
-    // dma2d_ll_hw_enable()
-    reg_modify(DMA2D_RST_CONF, 0, 1 << 2); // CLK_EN
-    reg_modify(DMA2D_RST_CONF, 0, 1 << 0); // AXIM_RD_RST = 1
-    reg_modify(DMA2D_RST_CONF, 1 << 0, 0); // AXIM_RD_RST = 0
-    reg_modify(DMA2D_RST_CONF, 0, 1 << 1); // AXIM_WR_RST = 1
-    reg_modify(DMA2D_RST_CONF, 1 << 1, 0); // AXIM_WR_RST = 0
-    reg_write(DMA2D_OUT_ARB_CONFIG, 0);
-    reg_write(DMA2D_IN_ARB_CONFIG, 0);
-
+    unsafe { mmio::write(JPEG_INT_ENA, 0) };
+    interrupt::bind_handler(Interrupt::JPEG, on_jpeg_irq);
     HW_INITIALIZED.store(true, Ordering::Release);
 }
 
 #[inline]
 fn cache_wb_aligned(addr: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let start = addr & !63;
-    let end = (addr + len + 63) & !63;
-    let size = (end - start) as u32;
-    unsafe {
-        Cache_WriteBack_Addr(CACHE_MAP_DATA, start as u32, size);
-        Cache_WriteBack_Addr(CACHE_MAP_DATA, start as u32, size);
-    }
+    unsafe { cache::writeback(addr, len) };
 }
 
 #[inline]
 fn cache_inv_aligned(addr: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let start = addr & !63;
-    let end = (addr + len + 63) & !63;
-    let size = (end - start) as u32;
-    unsafe {
-        Cache_Invalidate_Addr(CACHE_MAP_DATA, start as u32, size);
-        Cache_Invalidate_Addr(CACHE_MAP_DATA, start as u32, size);
-    }
+    unsafe { cache::invalidate(addr, len) };
 }
 
 fn read_u16_be(data: &[u8], pos: &mut usize) -> Result<u16, HwJpegError> {
@@ -657,26 +634,6 @@ fn configure_dma2d_ch0(hdr: &ParsedHeader, tx_desc_addr: u32, rx_desc_addr: u32,
     reg_write(DMA2D_IN_LINK_ADDR_CH0, rx_desc_addr);
 }
 
-/// Decodifica un JPEG Baseline en `raw` hacia `out_bgr` (BGR888 empaquetado `origin_w x origin_h`).
-/// `out_bgr` debe estar alineado a 64 B (ej. `MEDIA_RGB` en PSRAM).
-/// Devuelve `(width, height)` en píxeles.
-#[allow(dead_code)]
-pub fn decode_bgr888(raw: &[u8], out_bgr: &mut [u8]) -> Result<(u16, u16), HwJpegError> {
-    decode_bgr888_ex(raw, out_bgr, true, true)
-}
-
-/// Variante para pipeline HW-a-HW (ej. `JPEG-HW -> PPA`):
-/// - `out_dirty`: `true` si la CPU pudo haber escrito en `out_bgr` antes (invalida líneas sucias pre-DMA).
-/// - `cpu_will_read`: `true` si la CPU leerá `out_bgr` después del decode (invalida caché post-DMA).
-pub fn decode_bgr888_ex(
-    raw: &[u8],
-    out_bgr: &mut [u8],
-    out_dirty: bool,
-    cpu_will_read: bool,
-) -> Result<(u16, u16), HwJpegError> {
-    decode_ex(raw, out_bgr, out_dirty, cpu_will_read, false)
-}
-
 /// Decodifica JPEG Baseline a `BGR888` (`rgb565 = false`, 3 B/px) o `RGB565` (`rgb565 = true`, 2 B/px).
 pub fn decode_ex(
     raw: &[u8],
@@ -739,6 +696,10 @@ pub fn decode_ex(
     configure_jpeg_hw(&hdr);
     configure_dma2d_ch0(&hdr, tx_ptr as u32, rx_ptr as u32, rgb565);
 
+    JPEG_IRQ_FIRED.store(false, Ordering::Release);
+    reg_write(JPEG_INT_CLR, 0xFFFF_FFFF);
+    reg_write(JPEG_INT_ENA, JPEG_DEC_OUT_EOF | JPEG_DEC_ERR_MASK);
+
     reg_modify(DMA2D_OUT_LINK_CONF_CH0, 0, 1 << 21);
     reg_modify(DMA2D_IN_LINK_CONF_CH0, 0, 1 << 22);
     reg_modify(JPEG_CONFIG, 0, JPEG_CFG_START);
@@ -747,24 +708,33 @@ pub fn decode_ex(
     loop {
         let rx_raw = reg_read(DMA2D_IN_INT_RAW_CH0);
         if (rx_raw & DMA2D_RX_SUC_EOF) != 0 {
+            unsafe { mmio::write(JPEG_INT_ENA, 0) };
             break;
         }
         if (rx_raw & (DMA2D_RX_ERR_EOF | DMA2D_RX_DESC_ERR)) != 0 {
+            unsafe { mmio::write(JPEG_INT_ENA, 0) };
             reset_dma2d_ch0();
             return Err(HwJpegError::DmaError(rx_raw));
         }
 
         let j_raw = reg_read(JPEG_INT_RAW);
         if (j_raw & JPEG_DEC_ERR_MASK) != 0 {
+            unsafe { mmio::write(JPEG_INT_ENA, 0) };
             reset_dma2d_ch0();
             return Err(HwJpegError::CodecError(j_raw));
         }
 
         if system::uptime_ms().wrapping_sub(t0) > DECODE_TIMEOUT_MS {
+            unsafe { mmio::write(JPEG_INT_ENA, 0) };
             reset_dma2d_ch0();
             return Err(HwJpegError::Timeout);
         }
-        core::hint::spin_loop();
+
+        let saved = system::local_irq_disable();
+        if !JPEG_IRQ_FIRED.load(Ordering::Acquire) {
+            system::wait_for_interrupt();
+        }
+        system::local_irq_restore(saved);
     }
 
     compiler_fence(Ordering::SeqCst);
@@ -788,4 +758,30 @@ pub fn decode_ex(
     }
 
     Ok((hdr.origin_w, hdr.origin_h))
+}
+
+static HW_JPEG_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Adaptador registrado en `media::register_hw_jpeg` desde `main.rs` para mantener `media/`
+/// libre de dependencias directas hacia `drivers/` (`C3-M05`).
+pub fn media_decode_hook(
+    raw: &[u8],
+    out_buf: &mut [u8],
+    out_dirty: bool,
+    rgb565: bool,
+) -> Option<(u16, u16)> {
+    match decode_ex(raw, out_buf, out_dirty, false, rgb565) {
+        Ok(dims) => Some(dims),
+        Err(HwJpegError::Unsupported) => None,
+        Err(err) => {
+            if !HW_JPEG_ERR_LOGGED.swap(true, Ordering::Relaxed) {
+                crate::platform::console::warn!(
+                    "hw_jpeg",
+                    "Fallback a SW por error HW: {:?} (aviso unico)",
+                    err
+                );
+            }
+            None
+        }
+    }
 }

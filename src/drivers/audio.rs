@@ -3,12 +3,9 @@
 use esp_hal::peripherals::{DMA_CH0, GPIO30, GPIO31, GPIO32, GPIO33};
 
 use crate::drivers::{es8311, i2s0};
-use crate::kernel::{AudioCommand, Event, EventBus, ExpanderCommand, Slice};
-use crate::media::{
-    self,
-    wav::{self, WavInfo, WavResampler},
-};
-use crate::platform::{console, psram, system};
+use crate::kernel::{AudioCommand, Event, EventBus, EventMask, ExpanderCommand, Slice};
+use crate::media::wav::{self, StreamResampler, WavResampler};
+use crate::platform::{console, dma_irq, psram, system};
 
 /// Cuarto de onda senoidal (0°..90° en 16 pasos, amplitud pico ±14000 para cero recorte en 2 W 8 Ω).
 const SIN_Q16: [i16; 17] = [
@@ -45,13 +42,14 @@ struct WavStream {
 }
 
 /// Anillo PCM de 1 MiB en PSRAM (`MEDIA_RAW + 4 MiB`, ~5.9 s @ 44.1 kHz stereo 16-bit).
-const VIDEO_PCM_RING_OFFSET: usize = media::MEDIA_RAW_OFFSET + 4 * 1024 * 1024;
-const VIDEO_PCM_RING_CAP: usize = 1024 * 1024;
+const VIDEO_PCM_RING_OFFSET: usize = psram::map::VIDEO_PCM_RING_OFFSET;
+const VIDEO_PCM_RING_CAP: usize = psram::map::VIDEO_PCM_RING_CAP;
 
 struct VideoAudioStream {
     sample_rate: u32,
     channels: u16,
     bits_per_sample: u16,
+    resampler: StreamResampler,
     read_pos: usize,
     write_pos: usize,
     used: usize,
@@ -373,6 +371,7 @@ impl Audio {
             sample_rate,
             channels,
             bits_per_sample,
+            resampler: StreamResampler::new(sample_rate, channels, bits_per_sample, i2s0::SAMPLE_RATE),
             read_pos: 0,
             write_pos: 0,
             used: 0,
@@ -387,15 +386,19 @@ impl Audio {
         if !self.ready || len == 0 {
             return;
         }
-        if offset.saturating_add(len) > VIDEO_PCM_RING_OFFSET {
+        let stage_base = psram::map::VIDEO_PCM_STAGE_OFFSET;
+        let stage_max = psram::map::VIDEO_PCM_STAGE_MAX;
+        if offset < stage_base || offset.saturating_add(len) > stage_base + stage_max {
             return;
         }
+        let rel = offset - stage_base;
         let Some(vs) = self.video_stream.as_mut() else {
             return;
         };
-        let Some(src) = (unsafe { psram::slice_at(offset, len) }) else {
+        let Some(stage) = (unsafe { psram::slice_at(stage_base, stage_max) }) else {
             return;
         };
+        let src = &stage[rel..rel + len];
         let Some(ring) = (unsafe { psram::slice_at(VIDEO_PCM_RING_OFFSET, VIDEO_PCM_RING_CAP) }) else {
             return;
         };
@@ -404,28 +407,11 @@ impl Audio {
         if vs.sample_rate == i2s0::SAMPLE_RATE && vs.channels == 2 && vs.bits_per_sample == 16 {
             vs.push_stereo_44k(ring, src);
         } else {
-            let block_align = usize::from(vs.channels) * usize::from(vs.bits_per_sample / 8);
-            if block_align == 0 || len < block_align {
-                return;
-            }
-            let info = WavInfo {
-                sample_rate: vs.sample_rate,
-                channels: vs.channels,
-                bits_per_sample: vs.bits_per_sample,
-                data_offset: 0,
-                data_len: len,
-                total_src_frames: (len / block_align) as u32,
-                duration_ms: 0,
-            };
-            let mut resampler = WavResampler::new(info, i2s0::SAMPLE_RATE);
-            let mut tmp = [0u8; 1024];
-            while !resampler.is_finished() {
-                let produced = resampler.fill_stereo_i16(src, &mut tmp);
-                if produced == 0 {
-                    break;
-                }
-                vs.push_stereo_44k(ring, &tmp[..produced * 4]);
-            }
+            let mut resampler = vs.resampler;
+            resampler.process_chunk(src, |out_chunk| {
+                vs.push_stereo_44k(ring, out_chunk);
+            });
+            vs.resampler = resampler;
         }
 
         if !vs.paused {
@@ -451,6 +437,7 @@ impl Audio {
         let Some(vs) = self.video_stream.as_mut() else {
             return;
         };
+        vs.resampler.reset();
         vs.read_pos = 0;
         vs.write_pos = 0;
         vs.used = 0;
@@ -494,15 +481,6 @@ impl Audio {
             }) {
                 break;
             }
-        }
-        let ahead = (write_idx + i2s0::RING_SLOTS - i2s0::active_dma_slot()) % i2s0::RING_SLOTS;
-        if ahead == 1 {
-            let _ = i2s0::try_write_slot(&mut write_idx, |buf| {
-                vs.pop_stereo_44k(ring, buf);
-                if muted {
-                    buf.fill(0);
-                }
-            });
         }
         vs.write_idx = write_idx;
     }
@@ -561,7 +539,7 @@ impl Audio {
         };
         console::info!(
             "audio",
-            "Estado={} | ES8311 ID={:02X}{:02X} rev={:02X} | {} Hz 16b | vol={}% | mute={} | NS4150B={} | DMA EOF=0x{:08X} ST=0x{:08X} TX=0x{:08X}",
+            "Estado={} | ES8311 ID={:02X}{:02X} rev={:02X} | {} Hz 16b | vol={}% | mute={} | NS4150B={} | DMA EOF=0x{:08X} ST=0x{:08X} TX=0x{:08X} irqs={}",
             if self.ready { "ACTIVO" } else { "IDLE" },
             self.chip_id[0],
             self.chip_id[1],
@@ -573,6 +551,7 @@ impl Audio {
             eof,
             st,
             conf,
+            dma_irq::audio_eof_irqs(),
         );
         if let Some(s) = &self.stream {
             console::info!(
@@ -605,6 +584,10 @@ impl Slice for Audio {
         "audio"
     }
 
+    fn interests(&self) -> EventMask {
+        EventMask::BOOT_COMPLETE.union(EventMask::AUDIO_DMA_EOF).union(EventMask::AUDIO)
+    }
+
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::BootComplete => {
@@ -613,7 +596,7 @@ impl Slice for Audio {
                     "Driver Audio ES8311 + I2S0 bare-metal (GPIO33/32/31/30) registrado (usa 'audio init')"
                 );
             }
-            Event::MediaTick => self.pump_stream(),
+            Event::AudioDmaEof => self.pump_stream(),
             &Event::Audio(cmd) => match cmd {
                 AudioCommand::Init => self.init(bus),
                 AudioCommand::Status => self.log_status(),
@@ -645,5 +628,8 @@ impl Slice for Audio {
             },
             _ => {}
         }
+        i2s0::set_eof_irq_enabled(
+            self.ready && (self.stream.is_some() || self.video_stream.is_some()),
+        );
     }
 }

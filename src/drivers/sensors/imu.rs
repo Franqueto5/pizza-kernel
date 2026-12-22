@@ -1,5 +1,5 @@
 use crate::drivers::i2c::{self, I2cError};
-use crate::kernel::{Event, EventBus, ImuCommand, Slice, ImuData, Telemetry};
+use crate::kernel::{Event, EventBus, EventMask, ImuCommand, Slice, ImuData, Telemetry};
 use crate::platform::console;
 
 const LSM6DS3_ADDR: u8 = 0x6A;
@@ -9,33 +9,6 @@ const REG_CTRL2_G: u8 = 0x11;
 const REG_CTRL3_C: u8 = 0x12;
 const REG_OUT_TEMP_L: u8 = 0x20;
 const EXPECTED_WHO_AM_I: u8 = 0x6A;
-
-#[derive(Clone, Copy)]
-pub struct ImuSample {
-    /// Aceleración en mg (1 g ≈ 1000 mg)
-    pub accel_mg: [i32; 3],
-    /// Velocidad angular en mdps (1 °/s = 1000 mdps)
-    pub gyro_mdps: [i32; 3],
-    /// Temperatura del chip en décimas de °C (ej: 324 = 32.4 °C)
-    pub temp_dc: i32,
-}
-
-impl ImuSample {
-    /// Devuelve qué eje siente mayor gravedad (útil para detectar orientación).
-    pub fn gravity_axis(&self) -> &'static str {
-        let [x, y, z] = self.accel_mg;
-        let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
-        if ax >= ay && ax >= az && ax >= 700 {
-            if x >= 0 { "+X" } else { "-X" }
-        } else if ay >= ax && ay >= az && ay >= 700 {
-            if y >= 0 { "+Y" } else { "-Y" }
-        } else if az >= 700 {
-            if z >= 0 { "+Z" } else { "-Z" }
-        } else {
-            "inclinado"
-        }
-    }
-}
 
 fn le_i16(raw: &[u8; 14], offset: usize) -> i16 {
     i16::from_le_bytes([raw[offset], raw[offset + 1]])
@@ -62,7 +35,7 @@ pub fn init_sensor() -> Result<(), I2cError> {
     Ok(())
 }
 
-pub fn read_sample() -> Result<ImuSample, I2cError> {
+pub fn read_sample() -> Result<ImuData, I2cError> {
     // 14 bytes contiguos desde 0x20: TEMP(2) + GYRO XYZ(6) + ACCEL XYZ(6)
     let mut raw = [0u8; 14];
     i2c::write_read(LSM6DS3_ADDR, &[REG_OUT_TEMP_L], &mut raw)?;
@@ -75,13 +48,17 @@ pub fn read_sample() -> Result<ImuSample, I2cError> {
     let ay = i32::from(le_i16(&raw, 10));
     let az = i32::from(le_i16(&raw, 12));
 
-    Ok(ImuSample {
+    Ok(ImuData {
         // 0.061 mg/LSB -> (raw * 61) / 1000
-        accel_mg: [(ax * 61) / 1000, (ay * 61) / 1000, (az * 61) / 1000],
+        accel_mg: [
+            ((ax * 61) / 1000) as i16,
+            ((ay * 61) / 1000) as i16,
+            ((az * 61) / 1000) as i16,
+        ],
         // 8.75 mdps/LSB -> (raw * 35) / 4
         gyro_mdps: [(gx * 35) / 4, (gy * 35) / 4, (gz * 35) / 4],
         // 256 LSB/°C con offset 25.0 °C
-        temp_dc: 250 + (temp_raw * 10) / 256,
+        temp_dc: (250 + (temp_raw * 10) / 256) as i16,
     })
 }
 
@@ -123,6 +100,10 @@ impl Slice for Imu {
         "imu"
     }
 
+    fn interests(&self) -> EventMask {
+        EventMask::BOOT_COMPLETE.union(EventMask::TICK).union(EventMask::IMU)
+    }
+
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::BootComplete => match init_sensor() {
@@ -142,15 +123,7 @@ impl Slice for Imu {
                 }
                 ImuCommand::Sample => {
                     if let Ok(s) = read_sample() {
-                        bus.emit(Event::Telemetry(Telemetry::Imu(ImuData {
-                            accel_mg: [
-                                s.accel_mg[0] as i16,
-                                s.accel_mg[1] as i16,
-                                s.accel_mg[2] as i16,
-                            ],
-                            gyro_mdps: s.gyro_mdps,
-                            temp_dc: s.temp_dc as i16,
-                        })));
+                        bus.emit(Event::Telemetry(Telemetry::Imu(s)));
                     }
                 }
             },

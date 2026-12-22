@@ -217,3 +217,121 @@ impl WavResampler {
         produced
     }
 }
+
+#[inline]
+fn read_pcm_frame(pcm: &[u8], channels: u16, bits_per_sample: u16, frame_idx: usize) -> (i32, i32) {
+    match (channels, bits_per_sample) {
+        (1, 8) => {
+            let s = (i32::from(pcm[frame_idx]) - 128) << 8;
+            (s, s)
+        }
+        (2, 8) => {
+            let o = frame_idx * 2;
+            (
+                (i32::from(pcm[o]) - 128) << 8,
+                (i32::from(pcm[o + 1]) - 128) << 8,
+            )
+        }
+        (1, 16) => {
+            let o = frame_idx * 2;
+            let s = i32::from(i16::from_le_bytes([pcm[o], pcm[o + 1]]));
+            (s, s)
+        }
+        (2, 16) => {
+            let o = frame_idx * 4;
+            let l = i32::from(i16::from_le_bytes([pcm[o], pcm[o + 1]]));
+            let r = i32::from(i16::from_le_bytes([pcm[o + 2], pcm[o + 3]]));
+            (l, r)
+        }
+        _ => (0, 0),
+    }
+}
+
+/// Resampler PCM continuo para streaming por chunks (mantiene fase Q16 y última muestra
+/// entre bloques para evitar clics y deriva de tiempo en bordes de chunk).
+#[derive(Clone, Copy)]
+pub struct StreamResampler {
+    channels: u16,
+    bits_per_sample: u16,
+    step_fp: u64,
+    pos_fp: u64,
+    prev_frame: (i32, i32),
+    has_prev: bool,
+}
+
+impl StreamResampler {
+    pub fn new(src_rate: u32, channels: u16, bits_per_sample: u16, dst_rate: u32) -> Self {
+        let step_fp = ((u64::from(src_rate) << 16) + u64::from(dst_rate / 2))
+            / u64::from(dst_rate.max(1));
+        Self {
+            channels,
+            bits_per_sample,
+            step_fp: step_fp.max(1),
+            pos_fp: 0,
+            prev_frame: (0, 0),
+            has_prev: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.pos_fp = 0;
+        self.prev_frame = (0, 0);
+        self.has_prev = false;
+    }
+
+    /// Resamplea un chunk PCM crudo a 16-bit LE stereo invocando `on_out` con bloques listos.
+    pub fn process_chunk(&mut self, pcm: &[u8], mut on_out: impl FnMut(&[u8])) {
+        let block_align = usize::from(self.channels) * usize::from(self.bits_per_sample / 8);
+        if block_align == 0 || pcm.len() < block_align {
+            return;
+        }
+        let total = pcm.len() / block_align;
+        let v_total = if self.has_prev { total + 1 } else { total };
+
+        let get_frame = |v_idx: usize| -> (i32, i32) {
+            if self.has_prev {
+                if v_idx == 0 {
+                    self.prev_frame
+                } else {
+                    read_pcm_frame(pcm, self.channels, self.bits_per_sample, v_idx - 1)
+                }
+            } else {
+                read_pcm_frame(pcm, self.channels, self.bits_per_sample, v_idx)
+            }
+        };
+
+        let mut tmp = [0u8; 1024];
+        let mut out_pos = 0usize;
+
+        while (self.pos_fp >> 16) + 1 < v_total as u64 {
+            let idx = (self.pos_fp >> 16) as usize;
+            let frac = (self.pos_fp & 0xFFFF) as i32;
+            let (l0, r0) = get_frame(idx);
+            let (l1, r1) = get_frame(idx + 1);
+
+            let l = (l0 + (((l1 - l0) * frac) >> 16)).clamp(-32768, 32767) as i16;
+            let r = (r0 + (((r1 - r0) * frac) >> 16)).clamp(-32768, 32767) as i16;
+            let lb = l.to_le_bytes();
+            let rb = r.to_le_bytes();
+            tmp[out_pos] = lb[0];
+            tmp[out_pos + 1] = lb[1];
+            tmp[out_pos + 2] = rb[0];
+            tmp[out_pos + 3] = rb[1];
+            out_pos += 4;
+
+            if out_pos == tmp.len() {
+                on_out(&tmp);
+                out_pos = 0;
+            }
+            self.pos_fp += self.step_fp;
+        }
+
+        if out_pos > 0 {
+            on_out(&tmp[..out_pos]);
+        }
+
+        self.prev_frame = read_pcm_frame(pcm, self.channels, self.bits_per_sample, total - 1);
+        self.has_prev = true;
+        self.pos_fp = self.pos_fp.saturating_sub(((v_total - 1) as u64) << 16);
+    }
+}

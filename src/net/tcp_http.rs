@@ -1,34 +1,27 @@
 /// Cliente TCPv4 + HTTP/1.0 `#![no_std]` con staging directo en PSRAM (8..16 MiB).
-/// Usa MSS=1024 y Window=1024 (1 segmento en vuelo) para garantizar 0 fragmentación en SDIO.
+/// Usa MSS=1024 y Window=6144 (6 segmentos en vuelo) respaldado por RX IRQ-driven y escritura SD multi-bloque.
 
 use crate::kernel::FsStr;
 use crate::platform::{console, psram};
 
 use super::{ETH_HDR_LEN, IP_PROTO_TCP, TxQueue, checksum_acc, checksum_finish};
 
-/// Región de staging en PSRAM (8 MiB, offset 8 MiB — los framebuffers del LCD usan 0..6 MiB).
-pub const NET_DL_OFFSET: usize = 8 * 1024 * 1024;
-pub const NET_DL_MAX: usize = 8 * 1024 * 1024;
+/// Región de staging en PSRAM (8 MiB @ 8 MiB, centralizada en `platform::psram::map`).
+pub const NET_DL_OFFSET: usize = psram::map::NET_DL_OFFSET;
+pub const NET_DL_MAX: usize = psram::map::NET_DL_MAX;
 /// Primer flush rápido (4 KiB = 8 sectores) para disparar Pre-flight 2 (magic bytes) al instante.
 pub const FIRST_FLUSH_THRESHOLD: usize = 4 * 1024;
 /// Flushes sucesivos en streaming (4 MiB = 128 clusters de 32 KiB).
 pub const NET_DL_FLUSH_THRESHOLD: usize = 4 * 1024 * 1024;
 
 pub const TCP_MSS: u16 = 1024;
-pub const TCP_WINDOW: u16 = 1024;
+pub const TCP_WINDOW: u16 = 6144;
 
 pub const TCP_FIN: u8 = 0x01;
 pub const TCP_SYN: u8 = 0x02;
 pub const TCP_RST: u8 = 0x04;
 pub const TCP_PSH: u8 = 0x08;
 pub const TCP_ACK: u8 = 0x10;
-
-#[derive(Clone, Copy)]
-pub struct DownloadReady {
-    pub path: FsStr<96>,
-    pub offset: u32,
-    pub len: u32,
-}
 
 #[derive(Clone, Copy)]
 pub enum WgetFsAction {

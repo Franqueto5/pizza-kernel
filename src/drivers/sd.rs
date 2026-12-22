@@ -7,10 +7,17 @@ use crate::drivers::sdhost::{
     self, CMD_CHECK_CRC, CMD_RESP_EXPECT, CMD_RESP_LONG, CMD_SEND_INIT, CMD_WAIT_PRVDATA,
     SdHostError,
 };
-use crate::kernel::{Event, EventBus, SdCommand, Slice};
-use crate::kernel::arbiter::{self, Access, ArbiterError, Owner, ResourceId};
-use crate::fs::fat32::Fat32Volume;
-use crate::platform::{console, system};
+use crate::kernel::{
+    Event, EventBus, EventMask, FsCommand, SdCommand, Slice,
+    runtime::{self, FdDirOut, FdOp, FdStatOut},
+};
+use crate::kernel::arbiter::{self, Access, Owner, ResourceId};
+use crate::fs::{
+    BlockDevice, BlockError, FsError,
+    fat32::Fat32Volume,
+    fd::{FdTable, OpenMode, SeekFrom},
+};
+use crate::platform::{boot, console, system, timer};
 
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
@@ -21,7 +28,6 @@ pub enum SdError {
     Timeout,
     UnsupportedCard,
     CardStatus(u32),
-    WritePermissionDenied(ArbiterError),
 }
 
 impl From<SdHostError> for SdError {
@@ -30,14 +36,18 @@ impl From<SdHostError> for SdError {
     }
 }
 
-/// Interfaz genérica de dispositivo de bloques (512 B) para desacoplar FAT32 del bus físico.
-pub trait BlockDevice {
-    fn num_blocks(&self) -> u64;
-    fn read_block(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), SdError>;
-    fn read_blocks(&mut self, lba: u32, buf: &mut [u8]) -> Result<(), SdError>;
-    fn write_block(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), SdError>;
-    fn write_blocks(&mut self, lba: u32, buf: &[u8]) -> Result<(), SdError>;
-    fn write_zero_blocks(&mut self, lba: u32, count: u32) -> Result<(), SdError>;
+impl From<SdError> for BlockError {
+    fn from(e: SdError) -> Self {
+        match e {
+            SdError::NoCard => Self::NoMedia,
+            SdError::NotReady => Self::NotReady,
+            SdError::Timeout => Self::Timeout,
+            SdError::UnsupportedCard => Self::Unsupported,
+            SdError::Host(SdHostError::InvalidLen) => Self::InvalidParam,
+            SdError::Host(_) => Self::IoError(0),
+            SdError::CardStatus(s) => Self::IoError(s),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -64,6 +74,7 @@ pub struct SdCard {
     pwr_en: Output<'static>,
     info: Option<CardInfo>,
     vol: Option<Fat32Volume>,
+    fds: FdTable,
     stream_write: Option<crate::fs::vfs::ActiveStreamWrite>,
     video: Option<crate::fs::video_stream::ActiveVideo>,
 }
@@ -82,7 +93,7 @@ impl SdCard {
         // Tomamos ownership de los 6 pines SDMMC Slot 0 para garantizar exclusividad
         let _ = (clk, cmd, d0, d1, d2, d3);
 
-        Self::enable_ldo_vo4_3v3();
+        boot::enable_ldo_vo4_3v3();
         sdhost::park_slot0_pins();
 
         Self {
@@ -90,6 +101,7 @@ impl SdCard {
             pwr_en: Output::new(pwr_en, Level::Low, OutputConfig::default()),
             info: None,
             vol: None,
+            fds: FdTable::new(),
             stream_write: None,
             video: None,
         }
@@ -99,22 +111,11 @@ impl SdCard {
         self.detect.is_low()
     }
 
-    /// Enciende el LDO interno VO4 (ext_ldo[4] = PMU +0x1D8/+0x1DC) a 3.3 V
-    /// para alimentar VDD_IO_5 / VDD_SDIO (GPIO39..48), apagado por Psram::new().
-    fn enable_ldo_vo4_3v3() {
-        unsafe {
-            (0x5011_51DC as *mut u32).write_volatile(0x5700_0000);
-            (0x5011_51D8 as *mut u32).write_volatile(0x4020_0180);
-        }
-        system::delay_ms(15);
-    }
-
     fn init_card(&mut self) -> Result<CardInfo, SdError> {
         self.info = None;
         self.vol = None;
         self.stream_write = None;
-        self.stream_write = None;
-        Self::enable_ldo_vo4_3v3();
+        boot::enable_ldo_vo4_3v3();
         if !self.is_inserted() {
             return Err(SdError::NoCard);
         }
@@ -355,6 +356,197 @@ impl SdCard {
     }
 }
 
+fn fs_err_to_abi(e: FsError) -> i32 {
+    match e {
+        FsError::NotFound => -2,          // PIZZA_ERR_NOT_FOUND
+        FsError::PermissionDenied => -3,  // PIZZA_ERR_NO_PERM
+        FsError::Busy => -4,              // PIZZA_ERR_BUSY
+        FsError::NoSpace => -5,           // PIZZA_ERR_NO_MEM
+        FsError::Io(_) => -6,             // PIZZA_ERR_IO
+        FsError::NotMounted => -7,        // PIZZA_ERR_NOT_READY
+        FsError::TooManyOpenFiles => -9,  // PIZZA_ERR_TOO_MANY
+        FsError::InvalidFs
+        | FsError::NotAFile
+        | FsError::NotADir
+        | FsError::InvalidName
+        | FsError::DuplicateStem
+        | FsError::AmbiguousName
+        | FsError::InvalidFd => -1,       // PIZZA_ERR_INVALID
+    }
+}
+
+impl SdCard {
+    fn handle_fd_sync(&mut self) {
+        let Some(op) = runtime::fs_sync::take_req() else {
+            return;
+        };
+        let Some(mut vol) = self.vol.take() else {
+            runtime::fs_sync::set_result(-7); // PIZZA_ERR_NOT_READY
+            return;
+        };
+        let mut fds = core::mem::replace(&mut self.fds, FdTable::new());
+
+        let rc: i32 = match op {
+            FdOp::Open {
+                path_ptr,
+                path_len,
+                mode,
+            } => {
+                let path = unsafe {
+                    let bytes = core::slice::from_raw_parts(path_ptr as *const u8, path_len);
+                    core::str::from_utf8(bytes).ok()
+                };
+                match (path, mode) {
+                    (Some(p), 0) => match fds.open(&mut vol, self, p, OpenMode::Read) {
+                        Ok(fd) => fd as i32,
+                        Err(e) => fs_err_to_abi(e),
+                    },
+                    (Some(p), 1) => match fds.open(&mut vol, self, p, OpenMode::WriteTruncate) {
+                        Ok(fd) => fd as i32,
+                        Err(e) => fs_err_to_abi(e),
+                    },
+                    _ => -1,
+                }
+            }
+            FdOp::OpenDir { path_ptr, path_len } => {
+                let path = unsafe {
+                    let bytes = core::slice::from_raw_parts(path_ptr as *const u8, path_len);
+                    core::str::from_utf8(bytes).ok()
+                };
+                match path {
+                    Some(p) => match fds.open_dir(&vol, self, p) {
+                        Ok(fd) => fd as i32,
+                        Err(e) => fs_err_to_abi(e),
+                    },
+                    None => -1,
+                }
+            }
+            FdOp::Read {
+                fd,
+                out_ptr,
+                out_len,
+            } => {
+                if fd <= 0 {
+                    -1
+                } else {
+                    let out = unsafe { core::slice::from_raw_parts_mut(out_ptr as *mut u8, out_len) };
+                    match fds.read(&vol, self, fd as u32, out) {
+                        Ok(n) => n as i32,
+                        Err(e) => fs_err_to_abi(e),
+                    }
+                }
+            }
+            FdOp::Write {
+                fd,
+                data_ptr,
+                data_len,
+            } => {
+                if fd <= 0 {
+                    -1
+                } else {
+                    let data = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, data_len) };
+                    match fds.write(&mut vol, self, fd as u32, data) {
+                        Ok(n) => n as i32,
+                        Err(e) => fs_err_to_abi(e),
+                    }
+                }
+            }
+            FdOp::Seek { fd, offset, whence } => {
+                if fd <= 0 {
+                    -1
+                } else {
+                    let from = match whence {
+                        0 if offset >= 0 => Some(SeekFrom::Start(offset as u32)),
+                        1 => Some(SeekFrom::Current(offset)),
+                        2 => Some(SeekFrom::End(offset)),
+                        _ => None,
+                    };
+                    match from {
+                        Some(f) => match fds.seek(&vol, self, fd as u32, f) {
+                            Ok(pos) => pos as i32,
+                            Err(e) => fs_err_to_abi(e),
+                        },
+                        None => -1,
+                    }
+                }
+            }
+            FdOp::ReadDir { fd, out_entry_ptr } => {
+                if fd <= 0 || out_entry_ptr == 0 {
+                    -1
+                } else {
+                    match fds.readdir(&vol, self, fd as u32) {
+                        Ok(Some(info)) => {
+                            let dst = unsafe { &mut *(out_entry_ptr as *mut FdDirOut) };
+                            dst.name = info.name;
+                            dst.name_len = info.name_len;
+                            dst.is_dir = u8::from(info.is_dir);
+                            dst._pad = [0; 2];
+                            dst.size = info.size;
+                            1
+                        }
+                        Ok(None) => 0,
+                        Err(e) => fs_err_to_abi(e),
+                    }
+                }
+            }
+            FdOp::Stat {
+                path_ptr,
+                path_len,
+                out_stat_ptr,
+            } => {
+                let path = unsafe {
+                    let bytes = core::slice::from_raw_parts(path_ptr as *const u8, path_len);
+                    core::str::from_utf8(bytes).ok()
+                };
+                match path {
+                    Some(p) if out_stat_ptr != 0 => match fds.stat(&vol, self, p) {
+                        Ok(st) => {
+                            let dst = unsafe { &mut *(out_stat_ptr as *mut FdStatOut) };
+                            dst.size = st.size;
+                            dst.is_dir = u8::from(st.is_dir);
+                            dst._pad = [0; 3];
+                            0
+                        }
+                        Err(e) => fs_err_to_abi(e),
+                    },
+                    _ => -1,
+                }
+            }
+            FdOp::Remove { path_ptr, path_len } => {
+                let path = unsafe {
+                    let bytes = core::slice::from_raw_parts(path_ptr as *const u8, path_len);
+                    core::str::from_utf8(bytes).ok()
+                };
+                match path {
+                    Some(p) => match fds.remove(&mut vol, self, p) {
+                        Ok(()) => 0,
+                        Err(e) => fs_err_to_abi(e),
+                    },
+                    None => -1,
+                }
+            }
+            FdOp::Close { fd } => {
+                if fd <= 0 {
+                    -1
+                } else {
+                    match fds.close(&mut vol, self, fd as u32) {
+                        Ok(()) => 0,
+                        Err(e) => fs_err_to_abi(e),
+                    }
+                }
+            }
+            FdOp::CloseAll => {
+                fds.close_all(&mut vol, self);
+                0
+            }
+        };
+
+        self.vol = Some(vol);
+        self.fds = fds;
+        runtime::fs_sync::set_result(rc);
+    }
+}
+
 fn check_card_status(resp0: u32) -> Result<(), SdError> {
     if (resp0 & 0xFFFF_E008) != 0 {
         return Err(SdError::CardStatus(resp0));
@@ -387,49 +579,49 @@ impl BlockDevice for SdCard {
         self.info.map(|i| i.total_sectors).unwrap_or(0)
     }
 
-    fn read_block(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), SdError> {
+    fn read_block(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), BlockError> {
         let Some(info) = self.info else {
-            return Err(SdError::NotReady);
+            return Err(BlockError::NotReady);
         };
         let addr = if info.sdhc {
             lba
         } else {
-            lba.checked_mul(512).ok_or(SdError::UnsupportedCard)?
+            lba.checked_mul(512).ok_or(BlockError::Unsupported)?
         };
-        retry_sd_io(|| sdhost::read_bytes_dma(0, 17, addr, buf))
+        retry_sd_io(|| sdhost::read_bytes_dma(0, 17, addr, buf)).map_err(BlockError::from)
     }
 
-    fn write_block(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), SdError> {
+    fn write_block(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), BlockError> {
         let _write_lease =
             arbiter::try_acquire(ResourceId::SdWrite, Owner::Core0Sd, Access::WriteExclusive)
-                .map_err(SdError::WritePermissionDenied)?;
+                .map_err(|_| BlockError::PermissionDenied)?;
         let Some(info) = self.info else {
-            return Err(SdError::NotReady);
+            return Err(BlockError::NotReady);
         };
         let addr = if info.sdhc {
             lba
         } else {
-            lba.checked_mul(512).ok_or(SdError::UnsupportedCard)?
+            lba.checked_mul(512).ok_or(BlockError::Unsupported)?
         };
-        retry_sd_io(|| sdhost::write_block_dma(0, 24, addr, buf))
+        retry_sd_io(|| sdhost::write_block_dma(0, 24, addr, buf)).map_err(BlockError::from)
     }
 
-    fn write_zero_blocks(&mut self, lba: u32, count: u32) -> Result<(), SdError> {
+    fn write_zero_blocks(&mut self, lba: u32, count: u32) -> Result<(), BlockError> {
         let _write_lease =
             arbiter::try_acquire(ResourceId::SdWrite, Owner::Core0Sd, Access::WriteExclusive)
-                .map_err(SdError::WritePermissionDenied)?;
+                .map_err(|_| BlockError::PermissionDenied)?;
         let Some(info) = self.info else {
-            return Err(SdError::NotReady);
+            return Err(BlockError::NotReady);
         };
         let mut done = 0u32;
         while done < count {
-            let chunk = (count - done).min(8) as usize;
+            let chunk = (count - done).min(sdhost::MAX_DMA_SECTORS as u32) as usize;
             let addr = if info.sdhc {
                 lba + done
             } else {
                 (lba + done)
                     .checked_mul(512)
-                    .ok_or(SdError::UnsupportedCard)?
+                    .ok_or(BlockError::Unsupported)?
             };
             retry_sd_io(|| sdhost::write_zero_blocks_dma(0, addr, chunk))?;
             done += chunk as u32;
@@ -437,26 +629,26 @@ impl BlockDevice for SdCard {
         Ok(())
     }
 
-    fn read_blocks(&mut self, lba: u32, buf: &mut [u8]) -> Result<(), SdError> {
+    fn read_blocks(&mut self, lba: u32, buf: &mut [u8]) -> Result<(), BlockError> {
         if buf.is_empty() {
             return Ok(());
         }
         if (buf.len() % 512) != 0 {
-            return Err(SdError::Host(SdHostError::InvalidLen));
+            return Err(BlockError::InvalidParam);
         }
         let Some(info) = self.info else {
-            return Err(SdError::NotReady);
+            return Err(BlockError::NotReady);
         };
         let total_secs = (buf.len() / 512) as u32;
         let mut done = 0u32;
         while done < total_secs {
-            let chunk = (total_secs - done).min(8);
+            let chunk = (total_secs - done).min(sdhost::MAX_DMA_SECTORS as u32);
             let addr = if info.sdhc {
                 lba + done
             } else {
                 (lba + done)
                     .checked_mul(512)
-                    .ok_or(SdError::UnsupportedCard)?
+                    .ok_or(BlockError::Unsupported)?
             };
             let byte_off = (done as usize) * 512;
             let byte_len = (chunk as usize) * 512;
@@ -468,29 +660,29 @@ impl BlockDevice for SdCard {
         Ok(())
     }
 
-    fn write_blocks(&mut self, lba: u32, buf: &[u8]) -> Result<(), SdError> {
+    fn write_blocks(&mut self, lba: u32, buf: &[u8]) -> Result<(), BlockError> {
         if buf.is_empty() {
             return Ok(());
         }
         if (buf.len() % 512) != 0 {
-            return Err(SdError::Host(SdHostError::InvalidLen));
+            return Err(BlockError::InvalidParam);
         }
         let _write_lease =
             arbiter::try_acquire(ResourceId::SdWrite, Owner::Core0Sd, Access::WriteExclusive)
-                .map_err(SdError::WritePermissionDenied)?;
+                .map_err(|_| BlockError::PermissionDenied)?;
         let Some(info) = self.info else {
-            return Err(SdError::NotReady);
+            return Err(BlockError::NotReady);
         };
         let total_secs = (buf.len() / 512) as u32;
         let mut done = 0u32;
         while done < total_secs {
-            let chunk = (total_secs - done).min(8);
+            let chunk = (total_secs - done).min(sdhost::MAX_DMA_SECTORS as u32);
             let addr = if info.sdhc {
                 lba + done
             } else {
                 (lba + done)
                     .checked_mul(512)
-                    .ok_or(SdError::UnsupportedCard)?
+                    .ok_or(BlockError::Unsupported)?
             };
             let byte_off = (done as usize) * 512;
             let byte_len = (chunk as usize) * 512;
@@ -508,6 +700,10 @@ impl Slice for SdCard {
         "sd"
     }
 
+    fn interests(&self) -> EventMask {
+        EventMask::BOOT_COMPLETE.union(EventMask::SD).union(EventMask::FS).union(EventMask::VIDEO).union(EventMask::MEDIA_TICK)
+    }
+
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::BootComplete => self.log_info(),
@@ -522,7 +718,11 @@ impl Slice for SdCard {
                 SdCommand::Info => self.log_info(),
                 SdCommand::Dump(lba) => self.dump_sector(lba),
                 SdCommand::Format => {
-                    self.vol = None;
+                    if let Some(mut v) = self.vol.take() {
+                        let mut fds = core::mem::replace(&mut self.fds, FdTable::new());
+                        fds.close_all(&mut v, self);
+                        self.fds = fds;
+                    }
                     self.video = None;
                     match crate::fs::fat32::format_fat32(self) {
                         Ok(rep) => {
@@ -540,14 +740,18 @@ impl Slice for SdCard {
                     }
                 }
             },
-            &Event::Fs(cmd) => {
+            Event::Fs(cmd) => {
+                if matches!(cmd.as_ref(), FsCommand::FdSync) {
+                    self.handle_fd_sync();
+                    return;
+                }
                 let mut vol = self.vol.take();
                 let mut stream = self.stream_write.take();
                 crate::fs::vfs::handle_command(&mut vol, &mut stream, self, cmd, bus);
                 self.vol = vol;
                 self.stream_write = stream;
             }
-            &Event::Video(cmd) => {
+            Event::Video(cmd) => {
                 let vol = self.vol.take();
                 let mut video = self.video.take();
                 crate::fs::video_stream::handle_command(&vol, &mut video, self, cmd, bus);
@@ -563,5 +767,6 @@ impl Slice for SdCard {
             }
             _ => {}
         }
+        timer::set_media_source(timer::MEDIA_SRC_VIDEO, self.video.is_some());
     }
 }

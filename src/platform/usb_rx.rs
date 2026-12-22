@@ -1,4 +1,7 @@
+/// Recepción por interrupción de USB-Serial-JTAG (`USB_DEVICE`), desacoplada de `services/shell`.
+
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use critical_section::Mutex;
 use esp_hal::{
@@ -47,6 +50,7 @@ static USB_SERIAL: Mutex<RefCell<Option<UsbSerialJtag<'static, Blocking>>>> =
     Mutex::new(RefCell::new(None));
 
 static RX_RING: Mutex<RefCell<RxRing>> = Mutex::new(RefCell::new(RxRing::new()));
+static RX_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Toma ownership de `USB_DEVICE` y habilita la interrupción de recepción RX.
 pub fn init(usb_device: USB_DEVICE<'static>) {
@@ -61,7 +65,17 @@ pub fn init(usb_device: USB_DEVICE<'static>) {
 }
 
 pub fn take_byte() -> Option<u8> {
-    critical_section::with(|cs| RX_RING.borrow_ref_mut(cs).pop())
+    critical_section::with(|cs| {
+        let mut ring = RX_RING.borrow_ref_mut(cs);
+        let byte = ring.pop();
+        RX_PENDING.store(ring.head != ring.tail, Ordering::Release);
+        byte
+    })
+}
+
+#[inline]
+pub fn has_pending() -> bool {
+    RX_PENDING.load(Ordering::Acquire)
 }
 
 #[handler]
@@ -69,8 +83,13 @@ fn on_usb_rx() {
     critical_section::with(|cs| {
         if let Some(usb) = USB_SERIAL.borrow_ref_mut(cs).as_mut() {
             let mut ring = RX_RING.borrow_ref_mut(cs);
+            let mut got_any = false;
             while let Ok(byte) = usb.read_byte() {
                 ring.push(byte);
+                got_any = true;
+            }
+            if got_any {
+                RX_PENDING.store(true, Ordering::Release);
             }
             usb.reset_rx_packet_recv_interrupt();
         }

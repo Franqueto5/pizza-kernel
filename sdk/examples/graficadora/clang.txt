@@ -1,0 +1,1 @@
+clang++ --target=riscv32-unknown-none-elf -march=rv32imafc -mabi=ilp32f -Os -std=c++17 -ffreestanding -nostdlib -fno-builtin -fno-exceptions -fno-rtti -fno-threadsafe-statics -fuse-ld=lld -I ..\.. -T ..\..\pizza_app.ld plotter.cpp -o plotter

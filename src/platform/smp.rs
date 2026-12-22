@@ -1,10 +1,39 @@
+use core::cell::UnsafeCell;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use esp_hal::system::{AppCoreGuard, CpuControl, Stack};
+use esp_hal::{
+    handler,
+    interrupt::software::SoftwareInterrupt,
+    system::{AppCoreGuard, CpuControl, Stack},
+};
 
-use crate::kernel::{Core1Job, Core1Result, Event, EventBus, Slice, SmpCommand};
 use crate::platform::{console, system};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Core1Job {
+    BackgroundWork = 1,
+    Custom = 2,
+}
+
+impl Core1Job {
+    #[allow(dead_code)]
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            1 => Some(Self::BackgroundWork),
+            2 => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Core1Result {
+    pub job: Core1Job,
+    pub value: u32,
+    pub elapsed_us: u32,
+}
 
 const CORE1_STACK_BYTES: usize = 16 * 1024;
 static mut CORE1_STACK: Stack<CORE1_STACK_BYTES> = Stack::new();
@@ -68,8 +97,57 @@ static DONE_TAIL: AtomicUsize = AtomicUsize::new(0);
 // Secuencia monotónica para sincronización directa (wait_seq / is_done) sin pasar por EventBus
 static NEXT_SEQ: AtomicU32 = AtomicU32::new(0);
 static DONE_SEQ: AtomicU32 = AtomicU32::new(0);
-static LAST_RESULT: AtomicU32 = AtomicU32::new(0);
+static RESULTS: [AtomicU32; QUEUE_CAP] = [const { AtomicU32::new(0) }; QUEUE_CAP];
 static PING_SEQ: AtomicU32 = AtomicU32::new(1);
+
+// Interrupciones por software (INTPRI FROM_CPU_INTR0/1) para despertar Core 0 <-> Core 1 sin spin_loop
+struct SwiCell<const N: u8>(UnsafeCell<Option<SoftwareInterrupt<'static, N>>>);
+unsafe impl<const N: u8> Sync for SwiCell<N> {}
+
+static SW_TO_CORE0: SwiCell<0> = SwiCell(UnsafeCell::new(None));
+static SW_TO_CORE1: SwiCell<1> = SwiCell(UnsafeCell::new(None));
+static SW_TO_CORE0_READY: AtomicBool = AtomicBool::new(false);
+static SW_TO_CORE1_READY: AtomicBool = AtomicBool::new(false);
+static CORE0_SWI_WAKES: AtomicU32 = AtomicU32::new(0);
+static CORE1_SWI_WAKES: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+fn raise_core1() {
+    if SW_TO_CORE1_READY.load(Ordering::Acquire) {
+        if let Some(sw) = unsafe { (*SW_TO_CORE1.0.get()).as_ref() } {
+            sw.raise();
+        }
+    }
+}
+
+#[inline]
+fn raise_core0() {
+    if SW_TO_CORE0_READY.load(Ordering::Acquire) {
+        if let Some(sw) = unsafe { (*SW_TO_CORE0.0.get()).as_ref() } {
+            sw.raise();
+        }
+    }
+}
+
+#[handler]
+fn on_swi_to_core0() {
+    if SW_TO_CORE0_READY.load(Ordering::Acquire) {
+        if let Some(sw) = unsafe { (*SW_TO_CORE0.0.get()).as_ref() } {
+            sw.reset();
+        }
+    }
+    CORE0_SWI_WAKES.fetch_add(1, Ordering::Relaxed);
+}
+
+#[handler]
+fn on_swi_to_core1() {
+    if SW_TO_CORE1_READY.load(Ordering::Acquire) {
+        if let Some(sw) = unsafe { (*SW_TO_CORE1.0.get()).as_ref() } {
+            sw.reset();
+        }
+    }
+    CORE1_SWI_WAKES.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Lee el CSR RISC-V `mhartid` (0 = HP Core 0, 1 = HP Core 1).
 pub fn hart_id() -> u32 {
@@ -109,7 +187,15 @@ fn push_done(res: Core1Result) {
     DONE_TAIL.store(tail.wrapping_add(1), Ordering::Release);
 }
 
-fn core1_entry() -> ! {
+fn core1_entry(mut sw_to_core1: SoftwareInterrupt<'static, 1>) -> ! {
+    sw_to_core1.reset();
+    sw_to_core1.set_interrupt_handler(on_swi_to_core1);
+    unsafe {
+        *SW_TO_CORE1.0.get() = Some(sw_to_core1);
+    }
+    SW_TO_CORE1_READY.store(true, Ordering::Release);
+    system::local_irq_enable();
+
     let sp_probe = 0u32;
     CORE1_HART.store(hart_id(), Ordering::Relaxed);
     CORE1_SP.store((&raw const sp_probe) as usize, Ordering::Relaxed);
@@ -119,7 +205,11 @@ fn core1_entry() -> ! {
         let head = TASK_HEAD.load(Ordering::Relaxed);
         let tail = TASK_TAIL.load(Ordering::Acquire);
         if head == tail {
-            core::hint::spin_loop();
+            let saved = system::local_irq_disable();
+            if TASK_HEAD.load(Ordering::Relaxed) == TASK_TAIL.load(Ordering::Acquire) {
+                system::wait_for_interrupt();
+            }
+            system::local_irq_restore(saved);
             continue;
         }
 
@@ -131,7 +221,7 @@ fn core1_entry() -> ! {
         let elapsed_us = (system::uptime_us() as u32).wrapping_sub(slot.enqueued_us);
         CORE1_BUSY.store(false, Ordering::Relaxed);
 
-        LAST_RESULT.store(value, Ordering::Relaxed);
+        RESULTS[(slot.seq as usize) & QUEUE_MASK].store(value, Ordering::Relaxed);
         CORE1_JOBS.fetch_add(1, Ordering::Relaxed);
         DONE_SEQ.store(slot.seq, Ordering::Release);
 
@@ -141,13 +231,25 @@ fn core1_entry() -> ! {
                 value,
                 elapsed_us,
             });
+            raise_core0();
         }
     }
 }
 
-pub fn start_core1<'a, 'd>(cpu_control: &'a mut CpuControl<'d>) -> Option<AppCoreGuard<'a>> {
+pub fn start_core1<'a, 'd>(
+    cpu_control: &'a mut CpuControl<'d>,
+    mut sw_to_core0: SoftwareInterrupt<'static, 0>,
+    sw_to_core1: SoftwareInterrupt<'static, 1>,
+) -> Option<AppCoreGuard<'a>> {
+    sw_to_core0.reset();
+    sw_to_core0.set_interrupt_handler(on_swi_to_core0);
+    unsafe {
+        *SW_TO_CORE0.0.get() = Some(sw_to_core0);
+    }
+    SW_TO_CORE0_READY.store(true, Ordering::Release);
+
     let stack = unsafe { &mut *(&raw mut CORE1_STACK) };
-    match cpu_control.start_app_core(stack, || core1_entry()) {
+    match cpu_control.start_app_core(stack, move || core1_entry(sw_to_core1)) {
         Ok(guard) => {
             let t0 = system::uptime_ms();
             while !CORE1_ONLINE.load(Ordering::Acquire) {
@@ -205,6 +307,7 @@ pub fn submit_fn(
         (*(&raw mut TASK_RING))[tail & QUEUE_MASK] = slot;
     }
     TASK_TAIL.store(tail.wrapping_add(1), Ordering::Release);
+    raise_core1();
     Some(seq)
 }
 
@@ -223,7 +326,7 @@ pub fn wait_seq(seq: u32, timeout_ms: u64) -> Option<u32> {
         }
         core::hint::spin_loop();
     }
-    Some(LAST_RESULT.load(Ordering::Acquire))
+    Some(RESULTS[(seq as usize) & QUEUE_MASK].load(Ordering::Acquire))
 }
 
 /// Cantidad de tareas actualmente en cola (pendientes de tomar por Core 1).
@@ -243,6 +346,10 @@ pub fn try_submit(job: Core1Job, arg: u32) -> bool {
 }
 
 /// Recoge el siguiente resultado de la cola de terminados de Core 1 (sondeado por `Kernel::run`).
+pub fn has_done_pending() -> bool {
+    DONE_HEAD.load(Ordering::Relaxed) != DONE_TAIL.load(Ordering::Acquire)
+}
+
 pub fn take_done() -> Option<Core1Result> {
     let head = DONE_HEAD.load(Ordering::Relaxed);
     let tail = DONE_TAIL.load(Ordering::Acquire);
@@ -254,10 +361,7 @@ pub fn take_done() -> Option<Core1Result> {
     Some(res)
 }
 
-pub struct SmpMonitor;
-
-impl SmpMonitor {
-    fn log_status(&self) {
+pub fn log_status() {
         if !CORE1_ONLINE.load(Ordering::Acquire) {
             console::warn!("smp", "Core0 hart={} | Core1 OFFLINE", hart_id());
             return;
@@ -270,7 +374,7 @@ impl SmpMonitor {
         };
         console::info!(
             "smp",
-            "Core0 hart={} | Core1 {} (hart={}, SP=0x{:08X}, cola={}/{}, jobs={})",
+            "Core0 hart={} | Core1 {} (hart={}, SP=0x{:08X}, cola={}/{}, jobs={}, swi=c0:{}/c1:{})",
             hart_id(),
             state_str,
             CORE1_HART.load(Ordering::Relaxed),
@@ -278,10 +382,12 @@ impl SmpMonitor {
             queued,
             QUEUE_CAP,
             CORE1_JOBS.load(Ordering::Relaxed),
+            CORE0_SWI_WAKES.load(Ordering::Relaxed),
+            CORE1_SWI_WAKES.load(Ordering::Relaxed),
         );
     }
 
-    fn run_ping(&self) {
+pub fn run_ping() {
         let token = PING_SEQ.fetch_add(1, Ordering::Relaxed);
         let t0 = system::uptime_us();
         let Some(seq) = submit_fn(Core1Job::Custom, task_ping, [token as usize, 0, 0, 0], false)
@@ -306,7 +412,7 @@ impl SmpMonitor {
         }
     }
 
-    fn run_bench(&self) {
+pub fn run_bench() {
         if !CORE1_ONLINE.load(Ordering::Acquire) {
             console::warn!("smp", "Core 1 OFFLINE");
             return;
@@ -366,7 +472,7 @@ impl SmpMonitor {
         );
     }
 
-    fn run_bg(&self, millions: u32) {
+pub fn run_bg(millions: u32) {
         let m = millions.clamp(1, 200);
         if try_submit(Core1Job::BackgroundWork, m * 1_000_000) {
             console::info!(
@@ -379,32 +485,4 @@ impl SmpMonitor {
         } else {
             console::warn!("smp", "No se pudo encolar (Core 1 offline o cola llena)");
         }
-    }
-}
-
-impl Slice for SmpMonitor {
-    fn name(&self) -> &'static str {
-        "smp"
-    }
-
-    fn on_event(&mut self, event: &Event, _bus: &mut EventBus) {
-        match event {
-            &Event::Smp(cmd) => match cmd {
-                SmpCommand::Status => self.log_status(),
-                SmpCommand::Ping => self.run_ping(),
-                SmpCommand::Bench => self.run_bench(),
-                SmpCommand::Bg(m) => self.run_bg(m),
-            },
-            &Event::Core1Done(res) => {
-                console::info!(
-                    "smp",
-                    "Core 1 termino {:?} en {} ms (res=0x{:08X})",
-                    res.job,
-                    res.elapsed_us / 1000,
-                    res.value,
-                );
-            }
-            _ => {}
-        }
-    }
 }

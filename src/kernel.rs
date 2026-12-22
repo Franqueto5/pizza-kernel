@@ -1,25 +1,30 @@
+pub mod arbiter;
 pub mod bus;
 pub mod event;
-pub mod arbiter;
+pub mod runtime;
 
 pub use bus::{EventBus, Slice};
 pub use event::{
-    ArbiterCommand, AudioCommand, CommandLine, Core1Job, Core1Result, C6Command, DashboardCommand, DashboardData, DateTime, DisplayCommand, DisplayEvent,
-    Event, ExpanderCommand, ExpanderEvent, I2cCommand, ImuCommand, ImuData, KbdState, FsCommand, FsDirKind, FsStr,
-    LedAction, LedColor, NetCommand, Orientation, PowerCommand, PowerSample, PsramCommand, RtcCommand, SdCommand, SmpCommand,
-    Telemetry, TerminalCommand, TouchCommand, TouchFrame, TouchPoint, VideoCommand, WifiCommand,
+    ArbiterCommand, AudioCommand, CommandLine, CompositorCommand, Core1Job, C6Command,
+    DashboardCommand, DashboardData, DateTime, DisplayCommand, DisplayEvent, Event, EventMask,
+    ExpanderCommand, ExpanderEvent, FsCommand, FsDirKind, FsStr, I2cCommand, ImuCommand, ImuData,
+    KbdState, LedAction, LedColor, NetCommand, Orientation, PowerCommand, PowerSample, PsramCommand,
+    RtcCommand, SdCommand, SmpCommand, Telemetry, TerminalCommand, TouchCommand, TouchFrame,
+    TouchPoint, VideoCommand, VideoPlayRequest, WgetRequest, WifiCommand, WifiConnectRequest,
 };
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::drivers::gpio;
-use crate::platform::{console, smp, system, timer};
-use crate::services::shell;
+use crate::platform::{console, dma_irq, gpio_irq, smp, system, timer, usb_rx};
+
+/// Hook inyectado desde `main` para ejecutar binarios `/bin` fuera de `dispatch_pending()`.
+pub type ExecHook = fn(&mut Kernel, runtime::ExecRequest);
 
 pub struct Kernel {
     bus: EventBus,
-    slices: Vec<Box<dyn Slice>>,
+    slices: Vec<(EventMask, Box<dyn Slice>)>,
+    exec_hook: Option<ExecHook>,
 }
 
 impl Kernel {
@@ -27,20 +32,86 @@ impl Kernel {
         Self {
             bus: EventBus::new(),
             slices: Vec::new(),
+            exec_hook: None,
         }
+    }
+
+    pub fn set_exec_hook(&mut self, hook: ExecHook) {
+        self.exec_hook = Some(hook);
     }
 
     pub fn register<S: Slice + 'static>(&mut self, slice: S) {
         console::info!("kernel", "Slice registrada: '{}'", slice.name());
-        self.slices.push(Box::new(slice));
+        let mask = slice.interests();
+        self.slices.push((mask, Box::new(slice)));
     }
 
-    /// Vacía la cola entregando cada evento (y los nuevos que disparen las slices).
-    fn dispatch_pending(&mut self) {
+    /// Encola un evento directamente en el bus del kernel (útil para llamadas síncronas ABI).
+    #[allow(dead_code)]
+    pub fn emit(&mut self, event: Event) {
+        self.bus.emit(event);
+    }
+
+    /// Vacía la cola entregando cada evento solo a las slices suscritas por `EventMask`.
+    pub fn dispatch_pending(&mut self) {
         while let Some(event) = self.bus.pop() {
-            for slice in &mut self.slices {
-                slice.on_event(&event, &mut self.bus);
+            let ev_mask = event.mask();
+            for (mask, slice) in &mut self.slices {
+                if mask.intersects(ev_mask) {
+                    slice.on_event(&event, &mut self.bus);
+                }
             }
+        }
+    }
+
+    /// Ejecuta un ciclo cooperativo de sondeo de IRQs/timers + despacho del `EventBus`.
+    /// Devuelve `true` si se procesó al menos un evento.
+    pub fn poll_once(&mut self) -> bool {
+        if timer::take_media_tick() {
+            self.bus.emit(Event::MediaTick);
+        }
+
+        if timer::take_fast_tick() {
+            self.bus.emit(Event::FastTick);
+        }
+
+        if timer::take_tick() {
+            self.bus.emit(Event::Tick(timer::ticks()));
+        }
+
+        while let Some(byte) = usb_rx::take_byte() {
+            self.bus.emit(Event::SerialByte(byte));
+        }
+
+        if gpio_irq::take_power_button() {
+            self.bus.emit(Event::PowerButtonPressed);
+        }
+
+        if gpio_irq::take_touch_irq() {
+            self.bus.emit(Event::TouchIrq);
+        }
+
+        if dma_irq::take_audio_eof() {
+            self.bus.emit(Event::AudioDmaEof);
+        }
+
+        if dma_irq::take_sdio_irq() {
+            self.bus.emit(Event::SdioIrq);
+        }
+
+        while let Some(res) = smp::take_done() {
+            self.bus.emit(Event::Core1Done(res));
+        }
+
+        if console::take_log_dirty() {
+            self.bus.emit(Event::ConsoleLogUpdated);
+        }
+
+        if !self.bus.is_empty() {
+            self.dispatch_pending();
+            true
+        } else {
+            false
         }
     }
 
@@ -54,34 +125,27 @@ impl Kernel {
         self.dispatch_pending();
 
         loop {
-            if timer::take_media_tick() {
-                self.bus.emit(Event::MediaTick);
+            let mut worked = self.poll_once();
+            if let Some(req) = runtime::exec::take_pending() {
+                if let Some(hook) = self.exec_hook {
+                    hook(self, req);
+                    worked = true;
+                }
             }
-            
-            if timer::take_fast_tick() {
-                self.bus.emit(Event::FastTick);
-            }
-
-            if timer::take_tick() {
-                self.bus.emit(Event::Tick(timer::ticks()));
-            }
-
-            while let Some(byte) = shell::take_byte() {
-                self.bus.emit(Event::SerialByte(byte));
-            }
-
-            if gpio::take_power_button() {
-                self.bus.emit(Event::PowerButtonPressed);
-            }
-
-            while let Some(res) = smp::take_done() {
-                self.bus.emit(Event::Core1Done(res));
-            }
-
-            if !self.bus.is_empty() {
-                self.dispatch_pending();
-            } else {
-                system::wait_for_interrupt();
+            if !worked {
+                let saved = system::local_irq_disable();
+                let pending = timer::has_pending()
+                    || usb_rx::has_pending()
+                    || gpio_irq::has_pending()
+                    || dma_irq::has_audio_eof_pending()
+                    || dma_irq::has_sdio_irq_pending()
+                    || smp::has_done_pending()
+                    || console::has_log_dirty()
+                    || runtime::exec::has_pending();
+                if !pending {
+                    system::wait_for_interrupt();
+                }
+                system::local_irq_restore(saved);
             }
         }
     }

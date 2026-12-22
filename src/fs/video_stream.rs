@@ -2,11 +2,11 @@
 /// Lee frame a frame desde microSD (sin límite de tamaño de archivo), decodifica JPEG en doble
 /// buffer dentro de `MEDIA_RGB` y envía chunks PCM al anillo de `Audio` vía `EventBus`.
 
-use crate::drivers::sd::BlockDevice;
+use crate::fs::BlockDevice;
 use crate::fs::fat32::{DirEntry, Fat32FileReader, Fat32Volume};
 use crate::fs::{DirKind, PERM_PLAY_VID, vfs};
 use crate::kernel::{AudioCommand, DisplayCommand, Event, EventBus, VideoCommand};
-use crate::media::avi::{AviChunk, AviDemuxer, ByteReader, VideoInfo};
+use crate::media::avi::{AviChunk, AviDemuxer, ByteReader, SkippedChunk, VideoInfo};
 use crate::media::{self, MediaError};
 use crate::platform::{console, psram, system};
 
@@ -14,10 +14,10 @@ use crate::platform::{console, psram, system};
 /// - 16..18 MiB (2 MiB): frame JPEG actual
 /// - 18..20 MiB (2 MiB): staging de chunks PCM para `Audio`
 /// - 20..21 MiB (1 MiB): anillo PCM de `Audio` (propiedad exclusiva de `audio.rs`)
-const VIDEO_FRAME_BUF_OFFSET: usize = media::MEDIA_RAW_OFFSET;
-const VIDEO_FRAME_BUF_MAX: usize = 2 * 1024 * 1024;
-const VIDEO_PCM_STAGE_OFFSET: usize = media::MEDIA_RAW_OFFSET + 2 * 1024 * 1024;
-const VIDEO_PCM_STAGE_MAX: usize = 2 * 1024 * 1024;
+const VIDEO_FRAME_BUF_OFFSET: usize = psram::map::VIDEO_FRAME_BUF_OFFSET;
+const VIDEO_FRAME_BUF_MAX: usize = psram::map::VIDEO_FRAME_BUF_MAX;
+const VIDEO_PCM_STAGE_OFFSET: usize = psram::map::VIDEO_PCM_STAGE_OFFSET;
+const VIDEO_PCM_STAGE_MAX: usize = psram::map::VIDEO_PCM_STAGE_MAX;
 
 struct FatByteReader<'a, D: BlockDevice> {
     reader: &'a mut Fat32FileReader,
@@ -59,6 +59,7 @@ pub struct ActiveVideo {
     dec_ms_total: u64,
     last_codec: &'static str,
     rgb_slot: u8,
+    rgb_slot_hw_clean: u8,
     clock_origin_us: u64,
     dropped_frames: u32,
 }
@@ -94,11 +95,13 @@ pub fn handle_command<D: BlockDevice>(
     vol_slot: &Option<Fat32Volume>,
     video_slot: &mut Option<ActiveVideo>,
     dev: &mut D,
-    cmd: VideoCommand,
+    cmd: &VideoCommand,
     bus: &mut EventBus,
 ) {
     match cmd {
-        VideoCommand::Play { target, looping } => {
+        VideoCommand::Play(req) => {
+            let target = &req.target;
+            let looping = req.looping;
             let Some(vol) = vol_slot.as_ref() else {
                 console::warn!("vid", "microSD no montada (ejecuta 'sd init' primero)");
                 return;
@@ -195,6 +198,7 @@ pub fn handle_command<D: BlockDevice>(
                 dec_ms_total: 0,
                 last_codec: "-",
                 rgb_slot: 0,
+                rgb_slot_hw_clean: 0,
                 clock_origin_us: 0,
                 dropped_frames: 0,
             });
@@ -222,7 +226,7 @@ pub fn handle_command<D: BlockDevice>(
                 console::info!("vid", "No hay video activo");
             }
         }
-        VideoCommand::Seek { seconds, absolute } => {
+        &VideoCommand::Seek { seconds, absolute } => {
             let Some(vol) = vol_slot.as_ref() else {
                 return;
             };
@@ -346,22 +350,16 @@ fn seek_video<D: BlockDevice>(
         }
     }
 
-    let Some(frame_buf) = (unsafe { psram::slice_at(VIDEO_FRAME_BUF_OFFSET, VIDEO_FRAME_BUF_MAX) })
-    else {
-        return;
-    };
-
     while v.frame_idx < target_frame {
         let mut br = FatByteReader {
             reader: &mut v.reader,
             vol,
             dev,
         };
-        match v.demux.next_chunk(&mut br, frame_buf) {
-            Ok(AviChunk::VideoFrame { .. }) => v.frame_idx += 1,
-            Ok(AviChunk::AudioPcm { .. }) => {}
-            Ok(AviChunk::Eof) => break,
-            Err(_) => break,
+        match v.demux.skip_next_chunk(&mut br) {
+            Ok(SkippedChunk::VideoFrame) => v.frame_idx += 1,
+            Ok(SkippedChunk::AudioPcm) => {}
+            Ok(SkippedChunk::Eof) | Err(_) => break,
         }
     }
 
@@ -400,6 +398,17 @@ fn step_once<D: BlockDevice>(
     let mut dropped_in_step: u8 = 0;
 
     loop {
+        let frame_us = u64::from(v.info.frame_us);
+        // Si venimos atrasados >1 frame respecto al reloj de audio, saltear el payload JPEG
+        // directo en SD (sin leerlo a PSRAM) manteniendo intactos todos los chunks de audio.
+        let skip_video = v.info.audio.is_some()
+            && v.clock_origin_us > 0
+            && dropped_in_step < 4
+            && system::uptime_us()
+                > v.clock_origin_us
+                    .saturating_add(u64::from(v.frame_idx + 1).saturating_mul(frame_us))
+                    .saturating_add(frame_us);
+
         let t_sd = system::uptime_ms();
         let chunk = {
             let mut br = FatByteReader {
@@ -407,32 +416,38 @@ fn step_once<D: BlockDevice>(
                 vol,
                 dev,
             };
-            v.demux.next_chunk(&mut br, frame_buf)
+            v.demux.next_chunk(
+                &mut br,
+                frame_buf,
+                pcm_stage,
+                &mut v.pcm_stage_pos,
+                skip_video,
+            )
         };
         let sd_dt = system::uptime_ms().saturating_sub(t_sd);
 
         match chunk {
-            Ok(AviChunk::AudioPcm { len }) => {
-                if len > 0 && len <= pcm_stage.len() {
-                    if v.pcm_stage_pos + len > pcm_stage.len() {
-                        if let Some(off) = pcm_batch_off.take() {
+            Ok(AviChunk::AudioPcm { offset: off, len }) => {
+                if len > 0 {
+                    match pcm_batch_off {
+                        Some(batch_off) if off == batch_off + pcm_batch_len => {
+                            pcm_batch_len += len;
+                        }
+                        Some(batch_off) => {
                             if pcm_batch_len > 0 {
                                 bus.emit(Event::Audio(AudioCommand::VideoPcm {
-                                    offset: (VIDEO_PCM_STAGE_OFFSET + off) as u32,
+                                    offset: (VIDEO_PCM_STAGE_OFFSET + batch_off) as u32,
                                     len: pcm_batch_len as u32,
                                 }));
                             }
+                            pcm_batch_off = Some(off);
+                            pcm_batch_len = len;
                         }
-                        pcm_batch_len = 0;
-                        v.pcm_stage_pos = 0;
+                        None => {
+                            pcm_batch_off = Some(off);
+                            pcm_batch_len = len;
+                        }
                     }
-                    let off = v.pcm_stage_pos;
-                    pcm_stage[off..off + len].copy_from_slice(&frame_buf[..len]);
-                    if pcm_batch_off.is_none() {
-                        pcm_batch_off = Some(off);
-                    }
-                    pcm_batch_len += len;
-                    v.pcm_stage_pos += len;
                 }
             }
             Ok(AviChunk::VideoFrame { len }) => {
@@ -444,10 +459,8 @@ fn step_once<D: BlockDevice>(
                         }));
                     }
                     pcm_batch_len = 0;
-                    v.pcm_stage_pos = (v.pcm_stage_pos + 63) & !63;
                 }
                 v.frame_idx += 1;
-                let frame_us = u64::from(v.info.frame_us);
                 if v.clock_origin_us == 0 {
                     v.clock_origin_us = step_start_us
                         .saturating_sub(u64::from(v.frame_idx - 1).saturating_mul(frame_us));
@@ -461,32 +474,34 @@ fn step_once<D: BlockDevice>(
                 };
                 v.sd_ms_total += sd_dt;
 
-                // Si tiene audio y venimos atrasados >1 frame respecto al reloj real,
-                // saltear decode/PPA para mantener el audio continuo y sincronizado.
-                if v.info.audio.is_some() && dropped_in_step < 4 {
-                    let target_us = v
-                        .clock_origin_us
-                        .saturating_add(u64::from(v.frame_idx).saturating_mul(frame_us));
-                    if system::uptime_us() > target_us.saturating_add(frame_us) {
-                        v.dropped_frames += 1;
-                        dropped_in_step += 1;
-                        continue;
-                    }
+                if skip_video {
+                    v.dropped_frames += 1;
+                    dropped_in_step += 1;
+                    continue;
                 }
 
                 if len > 0 {
                     let slot = v.rgb_slot;
+                    let slot_bit = 1u8 << (slot & 1);
+                    let out_dirty = (v.rgb_slot_hw_clean & slot_bit) == 0;
                     v.rgb_slot ^= 1;
                     let t_dec = system::uptime_ms();
-                    match media::decode_jpeg_video(&frame_buf[..len], slot) {
-                        Ok((img, rgb_off)) => {
+                    match media::decode_jpeg_video(&frame_buf[..len], slot, out_dirty) {
+                        Ok((res, rgb_off)) => {
+                            if res.used_hw {
+                                v.rgb_slot_hw_clean |= slot_bit;
+                            } else {
+                                v.rgb_slot_hw_clean &= !slot_bit;
+                            }
                             v.dec_ms_total += system::uptime_ms().saturating_sub(t_dec);
-                            v.last_codec = img.format;
+                            v.last_codec = res.info.format;
                             v.decoded_frames += 1;
                             bus.emit(Event::Display(DisplayCommand::ShowVideoFrame {
-                                width: img.width,
-                                height: img.height,
+                                width: res.info.width,
+                                height: res.info.height,
                                 rgb_offset: rgb_off as u32,
+                                used_hw: res.used_hw,
+                                is_rgb565: res.is_rgb565,
                             }));
                         }
                         Err(e) => {

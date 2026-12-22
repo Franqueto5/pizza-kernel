@@ -1,7 +1,12 @@
 pub mod boot;
+pub mod cache;
 pub mod console;
+pub mod dma_irq;
+pub mod gpio_irq;
 pub mod memory;
+pub mod mmio;
 pub mod psram;
 pub mod smp;
 pub mod system;
 pub mod timer;
+pub mod usb_rx;

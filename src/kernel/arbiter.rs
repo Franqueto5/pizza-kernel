@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::kernel::{ArbiterCommand, Event, EventBus, Slice};
+use crate::kernel::{ArbiterCommand, Event, EventBus, EventMask, Slice};
 use crate::platform::{console, system};
 
 /// Recursos compartidos administrados por la máquina de estados del kernel.
@@ -165,6 +165,7 @@ impl ResourceSlot {
 static SLOTS: [ResourceSlot; ResourceId::COUNT] = [ResourceSlot::new(), ResourceSlot::new()];
 
 /// Permiso RAII: al salir de scope devuelve automáticamente el recurso a `IDLE`.
+#[must_use = "El ResourceLease libera el recurso al descartarse; guardalo mientras dure la operacion"]
 pub struct ResourceLease {
     resource: ResourceId,
     expected_word: u32,
@@ -186,6 +187,21 @@ impl Drop for ResourceLease {
             Ordering::Release,
             Ordering::Relaxed,
         );
+    }
+}
+
+/// Verificación de solo lectura (pre-flight) sin adquirir ni modificar el estado del recurso.
+pub fn check_available(resource: ResourceId) -> Result<(), ArbiterError> {
+    let slot = &SLOTS[resource as usize];
+    let cur = slot.state.load(Ordering::Acquire);
+    let (st, holder, cur_access, _) = unpack(cur);
+    match st {
+        ResourceState::Idle => Ok(()),
+        ResourceState::Held => Err(ArbiterError::Busy {
+            holder,
+            access: cur_access,
+        }),
+        ResourceState::Locked => Err(ArbiterError::Locked { holder }),
     }
 }
 
@@ -331,6 +347,10 @@ pub struct Arbiter;
 impl Slice for Arbiter {
     fn name(&self) -> &'static str {
         "arbiter"
+    }
+
+    fn interests(&self) -> EventMask {
+        EventMask::ARBITER
     }
 
     fn on_event(&mut self, event: &Event, _bus: &mut EventBus) {

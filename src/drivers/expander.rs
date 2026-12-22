@@ -1,7 +1,10 @@
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use esp_hal::gpio::{Level, Output, OutputConfig, OutputPin};
 
 use crate::drivers::i2c::{self, I2cError};
-use crate::kernel::{Event, EventBus, ExpanderCommand, ExpanderEvent, Slice};
+use crate::kernel::{Event, EventBus, EventMask, ExpanderCommand, ExpanderEvent, Slice};
 use crate::platform::{console, system};
 
 const PCA9535_ADDR: u8 = 0x20;
@@ -38,33 +41,88 @@ impl ExpPin {
     }
 }
 
-fn read_reg(reg: u8) -> Result<u8, I2cError> {
-    let mut val = [0u8; 1];
-    i2c::write_read(PCA9535_ADDR, &[reg], &mut val)?;
-    Ok(val[0])
+struct ShadowState {
+    synced: bool,
+    output: [u8; 2],
+    config: [u8; 2],
+}
+
+struct ShadowCell(UnsafeCell<ShadowState>);
+unsafe impl Sync for ShadowCell {}
+
+static EXP_LOCK: AtomicBool = AtomicBool::new(false);
+static SHADOW: ShadowCell = ShadowCell(UnsafeCell::new(ShadowState {
+    synced: false,
+    output: [0xFF, 0xFF],
+    config: [0xFF, 0xFF],
+}));
+
+struct ExpGuard;
+impl Drop for ExpGuard {
+    #[inline]
+    fn drop(&mut self) {
+        EXP_LOCK.store(false, Ordering::Release);
+    }
+}
+
+#[inline]
+fn lock_expander() -> ExpGuard {
+    while EXP_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    ExpGuard
 }
 
 fn write_reg(reg: u8, val: u8) -> Result<(), I2cError> {
     i2c::write(PCA9535_ADDR, &[reg, val])
 }
 
+fn ensure_synced(st: &mut ShadowState) -> Result<(), I2cError> {
+    if st.synced {
+        return Ok(());
+    }
+    i2c::write_read(PCA9535_ADDR, &[REG_OUTPUT_0], &mut st.output)?;
+    i2c::write_read(PCA9535_ADDR, &[REG_CONFIG_0], &mut st.config)?;
+    st.synced = true;
+    Ok(())
+}
+
 /// Configura un pin del PCA9535 como salida en el nivel `high` sin glitch.
+/// Usa registros sombra en RAM (de 4 transacciones I2C a 1 por cambio de bit).
 pub fn set_output(pin: ExpPin, high: bool) -> Result<(), I2cError> {
     let (port, mask) = pin.port_and_mask();
+    let idx = port as usize;
     let out_reg = REG_OUTPUT_0 + port;
     let cfg_reg = REG_CONFIG_0 + port;
 
-    let mut out = read_reg(out_reg)?;
-    if high {
-        out |= mask;
-    } else {
-        out &= !mask;
-    }
-    write_reg(out_reg, out)?;
+    let _guard = lock_expander();
+    let st = unsafe { &mut *SHADOW.0.get() };
+    ensure_synced(st)?;
 
-    let mut cfg = read_reg(cfg_reg)?;
-    cfg &= !mask;
-    write_reg(cfg_reg, cfg)?;
+    let new_out = if high {
+        st.output[idx] | mask
+    } else {
+        st.output[idx] & !mask
+    };
+    if new_out != st.output[idx] {
+        if let Err(e) = write_reg(out_reg, new_out) {
+            st.synced = false;
+            return Err(e);
+        }
+        st.output[idx] = new_out;
+    }
+
+    let new_cfg = st.config[idx] & !mask;
+    if new_cfg != st.config[idx] {
+        if let Err(e) = write_reg(cfg_reg, new_cfg) {
+            st.synced = false;
+            return Err(e);
+        }
+        st.config[idx] = new_cfg;
+    }
 
     Ok(())
 }
@@ -196,6 +254,10 @@ impl Expander {
 impl Slice for Expander {
     fn name(&self) -> &'static str {
         "expander"
+    }
+
+    fn interests(&self) -> EventMask {
+        EventMask::BOOT_COMPLETE.union(EventMask::EXPANDER)
     }
 
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {

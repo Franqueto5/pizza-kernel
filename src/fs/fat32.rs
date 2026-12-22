@@ -1,4 +1,4 @@
-use crate::drivers::sd::{BlockDevice, SdError};
+use crate::fs::{BlockDevice, BlockError};
 use crate::fs::{DirKind, FsError, SYSTEM_DIRS};
 use crate::platform::{console, system};
 
@@ -48,10 +48,10 @@ fn cluster_to_lba(data_lba: u32, spc: u32, cluster: u32) -> u32 {
 
 /// Formatea todo el dispositivo en FAT32 estándar (compatible Windows/Linux/macOS)
 /// y crea el árbol tipado del kernel (/bin, /img, /vid, /cfg, /logs + /cfg/README.TXT).
-pub fn format_fat32<D: BlockDevice>(dev: &mut D) -> Result<FormatReport, SdError> {
+pub fn format_fat32<D: BlockDevice>(dev: &mut D) -> Result<FormatReport, BlockError> {
     let total_sectors = dev.num_blocks();
     if total_sectors < 131_072 || total_sectors > u64::from(u32::MAX) {
-        return Err(SdError::UnsupportedCard);
+        return Err(BlockError::Unsupported);
     }
 
     let t0 = system::uptime_ms();
@@ -80,7 +80,7 @@ pub fn format_fat32<D: BlockDevice>(dev: &mut D) -> Result<FormatReport, SdError
     let data_lba = fat2_lba + fat_sectors;
     let total_clusters = (part_sectors - rsvd - 2 * fat_sectors) / spc32;
     if total_clusters < 65_525 {
-        return Err(SdError::UnsupportedCard);
+        return Err(BlockError::Unsupported);
     }
 
     console::info!(
@@ -548,7 +548,11 @@ impl Fat32Volume {
         }
     }
 
-    pub fn alloc_cluster<D: BlockDevice>(&mut self, dev: &mut D) -> Result<u32, FsError> {
+    pub fn alloc_cluster<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        zero_fill: bool,
+    ) -> Result<u32, FsError> {
         let max_clus = self.total_clusters + 2;
         let start_sec = self.next_free_hint / 128;
         let mut buf = [0u8; 512];
@@ -566,9 +570,10 @@ impl Fat32Volume {
                     & 0x0FFF_FFFF;
                 if entry == 0 {
                     self.write_fat(dev, clus, FAT_EOC)?;
-                    dev.write_zero_blocks(self.cluster_lba(clus), self.spc)?;
+                    if zero_fill {
+                        dev.write_zero_blocks(self.cluster_lba(clus), self.spc)?;
+                    }
                     self.next_free_hint = if clus + 1 < max_clus { clus + 1 } else { 2 };
-                    self.sync_fsinfo(dev);
                     return Ok(clus);
                 }
             }
@@ -841,7 +846,7 @@ impl Fat32Volume {
             let mut sec = [0u8; 512];
 
             while offset < data.len() {
-                let clus = self.alloc_cluster(dev)?;
+                let clus = self.alloc_cluster(dev, false)?;
                 if first == 0 {
                     first = clus;
                 } else {
@@ -902,7 +907,7 @@ impl Fat32Volume {
         }
 
         if run < needed {
-            let new_clus = self.alloc_cluster(dev)?;
+            let new_clus = self.alloc_cluster(dev, true)?;
             self.write_fat(dev, last_clus, new_clus)?;
             let base = self.cluster_lba(new_clus);
             for i in 0..needed {
@@ -935,6 +940,7 @@ impl Fat32Volume {
             data.len() as u32,
         );
         dev.write_block(sfn_lba, &sec)?;
+        self.sync_fsinfo(dev);
 
         Ok(())
     }
@@ -946,7 +952,7 @@ impl Fat32Volume {
         parent_cluster: u32,
         fat_name: &[u8; 11],
     ) -> Result<u32, FsError> {
-        let new_clus = self.alloc_cluster(dev)?;
+        let new_clus = self.alloc_cluster(dev, true)?;
 
         // 1) Inicializar entradas estándar '.' y '..' (en FAT32 '..' -> 0 si el padre es root)
         let mut dir_sec = [0u8; 512];
@@ -985,7 +991,7 @@ impl Fat32Volume {
         let (lba, off) = match slot {
             Some(s) => s,
             None => {
-                let ext = self.alloc_cluster(dev)?;
+                let ext = self.alloc_cluster(dev, true)?;
                 self.write_fat(dev, last_clus, ext)?;
                 (self.cluster_lba(ext), 0)
             }
@@ -994,6 +1000,7 @@ impl Fat32Volume {
         dev.read_block(lba, &mut sec)?;
         write_dir_entry(&mut sec[off..off + 32], fat_name, 0x10, new_clus, 0);
         dev.write_block(lba, &sec)?;
+        self.sync_fsinfo(dev);
 
         Ok(new_clus)
     }
@@ -1069,7 +1076,7 @@ impl Fat32Volume {
         }
 
         if run < needed {
-            let new_clus = self.alloc_cluster(dev)?;
+            let new_clus = self.alloc_cluster(dev, true)?;
             self.write_fat(dev, last_clus, new_clus)?;
             let base = self.cluster_lba(new_clus);
             for i in 0..needed {
@@ -1161,6 +1168,8 @@ pub struct Fat32FileReader {
     pos: u32,
     size: u32,
     in_cluster_off: u32,
+    cache_lba: u32,
+    cache_buf: [u8; 512],
 }
 
 impl Fat32FileReader {
@@ -1170,6 +1179,8 @@ impl Fat32FileReader {
             pos: 0,
             size: entry.size,
             in_cluster_off: 0,
+            cache_lba: u32::MAX,
+            cache_buf: [0u8; 512],
         }
     }
 
@@ -1202,7 +1213,6 @@ impl Fat32FileReader {
 
         let cluster_bytes = vol.spc * 512;
         let mut done = 0usize;
-        let mut sec = [0u8; 512];
 
         while done < to_read && self.cur_cluster >= 2 && self.cur_cluster < FAT_EOC_MIN {
             if self.in_cluster_off >= cluster_bytes {
@@ -1225,9 +1235,13 @@ impl Fat32FileReader {
                 self.pos += bytes as u32;
                 self.in_cluster_off += bytes as u32;
             } else {
-                dev.read_block(base + sec_idx, &mut sec)?;
+                let lba = base + sec_idx;
+                if self.cache_lba != lba {
+                    dev.read_block(lba, &mut self.cache_buf)?;
+                    self.cache_lba = lba;
+                }
                 let take = rem_file.min(512 - sec_off);
-                out[done..done + take].copy_from_slice(&sec[sec_off..sec_off + take]);
+                out[done..done + take].copy_from_slice(&self.cache_buf[sec_off..sec_off + take]);
                 done += take;
                 self.pos += take as u32;
                 self.in_cluster_off += take as u32;
@@ -1313,7 +1327,7 @@ impl Fat32FileWriter {
 
         while offset < data.len() {
             if self.first_cluster == 0 {
-                let first = vol.alloc_cluster(dev)?;
+                let first = vol.alloc_cluster(dev, false)?;
                 let (lba, off) = vol.insert_file_entry(
                     dev,
                     self.dir_cluster,
@@ -1328,7 +1342,7 @@ impl Fat32FileWriter {
                 self.part_lba = lba;
                 self.part_off = off;
             } else if self.in_cluster_off >= cluster_bytes {
-                let next = vol.alloc_cluster(dev)?;
+                let next = vol.alloc_cluster(dev, false)?;
                 vol.write_fat(dev, self.last_cluster, next)?;
                 self.last_cluster = next;
                 self.in_cluster_off = 0;
@@ -1394,6 +1408,7 @@ impl Fat32FileWriter {
             sec[self.part_off as usize] = 0xE5;
             dev.write_block(self.part_lba, &sec)?;
         }
+        vol.sync_fsinfo(dev);
         Ok(())
     }
 

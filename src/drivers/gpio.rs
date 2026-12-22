@@ -1,5 +1,5 @@
-pub mod button;
 pub mod rgb_led;
+pub mod user_gpio;
 
-pub use button::{PowerButton, init_power_button, take_power_button};
 pub use rgb_led::RgbLed;
+pub use user_gpio::register_abi_device;

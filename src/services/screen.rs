@@ -1,6 +1,7 @@
+use crate::gfx::{PANEL_H_I32, PANEL_W_I32};
 use crate::kernel::{
-    DashboardCommand, DisplayCommand, DisplayEvent, Event, EventBus, ExpanderCommand, Slice, TerminalCommand,
-    TouchCommand,
+    DashboardCommand, DisplayCommand, DisplayEvent, Event, EventBus, EventMask, ExpanderCommand,
+    Slice, TerminalCommand, TouchCommand,
 };
 use crate::platform::{console, system};
 
@@ -18,10 +19,10 @@ const CORNER_RADIUS_SQ: i32 = CORNER_RADIUS * CORNER_RADIUS;
 /// Devuelve el índice de esquina (0..=3) si el toque cae dentro de su circunferencia de margen.
 fn hit_corner(x: u16, y: u16) -> Option<u8> {
     const CORNERS: [(i32, i32); 4] = [
-        (0, 0),       // 0: Sup-Izq
-        (799, 0),     // 1: Sup-Der
-        (0, 1279),    // 2: Inf-Izq
-        (799, 1279),  // 3: Inf-Der
+        (0, 0),                           // 0: Sup-Izq
+        (PANEL_W_I32 - 1, 0),             // 1: Sup-Der
+        (0, PANEL_H_I32 - 1),             // 2: Inf-Izq
+        (PANEL_W_I32 - 1, PANEL_H_I32 - 1), // 3: Inf-Der
     ];
     let (px, py) = (i32::from(x), i32::from(y));
     for (idx, &(cx, cy)) in CORNERS.iter().enumerate() {
@@ -92,10 +93,21 @@ impl Slice for ScreenManager {
         "screen"
     }
 
+    fn interests(&self) -> EventMask {
+        EventMask::POWER_BUTTON
+            .union(EventMask::TOUCH_FRAME)
+            .union(EventMask::DISPLAY_EVENT)
+            .union(EventMask::DASHBOARD)
+    }
+
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::PowerButtonPressed => self.on_power_button(bus),
             &Event::TouchFrame(frame) if self.state == ScreenState::Awake => {
+                if crate::kernel::runtime::display::is_app_active() {
+                    self.gesture_latched = false;
+                    return;
+                }
                 if frame.count == 0 {
                     self.gesture_latched = false;
                     return;

@@ -1,8 +1,8 @@
-use esp_hal::peripherals::{GPIO, HP_SYS_CLKRST, IO_MUX, PMU};
+use esp_hal::peripherals::{GPIO, HP_SYS_CLKRST, IO_MUX};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::kernel::arbiter::{self, Access, ArbiterError, Owner, ResourceId};
-use crate::platform::{console, system};
+use crate::platform::{boot, cache, console, gpio_irq, mmio, system};
 
 const SDHOST_BASE: usize = 0x5008_3000;
 const LP_AON_CLKRST_SDMMC_RST: usize = 0x5011_104C; // bit 28 = rst_en_sdmmc
@@ -47,7 +47,6 @@ const BMOD_SWR: u32 = 1 << 0;
 const BMOD_FB: u32 = 1 << 1;
 const BMOD_DE: u32 = 1 << 7;
 
-const CACHE_MAP_DATA: u32 = (1 << 4) | (1 << 5); // L1 DCache + L2 Cache (sin tocar ICache)
 
 // Flags de REG_CMD
 pub const CMD_RESP_EXPECT: u32 = 1 << 6;
@@ -81,33 +80,38 @@ const CMD_ERR_MASK: u32 = INT_RE | INT_RCRC | INT_RTO | INT_HLE;
 const DATA_ERR_MASK: u32 =
     INT_RE | INT_RCRC | INT_DCRC | INT_RTO | INT_DRTO | INT_HTO | INT_FRUN | INT_HLE | INT_SBE | INT_EBE;
 
-unsafe extern "C" {
-    fn Cache_WriteBack_Addr(map: u32, addr: u32, size: u32) -> i32;
-    fn Cache_Invalidate_Addr(map: u32, addr: u32, size: u32) -> i32;
-}
+/// Máximo de sectores por transferencia IDMAC encadenada (64 sectores = 32 KiB = 8 descriptores).
+pub const MAX_DMA_SECTORS: usize = 64;
+const DMA_DESC_COUNT: usize = 8;
+const DMA_DESC_MAX_BYTES: usize = 4096;
+const DMA_BUF_BYTES: usize = DMA_DESC_COUNT * DMA_DESC_MAX_BYTES; // 32 KiB
 
 /// Descriptor IDMAC Synopsys DW-MSHC (16 B útiles + padding a 64 B = 1 línea de caché exclusiva).
 #[repr(C, align(64))]
+#[derive(Clone, Copy)]
 struct DmaDesc {
     des0: u32, // OWN(31) | CH(4) | FS(3) | LD(2) | DIC(1)
     des1: u32, // BS1 = bits [12:0] (bytes)
     des2: u32, // Puntero físico al buffer de datos
-    des3: u32, // Puntero al siguiente descriptor (0)
+    des3: u32, // Puntero al siguiente descriptor (0 en LD)
     _pad: [u32; 12],
 }
 
-/// Buffer DMA estático en L2MEM alineado a 64 B (4 KiB = 8 sectores = 1 descriptor IDMAC).
-#[repr(C, align(64))]
-struct DmaBuf([u8; 4096]);
-
-static mut DMA_DESC: DmaDesc = DmaDesc {
+const EMPTY_DMA_DESC: DmaDesc = DmaDesc {
     des0: 0,
     des1: 0,
     des2: 0,
     des3: 0,
     _pad: [0; 12],
 };
-static mut DMA_BUF: DmaBuf = DmaBuf([0; 4096]);
+
+/// Buffer DMA estático en L2MEM alineado a 64 B (32 KiB = 64 sectores = 8 descriptores IDMAC).
+#[repr(C, align(64))]
+struct DmaBuf([u8; DMA_BUF_BYTES]);
+
+static mut DMA_DESCS: [DmaDesc; DMA_DESC_COUNT] = [EMPTY_DMA_DESC; DMA_DESC_COUNT];
+static mut DMA_BUF: DmaBuf = DmaBuf([0; DMA_BUF_BYTES]);
+static IDMAC_DIRTY: AtomicBool = AtomicBool::new(true);
 
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
@@ -125,32 +129,48 @@ pub enum SdHostError {
     InvalidLen,
 }
 
-fn acquire_bus(slot: u8) -> Result<arbiter::ResourceLease, SdHostError> {
+struct BusGuard {
+    _lease: arbiter::ResourceLease,
+    slot1: bool,
+}
+
+impl Drop for BusGuard {
+    fn drop(&mut self) {
+        if self.slot1 {
+            gpio_irq::resume_sdio_d1_irq();
+        }
+    }
+}
+
+fn acquire_bus(slot: u8) -> Result<BusGuard, SdHostError> {
     let (owner, access) = if slot == 0 {
         (Owner::Core0Sd, Access::BusSlot0)
     } else {
         (Owner::Core0C6, Access::BusSlot1)
     };
-    arbiter::acquire_spin(ResourceId::SdHostBus, owner, access, 500).map_err(SdHostError::BusBusy)
+    let lease = arbiter::acquire_spin(ResourceId::SdHostBus, owner, access, 500)
+        .map_err(SdHostError::BusBusy)?;
+    let slot1 = slot == 1;
+    if slot1 {
+        gpio_irq::pause_sdio_d1_irq();
+    }
+    Ok(BusGuard { _lease: lease, slot1 })
 }
 
 static HOST_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-#[inline]
-unsafe fn mmio_read(addr: usize) -> u32 {
-    unsafe { (addr as *const u32).read_volatile() }
-}
+use mmio::{delay_us, read as mmio_read, write as mmio_write};
 
-#[inline]
-unsafe fn mmio_write(addr: usize, val: u32) {
-    unsafe { (addr as *mut u32).write_volatile(val) }
-}
-
-fn delay_us(us: u64) {
-    let t0 = system::uptime_us();
-    while system::uptime_us().saturating_sub(t0) < us {
-        core::hint::spin_loop();
+/// Habilita la interrupción SDIO in-band de Slot 1 vía `GPIO8` (`DAT1`, nivel bajo).
+pub fn enable_sdio_slot1_irq() {
+    if HOST_INITIALIZED.load(Ordering::Acquire) {
+        gpio_irq::enable_sdio_d1_irq();
     }
+}
+
+/// Deshabilita y limpia la interrupción SDIO de Slot 1 (ej. antes de resetear el C6).
+pub fn disable_sdio_slot1_irq() {
+    gpio_irq::disable_sdio_d1_irq();
 }
 
 /// Deja GPIO39..44 como entradas sin pull-up antes de cortar energía a la tarjeta
@@ -316,11 +336,7 @@ pub fn configure_slot1_pins(
 
 fn enable_clocks_and_reset() {
     // Asegurar PLLs e ICG globales activos (bug esp-hal v1.3, igual que display.rs)
-    PMU::regs().imm_hp_ck_power().write(|w| unsafe {
-        w.tie_high_xpd_pll().bits(0xF);
-        w.tie_high_xpd_pll_i2c().bits(0xF);
-        w.tie_high_global_pll_icg().bits(0xF)
-    });
+    boot::ensure_hp_plls_on();
 
     let clkrst = HP_SYS_CLKRST::regs();
 
@@ -490,6 +506,7 @@ fn ensure_host_init_unlocked() -> Result<(), SdHostError> {
         mmio_write(REG_CARDTHRCTL, (512 << 16) | 1);
     }
 
+    IDMAC_DIRTY.store(true, Ordering::Release);
     HOST_INITIALIZED.store(true, Ordering::Release);
     Ok(())
 }
@@ -568,52 +585,85 @@ fn dma_transfer(
     byte_count: usize,
     is_write: bool,
     auto_stop: bool,
+    repeat_first_4k: bool,
 ) -> Result<u32, SdHostError> {
+    if byte_count == 0 || byte_count > DMA_BUF_BYTES {
+        return Err(SdHostError::InvalidLen);
+    }
     wait_not_busy(500)?;
-    let desc_ptr = &raw mut DMA_DESC;
-    let buf_ptr = &raw mut DMA_BUF;
-    let desc_addr = desc_ptr as u32;
-    let buf_addr = buf_ptr as u32;
-    let cache_len = ((byte_count + 63) & !63) as u32;
+    let desc_base = (&raw mut DMA_DESCS) as *mut DmaDesc;
+    let buf_addr = (&raw mut DMA_BUF) as u32;
+    let n_descs = (byte_count + DMA_DESC_MAX_BYTES - 1) / DMA_DESC_MAX_BYTES;
+    let cache_bytes = if repeat_first_4k {
+        byte_count.min(DMA_DESC_MAX_BYTES)
+    } else {
+        byte_count
+    };
+    let cache_len = (cache_bytes + 63) & !63;
 
     unsafe {
-        // 1) Reset FIFO + DMA y software reset del IDMAC
-        mmio_write(REG_CTRL, CTRL_FIFO_RESET | CTRL_DMA_RESET);
-        wait_ctrl_reset_clear(CTRL_FIFO_RESET | CTRL_DMA_RESET)?;
-        mmio_write(REG_BMOD, BMOD_SWR);
-        let t_swr = system::uptime_ms();
-        while (mmio_read(REG_BMOD) & BMOD_SWR) != 0 {
-            if system::uptime_ms().saturating_sub(t_swr) > 50 {
-                return Err(SdHostError::ResetTimeout);
+        // 1) Reset completo FIFO + IDMAC solo tras boot o error previo; en operación sana
+        //    basta CTRL_DMA_RESET para re-enganchar DSCADDR a DBADDR sin vaciar FIFO ni BMOD_SWR.
+        if IDMAC_DIRTY.load(Ordering::Acquire) {
+            mmio_write(REG_CTRL, CTRL_FIFO_RESET | CTRL_DMA_RESET);
+            wait_ctrl_reset_clear(CTRL_FIFO_RESET | CTRL_DMA_RESET)?;
+            mmio_write(REG_BMOD, BMOD_SWR);
+            let t_swr = system::uptime_ms();
+            while (mmio_read(REG_BMOD) & BMOD_SWR) != 0 {
+                if system::uptime_ms().saturating_sub(t_swr) > 50 {
+                    return Err(SdHostError::ResetTimeout);
+                }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
+            mmio_write(REG_CTRL, CTRL_DMA_ENABLE | CTRL_USE_IDMAC);
+            mmio_write(REG_BMOD, BMOD_FB | BMOD_DE);
+            mmio_write(REG_IDINTEN, 0x0337);
+            IDMAC_DIRTY.store(false, Ordering::Release);
+        } else {
+            mmio_write(REG_CTRL, CTRL_DMA_ENABLE | CTRL_USE_IDMAC | CTRL_DMA_RESET);
+            wait_ctrl_reset_clear(CTRL_DMA_RESET)?;
         }
 
-        // 2) Habilitar IDMAC (Fixed Burst + Enable)
-        mmio_write(REG_CTRL, CTRL_DMA_ENABLE | CTRL_USE_IDMAC);
-        mmio_write(REG_BMOD, BMOD_FB | BMOD_DE);
         mmio_write(REG_IDSTS, 0xFFFF_FFFF);
-        mmio_write(REG_IDINTEN, 0x0337);
         mmio_write(REG_RINTSTS, 0xFFFF_FFFF);
 
-        // 3) Sincronizar caché L1 del buffer de datos (doble write-back en P4)
-        Cache_WriteBack_Addr(CACHE_MAP_DATA, buf_addr, cache_len);
-        Cache_WriteBack_Addr(CACHE_MAP_DATA, buf_addr, cache_len);
+        // 2) Sincronizar caché L1/L2 del buffer de datos (doble pasada en P4 v1.3)
+        cache::writeback(buf_addr as usize, cache_len);
         if !is_write {
-            Cache_Invalidate_Addr(CACHE_MAP_DATA, buf_addr, cache_len);
+            cache::invalidate(buf_addr as usize, cache_len);
         }
 
-        // 4) Descriptor único (OWN | CH | FS | LD), BS1 <= 4096 B
-        (*desc_ptr).des0 = (1 << 31) | (1 << 4) | (1 << 3) | (1 << 2);
-        (*desc_ptr).des1 = byte_count as u32;
-        (*desc_ptr).des2 = buf_addr;
-        (*desc_ptr).des3 = 0;
-        Cache_WriteBack_Addr(CACHE_MAP_DATA, desc_addr, 64);
-        Cache_WriteBack_Addr(CACHE_MAP_DATA, desc_addr, 64);
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        // 3) Cadena de 1..=8 descriptores IDMAC (4 KiB c/u -> hasta 32 KiB por CMD18/CMD25).
+        //    DIC(1) en descriptores intermedios para que RI/TI dispare solo en LD.
+        for i in 0..n_descs {
+            let chunk = (byte_count - i * DMA_DESC_MAX_BYTES).min(DMA_DESC_MAX_BYTES);
+            let mut des0 = (1u32 << 31) | (1u32 << 4); // OWN | CH
+            if i == 0 {
+                des0 |= 1 << 3; // FS
+            }
+            if i + 1 == n_descs {
+                des0 |= 1 << 2; // LD (DIC=0 -> dispara RI/TI al completar toda la cadena)
+            } else {
+                des0 |= 1 << 1; // DIC
+            }
+            let d = desc_base.add(i);
+            (*d).des0 = des0;
+            (*d).des1 = chunk as u32;
+            (*d).des2 = if repeat_first_4k {
+                buf_addr
+            } else {
+                buf_addr + (i * DMA_DESC_MAX_BYTES) as u32
+            };
+            (*d).des3 = if i + 1 < n_descs {
+                desc_base.add(i + 1) as u32
+            } else {
+                0
+            };
+        }
+        cache::writeback(desc_base as usize, n_descs * core::mem::size_of::<DmaDesc>());
 
-        // 5) Configurar bloque, dirección del descriptor y lanzar comando
-        mmio_write(REG_DBADDR, desc_addr);
+        // 4) Configurar bloque, dirección de la cadena de descriptores y lanzar comando
+        mmio_write(REG_DBADDR, desc_base as u32);
         mmio_write(
             REG_CARDTHRCTL,
             if is_write { 0 } else { (blk_size << 16) | 1 },
@@ -639,7 +689,7 @@ fn dma_transfer(
         mmio_write(REG_CMD, cmd);
         mmio_write(REG_PLDMND, 1);
 
-        // 6) Esperar DTO (+ ACD si hay auto-stop CMD12) + RI/TI del IDMAC
+        // 5) Esperar DTO (+ ACD si hay auto-stop CMD12) + RI/TI del IDMAC
         let done_dma_bit = if is_write { 1u32 << 0 } else { 1u32 << 1 };
         let t0 = system::uptime_ms();
         loop {
@@ -650,6 +700,7 @@ fn dma_transfer(
                 mmio_write(REG_IDSTS, idsts);
                 mmio_write(REG_CTRL, 0);
                 mmio_write(REG_BMOD, 0);
+                IDMAC_DIRTY.store(true, Ordering::Release);
                 return Err(SdHostError::DataError { cmd: cmd_idx, rint });
             }
             if (idsts & ((1 << 2) | (1 << 4))) != 0 {
@@ -657,6 +708,7 @@ fn dma_transfer(
                 mmio_write(REG_IDSTS, idsts);
                 mmio_write(REG_CTRL, 0);
                 mmio_write(REG_BMOD, 0);
+                IDMAC_DIRTY.store(true, Ordering::Release);
                 return Err(SdHostError::DmaError { cmd: cmd_idx, idsts, rint });
             }
             let acd_ok = !auto_stop || (rint & INT_ACD) != 0;
@@ -669,6 +721,7 @@ fn dma_transfer(
                 let status = mmio_read(REG_STATUS);
                 mmio_write(REG_CTRL, 0);
                 mmio_write(REG_BMOD, 0);
+                IDMAC_DIRTY.store(true, Ordering::Release);
                 return Err(SdHostError::DataTimeout {
                     cmd: cmd_idx,
                     rint,
@@ -679,14 +732,11 @@ fn dma_transfer(
         }
 
         let resp0 = mmio_read(REG_RESP0);
-        mmio_write(REG_CTRL, 0);
-        mmio_write(REG_BMOD, 0);
 
         if is_write {
             wait_not_busy(1000)?;
         } else {
-            Cache_Invalidate_Addr(CACHE_MAP_DATA, buf_addr, cache_len);
-            Cache_Invalidate_Addr(CACHE_MAP_DATA, buf_addr, cache_len);
+            cache::invalidate(buf_addr as usize, cache_len);
         }
         Ok(resp0)
     }
@@ -697,7 +747,7 @@ pub fn read_bytes_dma(slot: u8, cmd_idx: u8, arg: u32, out: &mut [u8]) -> Result
     let _bus = acquire_bus(slot)?;
     let len = out.len();
     let buf_ptr = (&raw mut DMA_BUF) as *mut u8;
-    let resp0 = dma_transfer(slot, cmd_idx, arg, len as u32, len, false, false)?;
+    let resp0 = dma_transfer(slot, cmd_idx, arg, len as u32, len, false, false, false)?;
     unsafe {
         core::ptr::copy_nonoverlapping(buf_ptr, out.as_mut_ptr(), len);
     }
@@ -711,31 +761,32 @@ pub fn write_block_dma(slot: u8, cmd_idx: u8, arg: u32, buf: &[u8; 512]) -> Resu
     unsafe {
         core::ptr::copy_nonoverlapping(buf.as_ptr(), buf_ptr, 512);
     }
-    dma_transfer(slot, cmd_idx, arg, 512, 512, true, false)
+    dma_transfer(slot, cmd_idx, arg, 512, 512, true, false, false)
 }
 
-/// Escribe `sectors` sectores en cero (1..=8) usando CMD24 o CMD25 + AUTO_STOP por IDMAC.
+/// Escribe `sectors` sectores en cero (1..=64) usando CMD24 o CMD25 + AUTO_STOP por IDMAC encadenado.
 pub fn write_zero_blocks_dma(slot: u8, addr: u32, sectors: usize) -> Result<u32, SdHostError> {
     let _bus = acquire_bus(slot)?;
-    let n = sectors.clamp(1, 8);
+    let n = sectors.clamp(1, MAX_DMA_SECTORS);
     let byte_count = n * 512;
+    let zero_len = byte_count.min(DMA_DESC_MAX_BYTES);
     let buf_ptr = (&raw mut DMA_BUF) as *mut u8;
     unsafe {
-        core::ptr::write_bytes(buf_ptr, 0, byte_count);
+        core::ptr::write_bytes(buf_ptr, 0, zero_len);
     }
     let (cmd_idx, auto_stop) = if n > 1 { (25, true) } else { (24, false) };
-    dma_transfer(slot, cmd_idx, addr, 512, byte_count, true, auto_stop)
+    dma_transfer(slot, cmd_idx, addr, 512, byte_count, true, auto_stop, true)
 }
 
-/// Lee 1..=8 sectores contiguos (512..=4096 B, múltiplo de 512) usando CMD17 o CMD18 + AUTO_STOP.
+/// Lee 1..=64 sectores contiguos (512..=32768 B, múltiplo de 512) usando CMD17 o CMD18 + AUTO_STOP.
 pub fn read_blocks_dma(slot: u8, addr: u32, out: &mut [u8]) -> Result<u32, SdHostError> {
     let len = out.len();
-    if len == 0 || len > 4096 || (len % 512) != 0 {
+    if len == 0 || len > DMA_BUF_BYTES || (len % 512) != 0 {
         return Err(SdHostError::InvalidLen);
     }
     let _bus = acquire_bus(slot)?;
     let (cmd_idx, auto_stop) = if len > 512 { (18, true) } else { (17, false) };
-    let resp0 = dma_transfer(slot, cmd_idx, addr, 512, len, false, auto_stop)?;
+    let resp0 = dma_transfer(slot, cmd_idx, addr, 512, len, false, auto_stop, false)?;
     let buf_ptr = (&raw mut DMA_BUF) as *const u8;
     unsafe {
         core::ptr::copy_nonoverlapping(buf_ptr, out.as_mut_ptr(), len);
@@ -743,10 +794,10 @@ pub fn read_blocks_dma(slot: u8, addr: u32, out: &mut [u8]) -> Result<u32, SdHos
     Ok(resp0)
 }
 
-/// Escribe 1..=8 sectores contiguos (512..=4096 B, múltiplo de 512) usando CMD24 o CMD25 + AUTO_STOP.
+/// Escribe 1..=64 sectores contiguos (512..=32768 B, múltiplo de 512) usando CMD24 o CMD25 + AUTO_STOP.
 pub fn write_blocks_dma(slot: u8, addr: u32, data: &[u8]) -> Result<u32, SdHostError> {
     let len = data.len();
-    if len == 0 || len > 4096 || (len % 512) != 0 {
+    if len == 0 || len > DMA_BUF_BYTES || (len % 512) != 0 {
         return Err(SdHostError::InvalidLen);
     }
     let _bus = acquire_bus(slot)?;
@@ -755,7 +806,7 @@ pub fn write_blocks_dma(slot: u8, addr: u32, data: &[u8]) -> Result<u32, SdHostE
         core::ptr::copy_nonoverlapping(data.as_ptr(), buf_ptr, len);
     }
     let (cmd_idx, auto_stop) = if len > 512 { (25, true) } else { (24, false) };
-    dma_transfer(slot, cmd_idx, addr, 512, len, true, auto_stop)
+    dma_transfer(slot, cmd_idx, addr, 512, len, true, auto_stop, false)
 }
 
 /// Comando SDIO CMD52 (IO_RW_DIRECT): lee o escribe 1 byte en función 0..=7.
@@ -835,7 +886,7 @@ pub fn sdio_rw_extended(
         }
     }
 
-    let resp0 = dma_transfer(slot, 53, arg, blk_size, xfer_len, write, false)?;
+    let resp0 = dma_transfer(slot, 53, arg, blk_size, xfer_len, write, false, false)?;
     let flags = ((resp0 >> 8) & 0xFF) as u8;
     if (flags & 0xCB) != 0 {
         return Err(SdHostError::SdioRespErr(flags));

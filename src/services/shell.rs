@@ -1,11 +1,8 @@
 pub mod commands;
-pub mod rx;
-
-pub use rx::{init, take_byte};
 
 use alloc::string::String;
 
-use crate::kernel::{Event, EventBus, Slice};
+use crate::kernel::{Event, EventBus, EventMask, Slice};
 use crate::platform::console;
 
 const MAX_LINE_LEN: usize = 224;
@@ -29,6 +26,10 @@ impl Slice for Shell {
         "shell"
     }
 
+    fn interests(&self) -> EventMask {
+        EventMask::BOOT_COMPLETE.union(EventMask::SERIAL_BYTE).union(EventMask::RUN_COMMAND)
+    }
+
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::BootComplete => {
@@ -38,6 +39,9 @@ impl Slice for Shell {
                 );
             }
             &Event::SerialByte(byte) => {
+                if crate::kernel::runtime::display::is_app_active() {
+                    return;
+                }
                 if byte == b'\n' && self.last_was_cr {
                     self.last_was_cr = false;
                     return;

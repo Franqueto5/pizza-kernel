@@ -1,6 +1,6 @@
 use esp_hal::gpio::{Level, Output, OutputConfig, OutputPin};
 
-use crate::kernel::{Event, EventBus, LedAction, LedColor, Slice};
+use crate::kernel::{Event, EventBus, EventMask, LedAction, LedColor, Slice};
 use crate::platform::console;
 
 /// Encapsula un pin active-low: `true` -> LOW (encendido), `false` -> HIGH (apagado).
@@ -58,6 +58,10 @@ impl RgbLed {
 impl Slice for RgbLed {
     fn name(&self) -> &'static str {
         "gpio"
+    }
+
+    fn interests(&self) -> EventMask {
+        EventMask::BOOT_COMPLETE.union(EventMask::LED)
     }
 
     fn on_event(&mut self, event: &Event, _bus: &mut EventBus) {

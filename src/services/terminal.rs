@@ -1,24 +1,19 @@
 use crate::gfx::{
-    Orientation, Rect,
+    Orientation, PANEL_H_I32, PANEL_W_I32, Rect,
     terminal::{self, KeyAction},
 };
 use crate::kernel::{
-    CommandLine, DashboardCommand, DisplayCommand, Event, EventBus, KbdState, Slice, TerminalCommand,
+    CommandLine, CompositorCommand, DashboardCommand, DisplayCommand, DisplayEvent, Event,
+    EventBus, EventMask, KbdState, Slice, TerminalCommand, TouchCommand,
 };
 use crate::platform::console;
-
-const PANEL_W: i32 = 800;
-const PANEL_H: i32 = 1280;
 
 pub struct Terminal {
     active: bool,
     orientation: Orientation,
     input: CommandLine,
-    last_seq: u32,
     fingers_down: u8,
     wait_release: bool,
-    dashboard_running: bool,
-    resume_dashboard: bool,
     kbd: KbdState,
 }
 
@@ -28,17 +23,13 @@ impl Terminal {
             active: false,
             orientation: Orientation::Portrait0,
             input: CommandLine::empty(),
-            last_seq: 0,
             fingers_down: 0,
             wait_release: false,
-            dashboard_running: false,
-            resume_dashboard: false,
             kbd: KbdState::default(),
         }
     }
 
-    fn redraw(&mut self, bus: &mut EventBus) {
-        self.last_seq = console::log_seq();
+    fn redraw(&self, bus: &mut EventBus) {
         bus.emit(Event::Display(DisplayCommand::Terminal(self.input, self.kbd)));
     }
 
@@ -48,25 +39,18 @@ impl Terminal {
         }
         self.active = true;
         self.wait_release = self.fingers_down > 0;
-        self.resume_dashboard = self.dashboard_running;
-        if self.dashboard_running {
-            bus.emit(Event::Dashboard(DashboardCommand::Off));
-        }
         console::info!("term", "Consola tactil abierta");
+        bus.emit(Event::Touch(TouchCommand::EnsureInit));
         self.redraw(bus);
     }
 
-    fn close(&mut self, bus: &mut EventBus) {
+    fn close(&mut self, silent: bool) {
         if !self.active {
             return;
         }
         self.active = false;
-        console::info!("term", "Consola tactil cerrada");
-        if self.resume_dashboard {
-            self.resume_dashboard = false;
-            bus.emit(Event::Dashboard(DashboardCommand::On));
-        } else {
-            bus.emit(Event::Display(DisplayCommand::Demo));
+        if !silent {
+            console::info!("term", "Consola tactil cerrada");
         }
     }
 
@@ -104,17 +88,10 @@ impl Terminal {
                 self.redraw(bus);
             }
             KeyAction::Rotate => {
-                let next = match self.orientation {
-                    Orientation::Portrait0 => Orientation::Landscape90,
-                    Orientation::Landscape90 => Orientation::Portrait180,
-                    Orientation::Portrait180 => Orientation::Landscape270,
-                    Orientation::Landscape270 => Orientation::Portrait0,
-                };
-                bus.emit(Event::Display(DisplayCommand::SetOrientation(next)));
+                bus.emit(Event::Compositor(CompositorCommand::RotateNext));
             }
             KeyAction::OpenDashboard => {
                 self.active = false;
-                self.resume_dashboard = false;
                 bus.emit(Event::Dashboard(DashboardCommand::On));
             }
             KeyAction::QuickCmd(cmd) => {
@@ -129,53 +106,33 @@ impl Slice for Terminal {
         "terminal"
     }
 
+    fn interests(&self) -> EventMask {
+        EventMask::TERMINAL
+            .union(EventMask::DISPLAY_EVENT)
+            .union(EventMask::CONSOLE_LOG)
+            .union(EventMask::TOUCH_FRAME)
+    }
+
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             &Event::Terminal(cmd) => match cmd {
                 TerminalCommand::Open => self.open(bus),
-                TerminalCommand::Close => self.close(bus),
+                TerminalCommand::Close => self.close(false),
+                TerminalCommand::CloseSilent => self.close(true),
                 TerminalCommand::Toggle => {
                     if self.active {
-                        self.close(bus);
+                        self.close(false);
                     } else {
                         self.open(bus);
                     }
                 }
             },
-            &Event::Dashboard(cmd) => match cmd {
-                DashboardCommand::On => {
-                    self.dashboard_running = true;
-                    if self.active {
-                        self.active = false;
-                        self.resume_dashboard = false;
-                    }
-                }
-                DashboardCommand::Off => self.dashboard_running = false,
-                DashboardCommand::Toggle => {
-                    self.dashboard_running = !self.dashboard_running;
-                    if self.dashboard_running && self.active {
-                        self.active = false;
-                        self.resume_dashboard = false;
-                    }
-                }
-            },
-            &Event::Display(cmd) => match cmd {
-                DisplayCommand::SetOrientation(orient) => self.orientation = orient,
-                DisplayCommand::Demo
-                | DisplayCommand::Bars
-                | DisplayCommand::Fill(_)
-                | DisplayCommand::ShowImage { .. }
-                    if self.active =>
-                {
-                    self.active = false;
-                    self.resume_dashboard = false;
-                }
-                _ => {}
-            },
-            Event::FastTick if self.active => {
-                if console::log_seq() != self.last_seq {
-                    self.redraw(bus);
-                }
+            &Event::DisplayEvent(DisplayEvent::OrientationChanged(orient)) => {
+                self.orientation = orient;
+            }
+            // Refresco dirigido por evento en vez de polling de `log_seq()` en `FastTick` (`C3-P03`)
+            Event::ConsoleLogUpdated if self.active => {
+                self.redraw(bus);
             }
             &Event::TouchFrame(frame) => {
                 self.fingers_down = frame.count;
@@ -196,8 +153,8 @@ impl Slice for Terminal {
                 self.wait_release = true;
 
                 let p = frame.points[0];
-                let (lw, lh) = self.orientation.logical_size(PANEL_W, PANEL_H);
-                let (lx, ly) = self.orientation.map_touch(p.x, p.y, PANEL_W, PANEL_H);
+                let (lw, lh) = self.orientation.logical_size(PANEL_W_I32, PANEL_H_I32);
+                let (lx, ly) = self.orientation.map_touch(p.x, p.y, PANEL_W_I32, PANEL_H_I32);
                 let root = Rect::new(0, 0, lw, lh);
                 if let Some(action) = terminal::hit_test(root, lx, ly, self.kbd) {
                     self.handle_action(action, bus);

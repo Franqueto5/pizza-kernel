@@ -1,9 +1,32 @@
 pub mod fat32;
+pub mod fd;
 pub mod vfs;
 pub mod video_stream;
 
-use crate::drivers::sd::SdError;
 pub use crate::kernel::FsDirKind as DirKind;
+
+/// Error genérico de dispositivo de bloques (independiente del bus físico SD/SPI/RAM).
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub enum BlockError {
+    NoMedia,
+    NotReady,
+    Timeout,
+    Unsupported,
+    InvalidParam,
+    IoError(u32),
+    PermissionDenied,
+}
+
+/// Interfaz genérica de dispositivo de bloques (512 B) para desacoplar FAT32 del bus físico.
+pub trait BlockDevice {
+    fn num_blocks(&self) -> u64;
+    fn read_block(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), BlockError>;
+    fn read_blocks(&mut self, lba: u32, buf: &mut [u8]) -> Result<(), BlockError>;
+    fn write_block(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), BlockError>;
+    fn write_blocks(&mut self, lba: u32, buf: &[u8]) -> Result<(), BlockError>;
+    fn write_zero_blocks(&mut self, lba: u32, count: u32) -> Result<(), BlockError>;
+}
 
 /// Permisos tipados por carpeta del kernel ("la carpeta define el tipo de archivo").
 pub const PERM_EXEC: u8 = 1 << 0;      // Ejecutar binarios (/bin)
@@ -16,7 +39,7 @@ pub const PERM_PLAY_AUD: u8 = 1 << 5;  // Reproducir audio (/aud)
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
 pub enum FsError {
-    Io(SdError),
+    Io(BlockError),
     NotMounted,
     InvalidFs,
     NotFound,
@@ -27,10 +50,13 @@ pub enum FsError {
     DuplicateStem,
     AmbiguousName,
     NoSpace,
+    InvalidFd,
+    TooManyOpenFiles,
+    Busy,
 }
 
-impl From<SdError> for FsError {
-    fn from(e: SdError) -> Self {
+impl From<BlockError> for FsError {
+    fn from(e: BlockError) -> Self {
         Self::Io(e)
     }
 }

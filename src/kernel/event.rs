@@ -1,4 +1,55 @@
-pub use crate::gfx::Orientation;
+use alloc::boxed::Box;
+
+pub use crate::platform::smp::{Core1Job, Core1Result};
+
+/// Rotación lógica en sentido horario respecto al panel físico (800x1280).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Orientation {
+    Portrait0,
+    Landscape90,
+    Portrait180,
+    Landscape270,
+}
+
+#[allow(dead_code)]
+impl Orientation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Portrait0 => "0 deg Portrait",
+            Self::Landscape90 => "90 deg Landscape",
+            Self::Portrait180 => "180 deg Portrait",
+            Self::Landscape270 => "270 deg Landscape",
+        }
+    }
+
+    pub const fn next_cw(self) -> Self {
+        match self {
+            Self::Portrait0 => Self::Landscape90,
+            Self::Landscape90 => Self::Portrait180,
+            Self::Portrait180 => Self::Landscape270,
+            Self::Landscape270 => Self::Portrait0,
+        }
+    }
+
+    pub const fn logical_size(self, phys_w: i32, phys_h: i32) -> (i32, i32) {
+        match self {
+            Self::Portrait0 | Self::Portrait180 => (phys_w, phys_h),
+            Self::Landscape90 | Self::Landscape270 => (phys_h, phys_w),
+        }
+    }
+
+    /// Convierte coordenadas físicas del panel táctil `(px, py)` a coordenadas lógicas rotadas.
+    pub fn map_touch(self, px: u16, py: u16, phys_w: i32, phys_h: i32) -> (i32, i32) {
+        let px = (px as i32).clamp(0, phys_w - 1);
+        let py = (py as i32).clamp(0, phys_h - 1);
+        match self {
+            Self::Portrait0 => (px, py),
+            Self::Landscape90 => (py, phys_w - 1 - px),
+            Self::Portrait180 => (phys_w - 1 - px, phys_h - 1 - py),
+            Self::Landscape270 => (phys_h - 1 - py, px),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LedColor {
@@ -50,7 +101,6 @@ pub enum LedAction {
 #[derive(Clone, Copy)]
 pub enum I2cCommand {
     Scan(u8),
-    WhoAmI,
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +157,7 @@ pub enum PowerCommand {
 #[derive(Clone, Copy)]
 pub enum TouchCommand {
     Init,
+    EnsureInit,
     Read,
     ToggleLive,
     SetEnabled(bool),
@@ -162,10 +213,11 @@ pub enum FsCommand {
     Write { path: FsStr<96>, text: FsStr<48> },
     Rm(FsStr<96>),
     Open { kind: FsDirKind, target: FsStr<96> },
-    SavePsram { path: FsStr<96>, offset: u32, len: u32 },
     StreamBegin { path: FsStr<96> },
     StreamChunk { offset: u32, len: u32, is_final: bool },
     StreamAbort,
+    /// Despacho síncrono de una operación `FdTable` en `kernel::runtime::fs_sync`.
+    FdSync,
 }
 
 #[derive(Clone, Copy)]
@@ -186,26 +238,33 @@ pub enum C6Command {
 }
 
 #[derive(Clone, Copy)]
+pub struct WifiConnectRequest {
+    pub ssid: FsStr<32>,
+    pub pwd: FsStr<48>,
+}
+
 pub enum WifiCommand {
     Mac,
     Scan,
-    Connect { ssid: FsStr<32>, pwd: FsStr<48> },
+    Connect(Box<WifiConnectRequest>),
     Disconnect,
     Status,
 }
 
 #[derive(Clone, Copy)]
+pub struct WgetRequest {
+    pub host: FsStr<48>,
+    pub port: u16,
+    pub url_path: FsStr<128>,
+    pub dst_path: FsStr<96>,
+}
+
 pub enum NetCommand {
     Status,
     Dhcp,
     Ping([u8; 4]),
     Dns(FsStr<48>),
-    Wget {
-        host: FsStr<48>,
-        port: u16,
-        url_path: FsStr<128>,
-        dst_path: FsStr<96>,
-    },
+    Wget(Box<WgetRequest>),
     StreamAck { ok: bool },
 }
 
@@ -224,7 +283,6 @@ pub struct ImuData {
     pub gyro_mdps: [i32; 3],
     pub temp_dc: i16,
 }
-
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TouchPoint {
@@ -286,7 +344,23 @@ pub enum DashboardCommand {
     Toggle,
 }
 
+/// Comandos de alto nivel de composición de vistas y ciclo de vida UI (`services/compositor.rs`).
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub enum CompositorCommand {
+    ShowBars,
+    ShowFill(u16),
+    ShowDemo,
+    SetOrientation(Orientation),
+    RotateNext,
+    ShowImageRaw { raw_offset: u32, raw_len: u32 },
+    EnterApp,
+    ExitApp,
+}
+
+/// Comandos puros de hardware y renderizado hacia `drivers/display.rs` (`C2-M08`).
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub enum DisplayCommand {
     Init,
     InitBist,
@@ -298,13 +372,33 @@ pub enum DisplayCommand {
     ToggleVpg,
     DumpRegs,
     Terminal(CommandLine, KbdState),
-    ShowImage { raw_offset: u32, raw_len: u32 },
-    ShowVideoFrame { width: u16, height: u16, rgb_offset: u32 },
+    BlitImage {
+        width: u16,
+        height: u16,
+        rgb_offset: u32,
+        used_hw: bool,
+        is_rgb565: bool,
+    },
+    ShowVideoFrame {
+        width: u16,
+        height: u16,
+        rgb_offset: u32,
+        used_hw: bool,
+        is_rgb565: bool,
+    },
+    /// Publica el puntero actual del backbuffer RGB565 en `kernel::runtime::display`.
+    AppSyncSurface,
+    /// Presenta el backbuffer escrito por una app (`/bin`) y publica el siguiente backbuffer.
+    AppPresent {
+        dirty_offset: u32,
+        dirty_len: u32,
+    },
 }
 
 #[derive(Clone, Copy)]
 pub enum DisplayEvent {
     Ready,
+    OrientationChanged(Orientation),
 }
 
 #[derive(Clone, Copy)]
@@ -315,30 +409,7 @@ pub enum SmpCommand {
     Bg(u32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum Core1Job {
-    BackgroundWork = 1,
-    Custom = 2,
-}
 
-impl Core1Job {
-    #[allow(dead_code)]
-    pub const fn from_u32(v: u32) -> Option<Self> {
-        match v {
-            1 => Some(Self::BackgroundWork),
-            2 => Some(Self::Custom),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Core1Result {
-    pub job: Core1Job,
-    pub value: u32,
-    pub elapsed_us: u32,
-}
 
 #[derive(Clone, Copy)]
 pub struct CommandLine {
@@ -346,7 +417,7 @@ pub struct CommandLine {
     pub len: u8,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct KbdState {
     pub shift: bool,
     pub symbols: bool,
@@ -411,6 +482,7 @@ impl CommandLine {
 pub enum TerminalCommand {
     Open,
     Close,
+    CloseSilent,
     Toggle,
 }
 
@@ -439,8 +511,13 @@ pub enum AudioCommand {
 }
 
 #[derive(Clone, Copy)]
+pub struct VideoPlayRequest {
+    pub target: FsStr<96>,
+    pub looping: bool,
+}
+
 pub enum VideoCommand {
-    Play { target: FsStr<96>, looping: bool },
+    Play(Box<VideoPlayRequest>),
     Pause,
     Resume,
     TogglePause,
@@ -449,12 +526,12 @@ pub enum VideoCommand {
     Seek { seconds: i32, absolute: bool },
     Status,
 }
+
 pub enum Event {
     BootComplete,
     Tick(u32),
     MemoryReportRequested,
     SerialByte(u8),
-    ToggleHeartbeat,
     Led(LedAction),
     PowerButtonPressed,
     I2c(I2cCommand),
@@ -466,22 +543,135 @@ pub enum Event {
     Power(PowerCommand),
     Touch(TouchCommand),
     Display(DisplayCommand),
+    Compositor(CompositorCommand),
     Telemetry(Telemetry),
     Dashboard(DashboardCommand),
     DisplayEvent(DisplayEvent),
     FastTick,
     MediaTick,
+    TouchIrq,
     TouchFrame(TouchFrame),
     Terminal(TerminalCommand),
     RunCommand(CommandLine),
     Smp(SmpCommand),
     Core1Done(Core1Result),
     Sd(SdCommand),
-    Fs(FsCommand),
+    Fs(Box<FsCommand>),
     Arbiter(ArbiterCommand),
     C6(C6Command),
     Wifi(WifiCommand),
     Net(NetCommand),
     Audio(AudioCommand),
+    AudioDmaEof,
+    SdioIrq,
+    ConsoleLogUpdated,
     Video(VideoCommand),
+}
+
+// Garantizar en compilación que `Event` se mantenga compacto (<= 72 B) para el ring estático (C1-05)
+const _: () = assert!(core::mem::size_of::<Event>() <= 72);
+
+/// Máscara de bits para filtrar qué familias de eventos recibe cada `Slice` (`C1-06`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventMask(pub u64);
+
+#[allow(dead_code)]
+impl EventMask {
+    pub const NONE: Self = Self(0);
+    pub const ALL: Self = Self(u64::MAX);
+
+    pub const BOOT_COMPLETE: Self = Self(1 << 0);
+    pub const TICK: Self = Self(1 << 1);
+    pub const MEMORY_REPORT: Self = Self(1 << 2);
+    pub const SERIAL_BYTE: Self = Self(1 << 3);
+    pub const LED: Self = Self(1 << 4);
+    pub const POWER_BUTTON: Self = Self(1 << 5);
+    pub const I2C: Self = Self(1 << 6);
+    pub const EXPANDER: Self = Self(1 << 7);
+    pub const EXPANDER_EVENT: Self = Self(1 << 8);
+    pub const PSRAM: Self = Self(1 << 9);
+    pub const RTC: Self = Self(1 << 10);
+    pub const IMU: Self = Self(1 << 11);
+    pub const POWER: Self = Self(1 << 12);
+    pub const TOUCH: Self = Self(1 << 13);
+    pub const DISPLAY: Self = Self(1 << 14);
+    pub const TELEMETRY: Self = Self(1 << 15);
+    pub const DASHBOARD: Self = Self(1 << 16);
+    pub const DISPLAY_EVENT: Self = Self(1 << 17);
+    pub const FAST_TICK: Self = Self(1 << 18);
+    pub const MEDIA_TICK: Self = Self(1 << 19);
+    pub const TOUCH_FRAME: Self = Self(1 << 20);
+    pub const TERMINAL: Self = Self(1 << 21);
+    pub const RUN_COMMAND: Self = Self(1 << 22);
+    pub const SMP: Self = Self(1 << 23);
+    pub const CORE1_DONE: Self = Self(1 << 24);
+    pub const SD: Self = Self(1 << 25);
+    pub const FS: Self = Self(1 << 26);
+    pub const ARBITER: Self = Self(1 << 27);
+    pub const C6: Self = Self(1 << 28);
+    pub const WIFI: Self = Self(1 << 29);
+    pub const NET: Self = Self(1 << 30);
+    pub const AUDIO: Self = Self(1 << 31);
+    pub const VIDEO: Self = Self(1 << 32);
+    pub const TOUCH_IRQ: Self = Self(1 << 33);
+    pub const AUDIO_DMA_EOF: Self = Self(1 << 34);
+    pub const SDIO_IRQ: Self = Self(1 << 35);
+    pub const CONSOLE_LOG: Self = Self(1 << 36);
+    pub const COMPOSITOR: Self = Self(1 << 37);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+}
+
+impl Event {
+    #[inline]
+    pub const fn mask(&self) -> EventMask {
+        match self {
+            Event::BootComplete => EventMask::BOOT_COMPLETE,
+            Event::Tick(_) => EventMask::TICK,
+            Event::MemoryReportRequested => EventMask::MEMORY_REPORT,
+            Event::SerialByte(_) => EventMask::SERIAL_BYTE,
+            Event::Led(_) => EventMask::LED,
+            Event::PowerButtonPressed => EventMask::POWER_BUTTON,
+            Event::I2c(_) => EventMask::I2C,
+            Event::Expander(_) => EventMask::EXPANDER,
+            Event::ExpanderEvent(_) => EventMask::EXPANDER_EVENT,
+            Event::Psram(_) => EventMask::PSRAM,
+            Event::Rtc(_) => EventMask::RTC,
+            Event::Imu(_) => EventMask::IMU,
+            Event::Power(_) => EventMask::POWER,
+            Event::Touch(_) => EventMask::TOUCH,
+            Event::Display(_) => EventMask::DISPLAY,
+            Event::Compositor(_) => EventMask::COMPOSITOR,
+            Event::Telemetry(_) => EventMask::TELEMETRY,
+            Event::Dashboard(_) => EventMask::DASHBOARD,
+            Event::DisplayEvent(_) => EventMask::DISPLAY_EVENT,
+            Event::FastTick => EventMask::FAST_TICK,
+            Event::MediaTick => EventMask::MEDIA_TICK,
+            Event::TouchIrq => EventMask::TOUCH_IRQ,
+            Event::TouchFrame(_) => EventMask::TOUCH_FRAME,
+            Event::Terminal(_) => EventMask::TERMINAL,
+            Event::RunCommand(_) => EventMask::RUN_COMMAND,
+            Event::Smp(_) => EventMask::SMP,
+            Event::Core1Done(_) => EventMask::CORE1_DONE,
+            Event::Sd(_) => EventMask::SD,
+            Event::Fs(_) => EventMask::FS,
+            Event::Arbiter(_) => EventMask::ARBITER,
+            Event::C6(_) => EventMask::C6,
+            Event::Wifi(_) => EventMask::WIFI,
+            Event::Net(_) => EventMask::NET,
+            Event::Audio(_) => EventMask::AUDIO,
+            Event::AudioDmaEof => EventMask::AUDIO_DMA_EOF,
+            Event::SdioIrq => EventMask::SDIO_IRQ,
+            Event::ConsoleLogUpdated => EventMask::CONSOLE_LOG,
+            Event::Video(_) => EventMask::VIDEO,
+        }
+    }
 }

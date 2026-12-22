@@ -4,8 +4,8 @@ use esp_hal::{
 };
 
 use crate::drivers::expander::{self, ExpPin};
-use crate::kernel::{Event, EventBus, PowerCommand, Slice, PowerSample, Telemetry};
-use crate::platform::{console, system};
+use crate::kernel::{Event, EventBus, EventMask, PowerCommand, Slice, PowerSample, Telemetry};
+use crate::platform::{console, mmio, system};
 
 const CH_VBUS: u8 = 1;
 const CH_VBAT: u8 = 2;
@@ -29,15 +29,7 @@ const LP_ADC_REG_CLKEN: usize = 0x5012_7044;
 const LP_ADC_COCPU_INT_RAW: usize = 0x5012_7048;
 const LP_ADC_INT_CLR: usize = 0x5012_7054;
 
-#[inline]
-unsafe fn mmio_read(addr: usize) -> u32 {
-    unsafe { (addr as *const u32).read_volatile() }
-}
-
-#[inline]
-unsafe fn mmio_write(addr: usize, val: u32) {
-    unsafe { (addr as *mut u32).write_volatile(val) }
-}
+use mmio::{read as mmio_read, write as mmio_write};
 
 fn configure_analog_pin(pin_num: usize) {
     IO_MUX::regs().gpio(pin_num).modify(|_, w| unsafe {
@@ -60,8 +52,12 @@ fn regi2c_sar_prepare() {
 }
 
 fn regi2c_wait_idle() {
+    let t0 = system::uptime_us();
     unsafe {
         while (mmio_read(LP_I2C_I2C0_CTRL) & (1 << 25)) != 0 {
+            if system::uptime_us().saturating_sub(t0) > 5_000 {
+                break;
+            }
             core::hint::spin_loop();
         }
     }
@@ -222,23 +218,33 @@ impl Power {
         }
     }
 
-    fn read_sample(&self) -> Option<PowerSample> {
+    fn read_raw_sample(&self, warn_on_err: bool) -> (Option<u16>, Option<u16>, bool, bool) {
         let usb_ok = self.vsys_pg.is_low();
         let charging = self.charge_state.is_low();
-        let vbus_raw = read_adc1_avg(CH_VBUS)?;
+        let vbus_raw = read_adc1_avg(CH_VBUS);
 
         let vbat_raw = match expander::set_output(ExpPin::EnReadVbat, true) {
             Ok(()) => {
                 system::delay_ms(3);
                 let sample = read_adc1_avg(CH_VBAT);
                 let _ = expander::set_output(ExpPin::EnReadVbat, false);
-                sample?
+                sample
             }
-            Err(_) => return None,
+            Err(e) => {
+                if warn_on_err {
+                    console::warn!("power", "No se pudo habilitar EN_READ_VBAT: {:?}", e);
+                }
+                None
+            }
         };
 
-        let vbus_mv = raw_to_mv_div2(vbus_raw);
-        let vbat_mv = raw_to_mv_div2(vbat_raw);
+        (vbus_raw, vbat_raw, usb_ok, charging)
+    }
+
+    fn read_sample(&self) -> Option<PowerSample> {
+        let (vbus_raw, vbat_raw, usb_ok, charging) = self.read_raw_sample(false);
+        let vbus_mv = raw_to_mv_div2(vbus_raw?);
+        let vbat_mv = raw_to_mv_div2(vbat_raw?);
         Some(PowerSample {
             vbus_mv,
             vbat_mv,
@@ -253,24 +259,7 @@ impl Power {
     }
 
     fn log_status(&self) {
-        let usb_ok = self.vsys_pg.is_low();
-        let charging = self.charge_state.is_low();
-
-        let vbus_raw = read_adc1_avg(CH_VBUS);
-
-        let vbat_raw = match expander::set_output(ExpPin::EnReadVbat, true) {
-            Ok(()) => {
-                system::delay_ms(3);
-                let sample = read_adc1_avg(CH_VBAT);
-                let _ = expander::set_output(ExpPin::EnReadVbat, false);
-                sample
-            }
-            Err(e) => {
-                console::warn!("power", "No se pudo habilitar EN_READ_VBAT: {:?}", e);
-                None
-            }
-        };
-
+        let (vbus_raw, vbat_raw, usb_ok, charging) = self.read_raw_sample(true);
         let pg_str = if usb_ok { "USB OK" } else { "SIN USB" };
         let chg_str = if charging { "CARGANDO" } else { "IDLE/LLENA" };
 
@@ -311,6 +300,10 @@ impl Power {
 impl Slice for Power {
     fn name(&self) -> &'static str {
         "power"
+    }
+
+    fn interests(&self) -> EventMask {
+        EventMask::BOOT_COMPLETE.union(EventMask::POWER)
     }
 
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {

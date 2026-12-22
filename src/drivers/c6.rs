@@ -1,15 +1,21 @@
+use alloc::boxed::Box;
+use alloc::vec;
+
 use esp_hal::{
     gpio::{Level, Output, OutputConfig},
     peripherals::{GPIO6, GPIO7, GPIO8, GPIO9, GPIO10, GPIO11, GPIO12, GPIO13, GPIO47, GPIO48},
 };
 
-use crate::drivers::c6_proto::{self, ApRecord};
+use crate::drivers::c6_proto::{self, ApRecord, RpcEnvelope};
 use crate::drivers::sdhost::{
     self, CMD_CHECK_CRC, CMD_RESP_EXPECT, CMD_SEND_INIT, CMD_WAIT_PRVDATA, SdHostError,
 };
-use crate::kernel::{C6Command, Event, EventBus, FsCommand, FsStr, NetCommand, Slice, WifiCommand};
-use crate::platform::{console, system};
+use crate::kernel::{
+    C6Command, Event, EventBus, EventMask, FsCommand, FsStr, NetCommand, Slice, WifiCommand,
+    WifiConnectRequest,
+};
 use crate::net::{NetStack, TxQueue, WgetFsAction};
+use crate::platform::{console, dma_irq, mmio, system};
 
 const C6_SLOT: u8 = 1;
 const PIN_CLK: usize = 11;
@@ -44,16 +50,27 @@ const SLCHOST_CMD53_END_ADDR: u32 = 0x1_F800;
 const INT_RX_NEW_PACKET: u32 = 1 << 23;
 const INTR_ESP_OPEN_DATA_PATH: u8 = 1 << 0; // ESP_OPEN_DATA_PATH=0, ESP_CLOSE=1, ESP_RESET=2
 const PKT_LEN_MASK: u32 = 0x000F_FFFF;
+const RPC_TLV_BUF_CAP: usize = 2560;
 
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
+#[derive(Clone, Copy)]
 pub enum C6Error {
     Host(SdHostError),
     NoResponse,
     NoIoFunctions(u32),
     Timeout,
     BadRca,
-    RpcErr(i32),
+}
+
+impl core::fmt::Debug for C6Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Host(e) => write!(f, "Host({:?})", e),
+            Self::NoResponse => f.write_str("NoResponse"),
+            Self::NoIoFunctions(r4) => write!(f, "NoIoFunctions(0x{:08X})", r4),
+            Self::Timeout => f.write_str("Timeout"),
+            Self::BadRca => f.write_str("BadRca"),
+        }
+    }
 }
 
 impl From<SdHostError> for C6Error {
@@ -81,6 +98,37 @@ struct PendingWget {
     dst_path: FsStr<96>,
 }
 
+#[derive(Clone, Copy)]
+enum PendingWifiAction {
+    Mac,
+    Scan,
+    Connect(WifiConnectRequest),
+}
+
+/// Máquina de estados no bloqueante para inicialización STA y comandos Wi-Fi (`C2-M05`).
+enum WifiOp {
+    Idle,
+    InitWaitWifiInit { uid: u32, deadline_ms: u64 },
+    InitWaitSetMode { uid: u32, deadline_ms: u64 },
+    InitWaitStart { uid: u32, deadline_ms: u64 },
+    InitWaitSetPs { uid: u32, deadline_ms: u64 },
+    InitWaitGetMac { uid: u32, deadline_ms: u64 },
+    InitDelayCountry { ready_ms: u64 },
+    InitWaitGetCountry { uid: u32, deadline_ms: u64 },
+    WaitMac { uid: u32, deadline_ms: u64 },
+    ScanWaitStart { uid: u32, t_scan: u64, deadline_ms: u64 },
+    ScanWaitDone { t_scan: u64, deadline_ms: u64 },
+    ScanWaitApNum { uid: u32, deadline_ms: u64 },
+    ScanWaitRecords { uid: u32, total: u32, deadline_ms: u64 },
+    ConnectWaitDisconnect { req: WifiConnectRequest, uid: u32, deadline_ms: u64 },
+    ConnectDelayAfterDisc { req: WifiConnectRequest, ready_ms: u64 },
+    ConnectWaitSetConfig { uid: u32, deadline_ms: u64 },
+    ConnectWaitStart { uid: u32, deadline_ms: u64 },
+    ConnectWaitEvent { deadline_ms: u64 },
+    WaitDisconnect { uid: u32, deadline_ms: u64 },
+    WaitStatus { uid: u32, deadline_ms: u64 },
+}
+
 pub struct EspC6 {
     boot: Output<'static>,
     chip_pu: Output<'static>,
@@ -92,7 +140,11 @@ pub struct EspC6 {
     hosted_ready: bool,
     wifi_started: bool,
     sta_connected: bool,
-    bg_divider: u8,
+    last_rx_ms: u64,
+    rpc_tlv_buf: Box<[u8]>,
+    rpc_tlv_len: usize,
+    wifi_op: WifiOp,
+    pending_wifi: Option<PendingWifiAction>,
     net: NetStack,
     pending_wget: Option<PendingWget>,
 }
@@ -127,13 +179,18 @@ impl EspC6 {
             wifi_started: false,
             hosted_ready: false,
             sta_connected: false,
-            bg_divider: 0,
+            last_rx_ms: 0,
+            rpc_tlv_buf: vec![0u8; RPC_TLV_BUF_CAP].into_boxed_slice(),
+            rpc_tlv_len: 0,
+            wifi_op: WifiOp::Idle,
+            pending_wifi: None,
             net: NetStack::new(),
             pending_wget: None,
         }
     }
 
     fn hardware_reset(&mut self) {
+        sdhost::disable_sdio_slot1_irq();
         self.info = None;
         sdhost::park_slot1_pins([PIN_CLK, PIN_CMD, PIN_D0, PIN_D1, PIN_D2, PIN_D3]);
         // BOOT (GPIO9 del C6) en HIGH = arranque normal desde flash (ESP-Hosted)
@@ -142,13 +199,17 @@ impl EspC6 {
         system::delay_ms(50);
         self.chip_pu.set_high();
         system::delay_ms(350);
-        self.rx_got_bytes = 0; 
+        self.rx_got_bytes = 0;
         self.hosted_ready = false;
         self.tx_sent_buffers = 0;
         self.tx_seq = 0;
         self.rpc_uid = 0;
         self.wifi_started = false;
         self.sta_connected = false;
+        self.last_rx_ms = 0;
+        self.rpc_tlv_len = 0;
+        self.wifi_op = WifiOp::Idle;
+        self.pending_wifi = None;
         self.net.on_link_down();
     }
 
@@ -301,7 +362,7 @@ impl EspC6 {
             return Err(C6Error::NoResponse);
         }
         sdhost::sdio_write_u32(C6_SLOT, 1, SLCHOST_INT_CLR, 0xFFFF_FFFF)?;
-        sdhost::sdio_write_u32(C6_SLOT, 1, SLCHOST_FUNC1_INT_ENA, 0x00FF_FFFF)?;
+        sdhost::sdio_write_u32(C6_SLOT, 1, SLCHOST_FUNC1_INT_ENA, INT_RX_NEW_PACKET)?;
         sdhost::sdio_rw_direct(C6_SLOT, true, 1, SLCHOST_CONF_W7, INTR_ESP_OPEN_DATA_PATH)?;
 
         let t0 = system::uptime_ms();
@@ -311,6 +372,9 @@ impl EspC6 {
             let avail = pkt.wrapping_sub(self.rx_got_bytes) & PKT_LEN_MASK;
             if (raw & INT_RX_NEW_PACKET) != 0 || avail > 0 {
                 self.poll_rx_packet();
+                if self.hosted_ready {
+                    sdhost::enable_sdio_slot1_irq();
+                }
                 return Ok(());
             }
             system::delay_ms(10);
@@ -438,6 +502,22 @@ impl EspC6 {
         self.rpc_uid
     }
 
+    fn wait_tx_token(&self) -> Result<(), C6Error> {
+        let t0 = system::uptime_ms();
+        loop {
+            let tok_reg = sdhost::sdio_read_u32(C6_SLOT, 1, SLCHOST_TOKEN_RDATA)?;
+            let tok = (tok_reg >> 16) & 0x0FFF;
+            let free = tok.wrapping_sub(self.tx_sent_buffers) & 0x0FFF;
+            if free >= 1 {
+                return Ok(());
+            }
+            if system::uptime_ms().saturating_sub(t0) > 200 {
+                return Err(C6Error::Timeout);
+            }
+            mmio::delay_us(200);
+        }
+    }
+
     /// Envía un mensaje Protobuf RPC envuelto en TLV `RPCRsp` + cabecera de 12 B (`ESP_SERIAL_IF = 3`).
     fn send_rpc_frame(&mut self, pb_bytes: &[u8]) -> Result<(), C6Error> {
         let ep = b"RPCRsp";
@@ -471,19 +551,7 @@ impl EspC6 {
         frame[p..p + pb_bytes.len()].copy_from_slice(pb_bytes);
 
         // 3) Control de flujo TX vía TOKEN1 (SLCHOST 0x44)
-        let t0 = system::uptime_ms();
-        loop {
-            let tok_reg = sdhost::sdio_read_u32(C6_SLOT, 1, SLCHOST_TOKEN_RDATA)?;
-            let tok = (tok_reg >> 16) & 0x0FFF;
-            let free = tok.wrapping_sub(self.tx_sent_buffers) & 0x0FFF;
-            if free >= 1 {
-                break;
-            }
-            if system::uptime_ms().saturating_sub(t0) > 500 {
-                return Err(C6Error::Timeout);
-            }
-            system::delay_ms(5);
-        }
+        self.wait_tx_token()?;
 
         let addr = SLCHOST_CMD53_END_ADDR - (total_len as u32);
         sdhost::sdio_rw_extended(C6_SLOT, true, 1, addr, &mut frame, total_len)?;
@@ -508,19 +576,7 @@ impl EspC6 {
         frame[8..10].copy_from_slice(&self.tx_seq.to_le_bytes());
         frame[12..total_len].copy_from_slice(eth);
 
-        let t0 = system::uptime_ms();
-        loop {
-            let tok_reg = sdhost::sdio_read_u32(C6_SLOT, 1, SLCHOST_TOKEN_RDATA)?;
-            let tok = (tok_reg >> 16) & 0x0FFF;
-            let free = tok.wrapping_sub(self.tx_sent_buffers) & 0x0FFF;
-            if free >= 1 {
-                break;
-            }
-            if system::uptime_ms().saturating_sub(t0) > 500 {
-                return Err(C6Error::Timeout);
-            }
-            system::delay_ms(5);
-        }
+        self.wait_tx_token()?;
 
         let addr = SLCHOST_CMD53_END_ADDR - (total_len as u32);
         sdhost::sdio_rw_extended(C6_SLOT, true, 1, addr, &mut frame, total_len)?;
@@ -554,35 +610,26 @@ impl EspC6 {
         }
     }
 
-    /// Drena eventos async y tramas Ethernet (`if_type=1`) del C6 cada 50 ms + timers DHCP/Ping.
-    fn poll_background(&mut self) {
+    /// Drena paquetes pendientes del C6 sin busy-waits (`Event::SdioIrq` o fallback activo).
+    fn drain_rx(&mut self) {
         if !self.hosted_ready {
             return;
         }
-                let active = self.net.has_active_transfer();
-        self.bg_divider = self.bg_divider.wrapping_add(1);
-        if !active && (self.bg_divider & 1) != 0 {
-            return;
-        }
-
-        let max_burst = if active { 8 } else { 4 };
-        let mut idle_waits = 0u8;
-        for _ in 0..max_burst {
+        let mut rx_buf = [0u8; 4096];
+        let mut drained = false;
+        for _ in 0..16 {
             let Ok(pkt) = sdhost::sdio_read_u32(C6_SLOT, 1, SLCHOST_PKT_LEN) else {
                 break;
             };
             let avail = (pkt.wrapping_sub(self.rx_got_bytes) & PKT_LEN_MASK) as usize;
             if avail == 0 {
-                if self.net.has_active_transfer() && idle_waits < 3 {
-                    idle_waits += 1;
-                    system::delay_ms(3);
-                    continue;
+                if !drained {
+                    let _ = sdhost::sdio_write_u32(C6_SLOT, 1, SLCHOST_INT_CLR, INT_RX_NEW_PACKET);
                 }
                 break;
             }
-            idle_waits = 0;
+            drained = true;
 
-            let mut rx_buf = [0u8; 2048];
             let to_read = avail.min(rx_buf.len());
             let addr = SLCHOST_CMD53_END_ADDR - (to_read as u32);
             if sdhost::sdio_rw_extended(C6_SLOT, false, 1, addr, &mut rx_buf, to_read).is_err() {
@@ -592,9 +639,11 @@ impl EspC6 {
             let _ = sdhost::sdio_write_u32(C6_SLOT, 1, SLCHOST_INT_CLR, INT_RX_NEW_PACKET);
 
             let now = system::uptime_ms();
+            self.last_rx_ms = now;
             let mut pos = 0usize;
             while pos + 12 <= to_read {
                 let if_type = rx_buf[pos] & 0x0F;
+                let flags = rx_buf[pos + 1];
                 let pay_len = u16::from_le_bytes([rx_buf[pos + 2], rx_buf[pos + 3]]) as usize;
                 let offset = u16::from_le_bytes([rx_buf[pos + 4], rx_buf[pos + 5]]) as usize;
                 if offset < 12 || pos + offset + pay_len > to_read {
@@ -610,31 +659,55 @@ impl EspC6 {
                         self.flush_tx(&tx);
                     }
                     3 => {
-                        let pb = strip_serial_tlv(frag).unwrap_or(frag);
-                        if let Some(env) = c6_proto::decode_rpc_envelope(pb) {
-                            if env.msg_type == c6_proto::RPC_TYPE_EVENT {
-                                self.handle_async_event(env.msg_id, env.payload);
-                            }
+                        let room = self.rpc_tlv_buf.len().saturating_sub(self.rpc_tlv_len);
+                        let take = frag.len().min(room);
+                        self.rpc_tlv_buf[self.rpc_tlv_len..self.rpc_tlv_len + take]
+                            .copy_from_slice(&frag[..take]);
+                        self.rpc_tlv_len += take;
+
+                        if (flags & 0x01) != 0 {
+                            continue; // MORE_FRAGMENT: acumular hasta último fragmento
+                        }
+
+                        let tlv_len = self.rpc_tlv_len;
+                        self.rpc_tlv_len = 0;
+                        let mut pb_copy = [0u8; RPC_TLV_BUF_CAP];
+                        let pb = strip_serial_tlv(&self.rpc_tlv_buf[..tlv_len])
+                            .unwrap_or(&self.rpc_tlv_buf[..tlv_len]);
+                        let pb_len = pb.len().min(pb_copy.len());
+                        pb_copy[..pb_len].copy_from_slice(&pb[..pb_len]);
+                        if let Some(env) = c6_proto::decode_rpc_envelope(&pb_copy[..pb_len]) {
+                            self.handle_rpc_envelope(&env, now);
                         }
                     }
                     _ => {}
                 }
             }
         }
+    }
+
+    /// Timers de red (DHCP/ARP/DNS/TCP) + timeouts de la máquina de estados Wi-Fi (sin polling idle).
+    fn poll_timers(&mut self) {
+        if !self.hosted_ready {
+            return;
+        }
+        let now = system::uptime_ms();
+        self.step_wifi_op_timers(now);
+
+        // Respaldo de seguridad solo si hay operación activa y no llegó IRQ en >= 200 ms
+        let busy = self.net.has_active_transfer() || !matches!(self.wifi_op, WifiOp::Idle);
+        if busy && now.saturating_sub(self.last_rx_ms) >= 200 {
+            self.last_rx_ms = now;
+            self.drain_rx();
+            sdhost::enable_sdio_slot1_irq();
+        }
 
         let mut tx = TxQueue::new();
-        self.net.poll(system::uptime_ms(), &mut tx);
+        self.net.poll(now, &mut tx);
         self.flush_tx(&tx);
     }
 
-    fn emit_completed_dl(&mut self, bus: &mut EventBus) {
-        if let Some(dl) = self.net.take_completed_download() {
-            bus.emit(Event::Fs(FsCommand::SavePsram {
-                path: dl.path,
-                offset: dl.offset,
-                len: dl.len,
-            }));
-        }
+    fn emit_wget_fs_action(&mut self, bus: &mut EventBus) {
         if let Some(action) = self.net.take_wget_fs_action() {
             match action {
                 WgetFsAction::Chunk {
@@ -642,222 +715,545 @@ impl EspC6 {
                     len,
                     is_final,
                 } => {
-                    bus.emit(Event::Fs(FsCommand::StreamChunk {
+                    bus.emit(Event::Fs(Box::new(FsCommand::StreamChunk {
                         offset,
                         len,
                         is_final,
-                    }));
+                    })));
                 }
                 WgetFsAction::Abort => {
-                    bus.emit(Event::Fs(FsCommand::StreamAbort));
+                    crate::kernel::runtime::net::finish_http(false, 0);
+                    bus.emit(Event::Fs(Box::new(FsCommand::StreamAbort)));
                 }
             }
         }
     }
 
-    /// Envía un RPC y espera su respuesta (reensamblando `MORE_FRAGMENT` y logueando eventos async).
-    fn rpc_call(
-        &mut self,
-        req_pb: &[u8],
-        expected_resp_id: u32,
-        expected_uid: u32,
-        out_payload: &mut [u8],
-        timeout_ms: u64,
-    ) -> Result<usize, C6Error> {
-        self.send_rpc_frame(req_pb)?;
-        self.wait_rpc_msg(
-            c6_proto::RPC_TYPE_RESP,
-            expected_resp_id,
-            expected_uid,
-            out_payload,
-            timeout_ms,
-        )
+    // --- Máquina de estados Wi-Fi no bloqueante (C2-M05) ---
+
+    fn fail_wifi_init(&mut self, msg: &str) {
+        console::warn!("wifi", "{}", msg);
+        self.wifi_op = WifiOp::Idle;
+        self.pending_wifi = None;
     }
 
-    fn wait_rpc_msg(
-        &mut self,
-        want_type: u32,
-        want_id: u32,
-        want_uid: u32,
-        out_payload: &mut [u8],
-        timeout_ms: u64,
-    ) -> Result<usize, C6Error> {
-        let mut rx_buf = [0u8; 2048];
-        let mut tlv_buf = [0u8; 2560];
-        let mut tlv_len = 0usize;
-        let t0 = system::uptime_ms();
-
-        while system::uptime_ms().saturating_sub(t0) < timeout_ms {
-            let pkt = sdhost::sdio_read_u32(C6_SLOT, 1, SLCHOST_PKT_LEN)?;
-            let avail = (pkt.wrapping_sub(self.rx_got_bytes) & PKT_LEN_MASK) as usize;
-            if avail == 0 {
-                system::delay_ms(10);
-                continue;
-            }
-
-            let to_read = avail.min(rx_buf.len());
-            let addr = SLCHOST_CMD53_END_ADDR - (to_read as u32);
-            sdhost::sdio_rw_extended(C6_SLOT, false, 1, addr, &mut rx_buf, to_read)?;
-            self.rx_got_bytes = self.rx_got_bytes.wrapping_add(to_read as u32) & PKT_LEN_MASK;
-            let _ = sdhost::sdio_write_u32(C6_SLOT, 1, SLCHOST_INT_CLR, INT_RX_NEW_PACKET);
-            let mut pos = 0usize;
-            let mut found: Option<usize> = None;
-            let mut eth_tx = TxQueue::new();
-            let now = system::uptime_ms();
-            while pos + 12 <= to_read {
-                let if_type = rx_buf[pos] & 0x0F;
-                let flags = rx_buf[pos + 1];
-                let pay_len = u16::from_le_bytes([rx_buf[pos + 2], rx_buf[pos + 3]]) as usize;
-                let offset = u16::from_le_bytes([rx_buf[pos + 4], rx_buf[pos + 5]]) as usize;
-                if offset < 12 || pos + offset + pay_len > to_read {
-                    break;
-                }
-                let frag = &rx_buf[pos + offset..pos + offset + pay_len];
-                pos += offset + pay_len;
-
-                if if_type == 1 {
-                    self.net.on_rx_eth(frag, now, &mut eth_tx);
-                    continue;
-                }
-                if if_type != 3 {
-                    continue;
-                }
-                let room = tlv_buf.len().saturating_sub(tlv_len);
-                let take = frag.len().min(room);
-                tlv_buf[tlv_len..tlv_len + take].copy_from_slice(&frag[..take]);
-                tlv_len += take;
-
-                if (flags & 0x01) != 0 {
-                    continue; // MORE_FRAGMENT: esperar siguiente bloque
-                }
-
-                let pb = strip_serial_tlv(&tlv_buf[..tlv_len]).unwrap_or(&tlv_buf[..tlv_len]);
-                if let Some(env) = c6_proto::decode_rpc_envelope(pb) {
-                    let uid_ok = want_uid == 0 || env.uid == 0 || env.uid == want_uid;
-                    if found.is_none() && env.msg_type == want_type && env.msg_id == want_id && uid_ok {
-                        let n = env.payload.len().min(out_payload.len());
-                        out_payload[..n].copy_from_slice(&env.payload[..n]);
-                        found = Some(n);
-                    } else if env.msg_type == c6_proto::RPC_TYPE_EVENT {
-                        self.handle_async_event(env.msg_id, env.payload);
-                    }
-                }
-                tlv_len = 0;
-            }
-            self.flush_tx(&eth_tx);
-            if let Some(n) = found {
-                return Ok(n);
-            }
-            
+    fn finish_wifi_init(&mut self) {
+        self.wifi_started = true;
+        self.wifi_op = WifiOp::Idle;
+        if let Some(action) = self.pending_wifi.take() {
+            self.dispatch_wifi_action(action);
         }
-        Err(C6Error::Timeout)
     }
 
-    fn ensure_wifi_sta(&mut self) -> Result<(), C6Error> {
+    fn start_wifi_command(&mut self, action: PendingWifiAction) {
         if !self.hosted_ready {
             console::warn!("wifi", "ESP32-C6 no listo (ejecuta 'c6 init' primero)");
-            return Err(C6Error::NoResponse);
+            return;
         }
-        if self.wifi_started {
-            return Ok(());
+        if !matches!(self.wifi_op, WifiOp::Idle) {
+            console::warn!("wifi", "Operacion Wi-Fi ya en curso, espera a que termine");
+            return;
         }
+        if !self.wifi_started {
+            self.pending_wifi = Some(action);
+            self.start_wifi_sta_init();
+        } else {
+            self.dispatch_wifi_action(action);
+        }
+    }
 
+    fn start_wifi_sta_init(&mut self) {
         let mut req = [0u8; 160];
-        let mut resp = [0u8; 64];
-
-        // 1) esp_wifi_init(WIFI_INIT_CONFIG_DEFAULT)
         let uid = self.next_uid();
         let n = c6_proto::encode_wifi_init(&mut req, uid);
-        let rn = self.rpc_call(&req[..n], c6_proto::RPC_RESP_WIFI_INIT, uid, &mut resp, 2000)?;
-        let rc = c6_proto::decode_resp_field1(&resp[..rn]);
-        if rc != 0 {
-            return Err(C6Error::RpcErr(rc));
+        if let Err(e) = self.send_rpc_frame(&req[..n]) {
+            console::warn!("wifi", "Error enviando WifiInit: {:?}", e);
+            self.pending_wifi = None;
+            return;
         }
+        self.wifi_op = WifiOp::InitWaitWifiInit {
+            uid,
+            deadline_ms: system::uptime_ms() + 2000,
+        };
+    }
 
-        // 2) esp_wifi_set_mode(WIFI_MODE_STA)
-        let uid = self.next_uid();
-        let n = c6_proto::encode_set_wifi_mode(&mut req, uid, c6_proto::WIFI_MODE_STA);
-        let rn = self.rpc_call(&req[..n], c6_proto::RPC_RESP_SET_WIFI_MODE, uid, &mut resp, 2000)?;
-        let rc = c6_proto::decode_resp_field1(&resp[..rn]);
-        if rc != 0 {
-            return Err(C6Error::RpcErr(rc));
-        }
-
-       // 3) esp_wifi_start()
-        let uid = self.next_uid();
-        let n = c6_proto::encode_rpc_req(&mut req, c6_proto::RPC_REQ_WIFI_START, uid, &[]);
-        let rn = self.rpc_call(&req[..n], c6_proto::RPC_RESP_WIFI_START, uid, &mut resp, 2000)?;
-        let rc = c6_proto::decode_resp_field1(&resp[..rn]);
-        if rc != 0 {
-            return Err(C6Error::RpcErr(rc));
-        }
-
-        // 3b) Desactivar Modem Power Save (WIFI_PS_NONE) para baja latencia estable
-        let uid = self.next_uid();
-        let n = c6_proto::encode_set_ps(&mut req, uid, c6_proto::WIFI_PS_NONE);
-        if let Ok(rn) = self.rpc_call(&req[..n], c6_proto::RPC_RESP_WIFI_SET_PS, uid, &mut resp, 1500) {
-            let rc = c6_proto::decode_resp_field1(&resp[..rn]);
-            if rc != 0 {
-                console::warn!("wifi", "WifiSetPs(NONE) devolvio rc={}", rc);
+    fn dispatch_wifi_action(&mut self, action: PendingWifiAction) {
+        let now = system::uptime_ms();
+        match action {
+            PendingWifiAction::Mac => {
+                let mut req = [0u8; 32];
+                let uid = self.next_uid();
+                let n = c6_proto::encode_get_mac(&mut req, uid, c6_proto::WIFI_IF_STA);
+                match self.send_rpc_frame(&req[..n]) {
+                    Ok(()) => {
+                        self.wifi_op = WifiOp::WaitMac {
+                            uid,
+                            deadline_ms: now + 2000,
+                        };
+                    }
+                    Err(e) => console::warn!("wifi", "Error pidiendo MAC: {:?}", e),
+                }
+            }
+            PendingWifiAction::Scan => {
+                console::info!("wifi", "Escaneando redes Wi-Fi...");
+                let mut req = [0u8; 64];
+                let uid = self.next_uid();
+                let n = c6_proto::encode_scan_start(&mut req, uid, false);
+                match self.send_rpc_frame(&req[..n]) {
+                    Ok(()) => {
+                        self.wifi_op = WifiOp::ScanWaitStart {
+                            uid,
+                            t_scan: now,
+                            deadline_ms: now + 3000,
+                        };
+                    }
+                    Err(e) => console::warn!("wifi", "Error iniciando escaneo: {:?}", e),
+                }
+            }
+            PendingWifiAction::Connect(creq) => {
+                if self.sta_connected {
+                    let mut req = [0u8; 32];
+                    let uid = self.next_uid();
+                    let n = c6_proto::encode_rpc_req(
+                        &mut req,
+                        c6_proto::RPC_REQ_WIFI_DISCONNECT,
+                        uid,
+                        &[],
+                    );
+                    match self.send_rpc_frame(&req[..n]) {
+                        Ok(()) => {
+                            self.wifi_op = WifiOp::ConnectWaitDisconnect {
+                                req: creq,
+                                uid,
+                                deadline_ms: now + 2000,
+                            };
+                        }
+                        Err(e) => console::warn!("wifi", "Error desconectando antes de reconectar: {:?}", e),
+                    }
+                } else {
+                    self.begin_wifi_connect(creq);
+                }
             }
         }
+    }
 
-        // 4) Cargar MAC STA real en NetStack antes de que llegue STA_CONNECTED
+    fn begin_wifi_connect(&mut self, creq: WifiConnectRequest) {
+        console::info!("wifi", "Conectando a '{}'...", creq.ssid.as_str());
+        let mut req = [0u8; 192];
+        let uid = self.next_uid();
+        let n = c6_proto::encode_set_sta_config(&mut req, uid, creq.ssid.as_str(), creq.pwd.as_str());
+        match self.send_rpc_frame(&req[..n]) {
+            Ok(()) => {
+                self.wifi_op = WifiOp::ConnectWaitSetConfig {
+                    uid,
+                    deadline_ms: system::uptime_ms() + 2000,
+                };
+            }
+            Err(e) => console::warn!("wifi", "Error enviando WifiSetConfig: {:?}", e),
+        }
+    }
+
+    fn wifi_status(&mut self) {
+        if !self.wifi_started {
+            console::info!("wifi", "Wi-Fi no iniciado (usa 'wifi scan' o 'wifi -ssid:... -pwd:...')");
+            return;
+        }
+        if !matches!(self.wifi_op, WifiOp::Idle) {
+            console::warn!("wifi", "Operacion Wi-Fi ya en curso, espera a que termine");
+            return;
+        }
+        let mut req = [0u8; 32];
+        let uid = self.next_uid();
+        let n = c6_proto::encode_rpc_req(&mut req, c6_proto::RPC_REQ_WIFI_STA_GET_AP_INFO, uid, &[]);
+        match self.send_rpc_frame(&req[..n]) {
+            Ok(()) => {
+                self.wifi_op = WifiOp::WaitStatus {
+                    uid,
+                    deadline_ms: system::uptime_ms() + 2000,
+                };
+            }
+            Err(e) => console::warn!("wifi", "Error consultando estado Wi-Fi: {:?}", e),
+        }
+    }
+
+    fn wifi_disconnect(&mut self) {
+        if !self.wifi_started {
+            console::info!("wifi", "Wi-Fi no iniciado");
+            return;
+        }
+        if !matches!(self.wifi_op, WifiOp::Idle) {
+            console::warn!("wifi", "Operacion Wi-Fi ya en curso, espera a que termine");
+            return;
+        }
+        let mut req = [0u8; 32];
+        let uid = self.next_uid();
+        let n = c6_proto::encode_rpc_req(&mut req, c6_proto::RPC_REQ_WIFI_DISCONNECT, uid, &[]);
+        match self.send_rpc_frame(&req[..n]) {
+            Ok(()) => {
+                self.wifi_op = WifiOp::WaitDisconnect {
+                    uid,
+                    deadline_ms: system::uptime_ms() + 2000,
+                };
+            }
+            Err(e) => console::warn!("wifi", "Error desconectando Wi-Fi: {:?}", e),
+        }
+    }
+
+    fn step_wifi_op_timers(&mut self, now: u64) {
+        let op = core::mem::replace(&mut self.wifi_op, WifiOp::Idle);
+        match op {
+            WifiOp::Idle => {}
+            WifiOp::InitDelayCountry { ready_ms } => {
+                if now >= ready_ms {
+                    let mut req = [0u8; 32];
+                    let uid = self.next_uid();
+                    let n = c6_proto::encode_rpc_req(
+                        &mut req,
+                        c6_proto::RPC_REQ_WIFI_GET_COUNTRY,
+                        uid,
+                        &[],
+                    );
+                    if self.send_rpc_frame(&req[..n]).is_ok() {
+                        self.wifi_op = WifiOp::InitWaitGetCountry {
+                            uid,
+                            deadline_ms: now + 1500,
+                        };
+                    } else {
+                        console::info!("wifi", "Subsistema Wi-Fi STA iniciado en ESP32-C6");
+                        self.finish_wifi_init();
+                    }
+                } else {
+                    self.wifi_op = WifiOp::InitDelayCountry { ready_ms };
+                }
+            }
+            WifiOp::ConnectDelayAfterDisc { req, ready_ms } => {
+                if now >= ready_ms {
+                    self.begin_wifi_connect(req);
+                } else {
+                    self.wifi_op = WifiOp::ConnectDelayAfterDisc { req, ready_ms };
+                }
+            }
+            WifiOp::InitWaitGetCountry { uid, deadline_ms } => {
+                if now >= deadline_ms {
+                    console::info!("wifi", "Subsistema Wi-Fi STA iniciado en ESP32-C6");
+                    self.finish_wifi_init();
+                } else {
+                    self.wifi_op = WifiOp::InitWaitGetCountry { uid, deadline_ms };
+                }
+            }
+            WifiOp::InitWaitSetPs { uid, deadline_ms } => {
+                if now >= deadline_ms {
+                    self.advance_after_set_ps(now);
+                } else {
+                    self.wifi_op = WifiOp::InitWaitSetPs { uid, deadline_ms };
+                }
+            }
+            WifiOp::InitWaitGetMac { uid, deadline_ms } => {
+                if now >= deadline_ms {
+                    self.wifi_op = WifiOp::InitDelayCountry {
+                        ready_ms: now + 150,
+                    };
+                } else {
+                    self.wifi_op = WifiOp::InitWaitGetMac { uid, deadline_ms };
+                }
+            }
+            WifiOp::InitWaitWifiInit { uid, deadline_ms } => {
+                if now >= deadline_ms {
+                    self.fail_wifi_init("Timeout iniciando Wi-Fi (WifiInit)");
+                } else {
+                    self.wifi_op = WifiOp::InitWaitWifiInit { uid, deadline_ms };
+                }
+            }
+            WifiOp::InitWaitSetMode { uid, deadline_ms } => {
+                if now >= deadline_ms {
+                    self.fail_wifi_init("Timeout configurando modo STA");
+                } else {
+                    self.wifi_op = WifiOp::InitWaitSetMode { uid, deadline_ms };
+                }
+            }
+            WifiOp::InitWaitStart { uid, deadline_ms } => {
+                if now >= deadline_ms {
+                    self.fail_wifi_init("Timeout arrancando Wi-Fi STA");
+                } else {
+                    self.wifi_op = WifiOp::InitWaitStart { uid, deadline_ms };
+                }
+            }
+            WifiOp::WaitMac { uid, deadline_ms } => {
+                if now >= deadline_ms {
+                    console::warn!("wifi", "Timeout pidiendo MAC STA");
+                } else {
+                    self.wifi_op = WifiOp::WaitMac { uid, deadline_ms };
+                }
+            }
+            WifiOp::ScanWaitStart { uid, t_scan, deadline_ms } => {
+                if now >= deadline_ms {
+                    console::warn!("wifi", "Timeout iniciando escaneo Wi-Fi");
+                } else {
+                    self.wifi_op = WifiOp::ScanWaitStart { uid, t_scan, deadline_ms };
+                }
+            }
+            WifiOp::ScanWaitDone { t_scan, deadline_ms } => {
+                if now >= deadline_ms {
+                    console::warn!("wifi", "Timeout esperando fin de escaneo Wi-Fi");
+                } else {
+                    self.wifi_op = WifiOp::ScanWaitDone { t_scan, deadline_ms };
+                }
+            }
+            WifiOp::ScanWaitApNum { uid, deadline_ms } => {
+                if now >= deadline_ms {
+                    console::warn!("wifi", "Timeout consultando cantidad de APs");
+                } else {
+                    self.wifi_op = WifiOp::ScanWaitApNum { uid, deadline_ms };
+                }
+            }
+            WifiOp::ScanWaitRecords { uid, total, deadline_ms } => {
+                if now >= deadline_ms {
+                    console::warn!("wifi", "Timeout leyendo lista de redes Wi-Fi");
+                } else {
+                    self.wifi_op = WifiOp::ScanWaitRecords { uid, total, deadline_ms };
+                }
+            }
+            WifiOp::ConnectWaitDisconnect { req, uid, deadline_ms } => {
+                if now >= deadline_ms {
+                    self.begin_wifi_connect(req);
+                } else {
+                    self.wifi_op = WifiOp::ConnectWaitDisconnect { req, uid, deadline_ms };
+                }
+            }
+            WifiOp::ConnectWaitSetConfig { uid, deadline_ms } => {
+                if now >= deadline_ms {
+                    console::warn!("wifi", "Timeout en WifiSetConfig");
+                } else {
+                    self.wifi_op = WifiOp::ConnectWaitSetConfig { uid, deadline_ms };
+                }
+            }
+            WifiOp::ConnectWaitStart { uid, deadline_ms } => {
+                if now >= deadline_ms {
+                    console::warn!("wifi", "Timeout en WifiConnect");
+                } else {
+                    self.wifi_op = WifiOp::ConnectWaitStart { uid, deadline_ms };
+                }
+            }
+            WifiOp::ConnectWaitEvent { deadline_ms } => {
+                if now >= deadline_ms {
+                    console::warn!("wifi", "Sin confirmacion de asociacion Wi-Fi (timeout)");
+                } else {
+                    self.wifi_op = WifiOp::ConnectWaitEvent { deadline_ms };
+                }
+            }
+            WifiOp::WaitDisconnect { uid, deadline_ms } => {
+                if now >= deadline_ms {
+                    console::warn!("wifi", "Timeout desconectando Wi-Fi");
+                } else {
+                    self.wifi_op = WifiOp::WaitDisconnect { uid, deadline_ms };
+                }
+            }
+            WifiOp::WaitStatus { uid, deadline_ms } => {
+                if now >= deadline_ms {
+                    console::warn!("wifi", "Timeout consultando estado Wi-Fi");
+                } else {
+                    self.wifi_op = WifiOp::WaitStatus { uid, deadline_ms };
+                }
+            }
+        }
+    }
+
+    fn advance_after_set_ps(&mut self, now: u64) {
         if !self.net.has_mac() {
+            let mut req = [0u8; 32];
             let uid = self.next_uid();
             let n = c6_proto::encode_get_mac(&mut req, uid, c6_proto::WIFI_IF_STA);
-            if let Ok(rn) = self.rpc_call(&req[..n], c6_proto::RPC_RESP_GET_MAC, uid, &mut resp, 1500) {
-                let (rc, mac, len) = c6_proto::decode_get_mac(&resp[..rn]);
+            if self.send_rpc_frame(&req[..n]).is_ok() {
+                self.wifi_op = WifiOp::InitWaitGetMac {
+                    uid,
+                    deadline_ms: now + 1500,
+                };
+                return;
+            }
+        }
+        if self.sta_connected && !self.net.is_bound() {
+            let mut tx = TxQueue::new();
+            self.net.on_link_up(now, &mut tx);
+            self.flush_tx(&tx);
+        }
+        self.wifi_op = WifiOp::InitDelayCountry {
+            ready_ms: now + 150,
+        };
+    }
+
+    fn handle_rpc_envelope(&mut self, env: &RpcEnvelope<'_>, now: u64) {
+        if env.msg_type == c6_proto::RPC_TYPE_EVENT {
+            if env.msg_id == c6_proto::RPC_EVENT_STA_SCAN_DONE {
+                if let WifiOp::ScanWaitDone { t_scan, .. } = self.wifi_op {
+                    self.wifi_op = WifiOp::Idle;
+                    let (st, ev_num, scan_id) = c6_proto::decode_event_scan_done(env.payload);
+                    console::info!(
+                        "wifi",
+                        "Escaneo finalizado en {} ms (status={}, aps={}, id={})",
+                        now.saturating_sub(t_scan),
+                        st,
+                        ev_num,
+                        scan_id,
+                    );
+                    let mut req = [0u8; 32];
+                    let uid = self.next_uid();
+                    let n = c6_proto::encode_rpc_req(
+                        &mut req,
+                        c6_proto::RPC_REQ_WIFI_SCAN_GET_AP_NUM,
+                        uid,
+                        &[],
+                    );
+                    match self.send_rpc_frame(&req[..n]) {
+                        Ok(()) => {
+                            self.wifi_op = WifiOp::ScanWaitApNum {
+                                uid,
+                                deadline_ms: now + 2000,
+                            };
+                        }
+                        Err(e) => console::warn!("wifi", "Error consultando cantidad de APs: {:?}", e),
+                    }
+                    return;
+                }
+            }
+
+            self.handle_async_event(env.msg_id, env.payload);
+
+            if matches!(self.wifi_op, WifiOp::ConnectWaitEvent { .. })
+                && (env.msg_id == c6_proto::RPC_EVENT_STA_CONNECTED
+                    || env.msg_id == c6_proto::RPC_EVENT_STA_DISCONNECTED)
+            {
+                self.wifi_op = WifiOp::Idle;
+            }
+            return;
+        }
+
+        if env.msg_type != c6_proto::RPC_TYPE_RESP {
+            return;
+        }
+
+        let op = core::mem::replace(&mut self.wifi_op, WifiOp::Idle);
+        let uid_match = |want: u32| want == 0 || env.uid == 0 || env.uid == want;
+
+        match op {
+            WifiOp::InitWaitWifiInit { uid, .. }
+                if env.msg_id == c6_proto::RPC_RESP_WIFI_INIT && uid_match(uid) =>
+            {
+                let rc = c6_proto::decode_resp_field1(env.payload);
+                if rc != 0 {
+                    console::warn!("wifi", "WifiInit fallo (rc={})", rc);
+                    self.pending_wifi = None;
+                    return;
+                }
+                let mut req = [0u8; 32];
+                let next_uid = self.next_uid();
+                let n = c6_proto::encode_set_wifi_mode(&mut req, next_uid, c6_proto::WIFI_MODE_STA);
+                match self.send_rpc_frame(&req[..n]) {
+                    Ok(()) => {
+                        self.wifi_op = WifiOp::InitWaitSetMode {
+                            uid: next_uid,
+                            deadline_ms: now + 2000,
+                        };
+                    }
+                    Err(e) => {
+                        console::warn!("wifi", "Error enviando SetWifiMode: {:?}", e);
+                        self.pending_wifi = None;
+                    }
+                }
+            }
+            WifiOp::InitWaitSetMode { uid, .. }
+                if env.msg_id == c6_proto::RPC_RESP_SET_WIFI_MODE && uid_match(uid) =>
+            {
+                let rc = c6_proto::decode_resp_field1(env.payload);
+                if rc != 0 {
+                    console::warn!("wifi", "SetWifiMode(STA) fallo (rc={})", rc);
+                    self.pending_wifi = None;
+                    return;
+                }
+                let mut req = [0u8; 32];
+                let next_uid = self.next_uid();
+                let n = c6_proto::encode_rpc_req(&mut req, c6_proto::RPC_REQ_WIFI_START, next_uid, &[]);
+                match self.send_rpc_frame(&req[..n]) {
+                    Ok(()) => {
+                        self.wifi_op = WifiOp::InitWaitStart {
+                            uid: next_uid,
+                            deadline_ms: now + 2000,
+                        };
+                    }
+                    Err(e) => {
+                        console::warn!("wifi", "Error enviando WifiStart: {:?}", e);
+                        self.pending_wifi = None;
+                    }
+                }
+            }
+            WifiOp::InitWaitStart { uid, .. }
+                if env.msg_id == c6_proto::RPC_RESP_WIFI_START && uid_match(uid) =>
+            {
+                let rc = c6_proto::decode_resp_field1(env.payload);
+                if rc != 0 {
+                    console::warn!("wifi", "WifiStart fallo (rc={})", rc);
+                    self.pending_wifi = None;
+                    return;
+                }
+                let mut req = [0u8; 32];
+                let next_uid = self.next_uid();
+                let n = c6_proto::encode_set_ps(&mut req, next_uid, c6_proto::WIFI_PS_NONE);
+                if self.send_rpc_frame(&req[..n]).is_ok() {
+                    self.wifi_op = WifiOp::InitWaitSetPs {
+                        uid: next_uid,
+                        deadline_ms: now + 1500,
+                    };
+                } else {
+                    self.advance_after_set_ps(now);
+                }
+            }
+            WifiOp::InitWaitSetPs { uid, .. }
+                if env.msg_id == c6_proto::RPC_RESP_WIFI_SET_PS && uid_match(uid) =>
+            {
+                let rc = c6_proto::decode_resp_field1(env.payload);
+                if rc != 0 {
+                    console::warn!("wifi", "WifiSetPs(NONE) devolvio rc={}", rc);
+                }
+                self.advance_after_set_ps(now);
+            }
+            WifiOp::InitWaitGetMac { uid, .. }
+                if env.msg_id == c6_proto::RPC_RESP_GET_MAC && uid_match(uid) =>
+            {
+                let (rc, mac, len) = c6_proto::decode_get_mac(env.payload);
                 if rc == 0 && len == 6 {
                     let mut m = [0u8; 6];
                     m.copy_from_slice(&mac[..6]);
                     self.net.set_mac(m);
                 }
+                if self.sta_connected && !self.net.is_bound() {
+                    let mut tx = TxQueue::new();
+                    self.net.on_link_up(now, &mut tx);
+                    self.flush_tx(&tx);
+                }
+                self.wifi_op = WifiOp::InitDelayCountry {
+                    ready_ms: now + 150,
+                };
             }
-        }
-        if self.sta_connected && !self.net.is_bound() {
-            let mut tx = TxQueue::new();
-            self.net.on_link_up(system::uptime_ms(), &mut tx);
-            self.flush_tx(&tx);
-        }
-
-        system::delay_ms(150);
-
-        let uid = self.next_uid();
-        let n = c6_proto::encode_rpc_req(&mut req, c6_proto::RPC_REQ_WIFI_GET_COUNTRY, uid, &[]);
-        if let Ok(rn) = self.rpc_call(&req[..n], c6_proto::RPC_RESP_WIFI_GET_COUNTRY, uid, &mut resp, 1500) {
-            let (rc, cc, schan, nchan, tx_pwr) = c6_proto::decode_country(&resp[..rn]);
-            let cc_len = cc.iter().position(|&b| b == 0).unwrap_or(2).min(2);
-            let cc_str = core::str::from_utf8(&cc[..cc_len]).unwrap_or("??");
-            console::info!(
-                "wifi",
-                "Subsistema Wi-Fi STA iniciado en ESP32-C6 (rc={} pais='{}' ch={}..{} tx={} dBm)",
-                rc,
-                cc_str,
-                schan,
-                schan.saturating_add(nchan).saturating_sub(1),
-                tx_pwr,
-            );
-        } else {
-            console::info!("wifi", "Subsistema Wi-Fi STA iniciado en ESP32-C6");
-        }
-
-        self.wifi_started = true;
-        Ok(())
-    }
-
-    fn wifi_mac(&mut self) {
-        if let Err(e) = self.ensure_wifi_sta() {
-            console::warn!("wifi", "No se pudo iniciar Wi-Fi STA: {:?}", e);
-            return;
-        }
-        let mut req = [0u8; 32];
-        let mut resp = [0u8; 64];
-        let uid = self.next_uid();
-        let n = c6_proto::encode_get_mac(&mut req, uid, c6_proto::WIFI_IF_STA);
-        match self.rpc_call(&req[..n], c6_proto::RPC_RESP_GET_MAC, uid, &mut resp, 2000) {
-            Ok(rn) => {
-                let (rc, mac, len) = c6_proto::decode_get_mac(&resp[..rn]);
+            WifiOp::InitWaitGetCountry { uid, .. }
+                if env.msg_id == c6_proto::RPC_RESP_WIFI_GET_COUNTRY && uid_match(uid) =>
+            {
+                let (rc, cc, schan, nchan, tx_pwr) = c6_proto::decode_country(env.payload);
+                let cc_len = cc.iter().position(|&b| b == 0).unwrap_or(2).min(2);
+                let cc_str = core::str::from_utf8(&cc[..cc_len]).unwrap_or("??");
+                console::info!(
+                    "wifi",
+                    "Subsistema Wi-Fi STA iniciado en ESP32-C6 (rc={} pais='{}' ch={}..{} tx={} dBm)",
+                    rc,
+                    cc_str,
+                    schan,
+                    schan.saturating_add(nchan).saturating_sub(1),
+                    tx_pwr,
+                );
+                self.finish_wifi_init();
+            }
+            WifiOp::WaitMac { uid, .. }
+                if env.msg_id == c6_proto::RPC_RESP_GET_MAC && uid_match(uid) =>
+            {
+                let (rc, mac, len) = c6_proto::decode_get_mac(env.payload);
                 if rc != 0 {
                     console::warn!("wifi", "GetMac fallo (rc={})", rc);
                 } else if len == 6 {
@@ -871,253 +1267,128 @@ impl EspC6 {
                     console::info!("wifi", "MAC STA ESP32-C6: {}", s.trim_end_matches('\0'));
                 }
             }
-            Err(e) => console::warn!("wifi", "Error pidiendo MAC: {:?}", e),
-        }
-    }
-
-    fn wifi_scan(&mut self) {
-        if let Err(e) = self.ensure_wifi_sta() {
-            console::warn!("wifi", "No se pudo iniciar Wi-Fi STA: {:?}", e);
-            return;
-        }
-        console::info!("wifi", "Escaneando redes Wi-Fi...");
-
-        let mut req = [0u8; 64];
-        let mut resp = [0u8; 2560];
-        let t_scan = system::uptime_ms();
-
-        // 1) Scan no bloqueante con configuración explícita (todos los canales, active 120..300 ms)
-        let uid = self.next_uid();
-        let n = c6_proto::encode_scan_start(&mut req, uid, false);
-        let rn = match self.rpc_call(&req[..n], c6_proto::RPC_RESP_WIFI_SCAN_START, uid, &mut resp, 3000) {
-            Ok(v) => v,
-            Err(e) => {
-                console::warn!("wifi", "Error iniciando escaneo: {:?}", e);
-                return;
-            }
-        };
-        let rc = c6_proto::decode_resp_field1(&resp[..rn]);
-        if rc != 0 {
-            console::warn!("wifi", "ScanStart devolvio error rc={}", rc);
-            return;
-        }
-
-        // 2) Esperar evento STA_SCAN_DONE (hasta 10 s)
-        let ev_n = match self.wait_rpc_msg(
-            c6_proto::RPC_TYPE_EVENT,
-            c6_proto::RPC_EVENT_STA_SCAN_DONE,
-            0,
-            &mut resp,
-            10_000,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                console::warn!("wifi", "Timeout esperando fin de escaneo: {:?}", e);
-                return;
-            }
-        };
-        let (st, ev_num, scan_id) = c6_proto::decode_event_scan_done(&resp[..ev_n]);
-        console::info!(
-            "wifi",
-            "Escaneo finalizado en {} ms (status={}, aps={}, id={})",
-            system::uptime_ms().saturating_sub(t_scan),
-            st,
-            ev_num,
-            scan_id,
-        );
-
-        // 3) Cantidad de APs detectados
-        let uid = self.next_uid();
-        let n = c6_proto::encode_rpc_req(&mut req, c6_proto::RPC_REQ_WIFI_SCAN_GET_AP_NUM, uid, &[]);
-        let rn = match self.rpc_call(&req[..n], c6_proto::RPC_RESP_WIFI_SCAN_GET_AP_NUM, uid, &mut resp, 2000) {
-            Ok(v) => v,
-            Err(e) => {
-                console::warn!("wifi", "Error consultando cantidad de APs: {:?}", e);
-                return;
-            }
-        };
-        let (rc, total) = c6_proto::decode_scan_ap_num(&resp[..rn]);
-        if rc != 0 {
-            console::warn!("wifi", "ScanGetApNum error rc={}", rc);
-            return;
-        }
-        if total == 0 {
-            console::info!("wifi", "No se detectaron redes Wi-Fi cercanas");
-            return;
-        }
-
-        // 4) Traer hasta 16 registros y ordenarlos de MENOR a MAYOR señal (las más fuertes abajo)
-        let want = total.min(16);
-        let uid = self.next_uid();
-        let n = c6_proto::encode_scan_get_records(&mut req, uid, want);
-        let rn = match self.rpc_call(
-            &req[..n],
-            c6_proto::RPC_RESP_WIFI_SCAN_GET_AP_RECORDS,
-            uid,
-            &mut resp,
-            3000,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                console::warn!("wifi", "Error leyendo lista de redes: {:?}", e);
-                return;
-            }
-        };
-
-        let mut aps = [ApRecord::empty(); 16];
-        let (rc, count) = c6_proto::decode_scan_records(&resp[..rn], &mut aps);
-
-        if rc != 0 {
-            console::warn!("wifi", "ScanGetApRecords error rc={}", rc);
-            return;
-        }
-
-        aps[..count].sort_unstable_by_key(|a| a.rssi);
-
-        console::info!(
-            "wifi",
-            "Redes detectadas: {} (mostrando {}, menor -> mayor senal):",
-            total,
-            count,
-        );
-        console::info!("wifi", "  #   RSSI   SENAL   CH  SEGUR   SSID");
-        for (i, ap) in aps[..count].iter().enumerate() {
-            let ssid = if ap.ssid_len == 0 { "<oculta>" } else { ap.ssid_str() };
-            console::info!(
-                "wifi",
-                "  {:>2}  {:>3} dBm {}  {:02}  {:<6}  {}",
-                i + 1,
-                ap.rssi,
-                rssi_bars(ap.rssi),
-                ap.channel,
-                c6_proto::authmode_name(ap.authmode),
-                ssid,
-            );
-        }
-    }
-
-    fn wifi_connect(&mut self, ssid: &str, pwd: &str) {
-        if let Err(e) = self.ensure_wifi_sta() {
-            console::warn!("wifi", "No se pudo iniciar Wi-Fi STA: {:?}", e);
-            return;
-        }
-        if self.sta_connected {
-            self.wifi_disconnect();
-            system::delay_ms(150);
-            self.bg_divider = 1;
-            self.poll_background();
-        }
-        console::info!("wifi", "Conectando a '{}'...", ssid);
-
-        let mut req = [0u8; 192];
-        let mut resp = [0u8; 256];
-
-        // 1) Configurar credenciales STA
-        let uid = self.next_uid();
-        let n = c6_proto::encode_set_sta_config(&mut req, uid, ssid, pwd);
-        let rn = match self.rpc_call(&req[..n], c6_proto::RPC_RESP_WIFI_SET_CONFIG, uid, &mut resp, 2000) {
-            Ok(v) => v,
-            Err(e) => {
-                console::warn!("wifi", "Error en WifiSetConfig: {:?}", e);
-                return;
-            }
-        };
-        let rc = c6_proto::decode_resp_field1(&resp[..rn]);
-        if rc != 0 {
-            console::warn!("wifi", "WifiSetConfig rechazo config (rc={})", rc);
-            return;
-        }
-
-        // 2) Lanzar conexión
-        let uid = self.next_uid();
-        let n = c6_proto::encode_rpc_req(&mut req, c6_proto::RPC_REQ_WIFI_CONNECT, uid, &[]);
-        let rn = match self.rpc_call(&req[..n], c6_proto::RPC_RESP_WIFI_CONNECT, uid, &mut resp, 3000) {
-            Ok(v) => v,
-            Err(e) => {
-                console::warn!("wifi", "Error en WifiConnect: {:?}", e);
-                return;
-            }
-        };
-        let rc = c6_proto::decode_resp_field1(&resp[..rn]);
-        if rc != 0 {
-            console::warn!("wifi", "WifiConnect devolvio error rc={}", rc);
-            return;
-        }
-
-        // 3) Esperar evento STA_CONNECTED (o STA_DISCONNECTED) hasta 10 s
-        let mut ev_buf = [0u8; 256];
-        match self.wait_connect_result(&mut ev_buf, 10_000) {
-            Ok(()) => {}
-            Err(e) => console::warn!("wifi", "Sin confirmacion de asociacion Wi-Fi: {:?}", e),
-        }
-    }
-
-    fn wait_connect_result(&mut self, ev_buf: &mut [u8], timeout_ms: u64) -> Result<(), C6Error> {
-        let mut rx_buf = [0u8; 1024];
-        let t0 = system::uptime_ms();
-        while system::uptime_ms().saturating_sub(t0) < timeout_ms {
-            let pkt = sdhost::sdio_read_u32(C6_SLOT, 1, SLCHOST_PKT_LEN)?;
-            let avail = (pkt.wrapping_sub(self.rx_got_bytes) & PKT_LEN_MASK) as usize;
-            if avail == 0 {
-                system::delay_ms(20);
-                continue;
-            }
-            let to_read = avail.min(rx_buf.len());
-            let addr = SLCHOST_CMD53_END_ADDR - (to_read as u32);
-            sdhost::sdio_rw_extended(C6_SLOT, false, 1, addr, &mut rx_buf, to_read)?;
-            self.rx_got_bytes = self.rx_got_bytes.wrapping_add(to_read as u32) & PKT_LEN_MASK;
-            let _ = sdhost::sdio_write_u32(C6_SLOT, 1, SLCHOST_INT_CLR, INT_RX_NEW_PACKET);
-
-            let mut pos = 0usize;
-            while pos + 12 <= to_read {
-                let if_type = rx_buf[pos] & 0x0F;
-                let pay_len = u16::from_le_bytes([rx_buf[pos + 2], rx_buf[pos + 3]]) as usize;
-                let offset = u16::from_le_bytes([rx_buf[pos + 4], rx_buf[pos + 5]]) as usize;
-                if offset < 12 || pos + offset + pay_len > to_read {
-                    break;
+            WifiOp::ScanWaitStart { uid, t_scan, .. }
+                if env.msg_id == c6_proto::RPC_RESP_WIFI_SCAN_START && uid_match(uid) =>
+            {
+                let rc = c6_proto::decode_resp_field1(env.payload);
+                if rc != 0 {
+                    console::warn!("wifi", "ScanStart devolvio error rc={}", rc);
+                } else {
+                    self.wifi_op = WifiOp::ScanWaitDone {
+                        t_scan,
+                        deadline_ms: now + 10_000,
+                    };
                 }
-                let frag = &rx_buf[pos + offset..pos + offset + pay_len];
-                pos += offset + pay_len;
-
-                if if_type == 1 {
-                    let mut tx = TxQueue::new();
-                    self.net.on_rx_eth(frag, system::uptime_ms(), &mut tx);
-                    self.flush_tx(&tx);
-                    continue;
-                }
-                if if_type != 3 {
-                    continue;
-                }
-                let pb = strip_serial_tlv(frag).unwrap_or(frag);
-                if let Some(env) = c6_proto::decode_rpc_envelope(pb) {
-                    if env.msg_type == c6_proto::RPC_TYPE_EVENT {
-                        let n = env.payload.len().min(ev_buf.len());
-                        ev_buf[..n].copy_from_slice(&env.payload[..n]);
-                        self.handle_async_event(env.msg_id, &ev_buf[..n]);
-                        if env.msg_id == c6_proto::RPC_EVENT_STA_CONNECTED
-                            || env.msg_id == c6_proto::RPC_EVENT_STA_DISCONNECTED
-                        {
-                            return Ok(());
+            }
+            WifiOp::ScanWaitApNum { uid, .. }
+                if env.msg_id == c6_proto::RPC_RESP_WIFI_SCAN_GET_AP_NUM && uid_match(uid) =>
+            {
+                let (rc, total) = c6_proto::decode_scan_ap_num(env.payload);
+                if rc != 0 {
+                    console::warn!("wifi", "ScanGetApNum error rc={}", rc);
+                } else if total == 0 {
+                    console::info!("wifi", "No se detectaron redes Wi-Fi cercanas");
+                } else {
+                    let want = total.min(16);
+                    let mut req = [0u8; 32];
+                    let next_uid = self.next_uid();
+                    let n = c6_proto::encode_scan_get_records(&mut req, next_uid, want);
+                    match self.send_rpc_frame(&req[..n]) {
+                        Ok(()) => {
+                            self.wifi_op = WifiOp::ScanWaitRecords {
+                                uid: next_uid,
+                                total,
+                                deadline_ms: now + 3000,
+                            };
                         }
+                        Err(e) => console::warn!("wifi", "Error pidiendo lista de redes: {:?}", e),
                     }
                 }
             }
-        }
-        Err(C6Error::Timeout)
-    }
-
-    fn wifi_status(&mut self) {
-        if !self.wifi_started {
-            console::info!("wifi", "Wi-Fi no iniciado (usa 'wifi scan' o 'wifi -ssid:... -pwd:...')");
-            return;
-        }
-        let mut req = [0u8; 32];
-        let mut resp = [0u8; 256];
-        let uid = self.next_uid();
-        let n = c6_proto::encode_rpc_req(&mut req, c6_proto::RPC_REQ_WIFI_STA_GET_AP_INFO, uid, &[]);
-        match self.rpc_call(&req[..n], c6_proto::RPC_RESP_WIFI_STA_GET_AP_INFO, uid, &mut resp, 2000) {
-            Ok(rn) => {
-                let (rc, ap) = c6_proto::decode_sta_ap_info(&resp[..rn]);
+            WifiOp::ScanWaitRecords { uid, total, .. }
+                if env.msg_id == c6_proto::RPC_RESP_WIFI_SCAN_GET_AP_RECORDS && uid_match(uid) =>
+            {
+                let mut aps = [ApRecord::empty(); 16];
+                let (rc, count) = c6_proto::decode_scan_records(env.payload, &mut aps);
+                if rc != 0 {
+                    console::warn!("wifi", "ScanGetApRecords error rc={}", rc);
+                    return;
+                }
+                aps[..count].sort_unstable_by_key(|a| a.rssi);
+                console::info!(
+                    "wifi",
+                    "Redes detectadas: {} (mostrando {}, menor -> mayor senal):",
+                    total,
+                    count,
+                );
+                console::info!("wifi", "  #   RSSI   SENAL   CH  SEGUR   SSID");
+                for (i, ap) in aps[..count].iter().enumerate() {
+                    let ssid = if ap.ssid_len == 0 { "<oculta>" } else { ap.ssid_str() };
+                    console::info!(
+                        "wifi",
+                        "  {:>2}  {:>3} dBm {}  {:02}  {:<6}  {}",
+                        i + 1,
+                        ap.rssi,
+                        rssi_bars(ap.rssi),
+                        ap.channel,
+                        c6_proto::authmode_name(ap.authmode),
+                        ssid,
+                    );
+                }
+            }
+            WifiOp::ConnectWaitDisconnect { req, uid, .. }
+                if env.msg_id == c6_proto::RPC_RESP_WIFI_DISCONNECT && uid_match(uid) =>
+            {
+                let rc = c6_proto::decode_resp_field1(env.payload);
+                console::info!("wifi", "Desconexion solicitada (rc={})", rc);
+                self.wifi_op = WifiOp::ConnectDelayAfterDisc {
+                    req,
+                    ready_ms: now + 150,
+                };
+            }
+            WifiOp::ConnectWaitSetConfig { uid, .. }
+                if env.msg_id == c6_proto::RPC_RESP_WIFI_SET_CONFIG && uid_match(uid) =>
+            {
+                let rc = c6_proto::decode_resp_field1(env.payload);
+                if rc != 0 {
+                    console::warn!("wifi", "WifiSetConfig rechazo config (rc={})", rc);
+                    return;
+                }
+                let mut req = [0u8; 32];
+                let next_uid = self.next_uid();
+                let n = c6_proto::encode_rpc_req(&mut req, c6_proto::RPC_REQ_WIFI_CONNECT, next_uid, &[]);
+                match self.send_rpc_frame(&req[..n]) {
+                    Ok(()) => {
+                        self.wifi_op = WifiOp::ConnectWaitStart {
+                            uid: next_uid,
+                            deadline_ms: now + 3000,
+                        };
+                    }
+                    Err(e) => console::warn!("wifi", "Error enviando WifiConnect: {:?}", e),
+                }
+            }
+            WifiOp::ConnectWaitStart { uid, .. }
+                if env.msg_id == c6_proto::RPC_RESP_WIFI_CONNECT && uid_match(uid) =>
+            {
+                let rc = c6_proto::decode_resp_field1(env.payload);
+                if rc != 0 {
+                    console::warn!("wifi", "WifiConnect devolvio error rc={}", rc);
+                } else {
+                    self.wifi_op = WifiOp::ConnectWaitEvent {
+                        deadline_ms: now + 10_000,
+                    };
+                }
+            }
+            WifiOp::WaitDisconnect { uid, .. }
+                if env.msg_id == c6_proto::RPC_RESP_WIFI_DISCONNECT && uid_match(uid) =>
+            {
+                let rc = c6_proto::decode_resp_field1(env.payload);
+                console::info!("wifi", "Desconexion solicitada (rc={})", rc);
+            }
+            WifiOp::WaitStatus { uid, .. }
+                if env.msg_id == c6_proto::RPC_RESP_WIFI_STA_GET_AP_INFO && uid_match(uid) =>
+            {
+                let (rc, ap) = c6_proto::decode_sta_ap_info(env.payload);
                 if rc != 0 {
                     console::info!("wifi", "Estado STA: desconectado (rc={})", rc);
                 } else {
@@ -1133,25 +1404,10 @@ impl EspC6 {
                     );
                 }
             }
-            Err(e) => console::warn!("wifi", "Error consultando estado Wi-Fi: {:?}", e),
-        }
-    }
-
-    fn wifi_disconnect(&mut self) {
-        if !self.wifi_started {
-            console::info!("wifi", "Wi-Fi no iniciado");
-            return;
-        }
-        let mut req = [0u8; 32];
-        let mut resp = [0u8; 64];
-        let uid = self.next_uid();
-        let n = c6_proto::encode_rpc_req(&mut req, c6_proto::RPC_REQ_WIFI_DISCONNECT, uid, &[]);
-        match self.rpc_call(&req[..n], c6_proto::RPC_RESP_WIFI_DISCONNECT, uid, &mut resp, 2000) {
-            Ok(rn) => {
-                let rc = c6_proto::decode_resp_field1(&resp[..rn]);
-                console::info!("wifi", "Desconexion solicitada (rc={})", rc);
+            other => {
+                // Respuesta no esperada para el estado actual: preservar estado
+                self.wifi_op = other;
             }
-            Err(e) => console::warn!("wifi", "Error desconectando Wi-Fi: {:?}", e),
         }
     }
 
@@ -1159,7 +1415,7 @@ impl EspC6 {
         match self.info {
             Some(i) => console::info!(
                 "c6",
-                "ESP32-C6 SDIO 4-bit @ 10 MHz | RCA=0x{:04X} funcs={} | VID=0x{:04X} DID=0x{:04X} | CCCR=0x{:02X} CAP=0x{:02X} CIS=0x{:05X} | hosted={}",
+                "ESP32-C6 SDIO 4-bit @ 10 MHz | RCA=0x{:04X} funcs={} | VID=0x{:04X} DID=0x{:04X} | CCCR=0x{:02X} CAP=0x{:02X} CIS=0x{:05X} | hosted={} irqs={}",
                 i.rca,
                 i.num_funcs,
                 i.vendor_id,
@@ -1168,6 +1424,7 @@ impl EspC6 {
                 i.card_cap,
                 i.cis_ptr,
                 self.hosted_ready,
+                dma_irq::sdio_irqs(),
             ),
             None => console::info!("c6", "ESP32-C6 no inicializado (ejecuta 'c6 init')"),
         }
@@ -1194,10 +1451,11 @@ impl EspC6 {
                 let new_pkt = (raw & (1 << 23)) != 0;
                 console::info!(
                     "c6",
-                    "SLCHOST | tx_tokens={} rx_len={} new_pkt={} | INT_RAW=0x{:08X} ST=0x{:08X} CONF_W0=0x{:08X}",
+                    "SLCHOST | tx_tokens={} rx_len={} new_pkt={} irqs={} | INT_RAW=0x{:08X} ST=0x{:08X} CONF_W0=0x{:08X}",
                     tx_tokens,
                     rx_bytes,
                     new_pkt,
+                    dma_irq::sdio_irqs(),
                     raw,
                     st,
                     w0,
@@ -1211,6 +1469,15 @@ impl EspC6 {
 impl Slice for EspC6 {
     fn name(&self) -> &'static str {
         "c6"
+    }
+
+    fn interests(&self) -> EventMask {
+        EventMask::BOOT_COMPLETE
+            .union(EventMask::C6)
+            .union(EventMask::WIFI)
+            .union(EventMask::FAST_TICK)
+            .union(EventMask::NET)
+            .union(EventMask::SDIO_IRQ)
     }
 
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
@@ -1240,20 +1507,27 @@ impl Slice for EspC6 {
                     console::info!("c6", "Reset físico de ESP32-C6 completado (usa 'c6 init')");
                 }
             },
-            &Event::Wifi(cmd) => match cmd {
-                WifiCommand::Mac => self.wifi_mac(),
-                WifiCommand::Scan => self.wifi_scan(),
-                WifiCommand::Connect { ssid, pwd } => {
-                    self.wifi_connect(ssid.as_str(), pwd.as_str());
+            Event::Wifi(cmd) => match cmd {
+                WifiCommand::Mac => self.start_wifi_command(PendingWifiAction::Mac),
+                WifiCommand::Scan => self.start_wifi_command(PendingWifiAction::Scan),
+                WifiCommand::Connect(req) => {
+                    self.start_wifi_command(PendingWifiAction::Connect(**req));
                 }
                 WifiCommand::Disconnect => self.wifi_disconnect(),
                 WifiCommand::Status => self.wifi_status(),
             },
-            Event::FastTick => {
-                self.poll_background();
-                self.emit_completed_dl(bus);
+            Event::SdioIrq => {
+                self.drain_rx();
+                self.emit_wget_fs_action(bus);
+                if self.hosted_ready {
+                    sdhost::enable_sdio_slot1_irq();
+                }
             }
-            &Event::Net(cmd) => match cmd {
+            Event::FastTick => {
+                self.poll_timers();
+                self.emit_wget_fs_action(bus);
+            }
+            Event::Net(cmd) => match cmd {
                 NetCommand::Status => self.net.log_status(),
                 NetCommand::Dhcp => {
                     if !self.sta_connected {
@@ -1264,22 +1538,17 @@ impl Slice for EspC6 {
                         self.flush_tx(&tx);
                     }
                 }
-                NetCommand::Ping(ip) => {
+                &NetCommand::Ping(ip) => {
                     let mut tx = TxQueue::new();
                     self.net.start_ping(ip, system::uptime_ms(), &mut tx);
                     self.flush_tx(&tx);
                 }
-                NetCommand::Dns(host) => {
+                &NetCommand::Dns(host) => {
                     let mut tx = TxQueue::new();
                     self.net.start_dns(host, system::uptime_ms(), &mut tx);
                     self.flush_tx(&tx);
                 }
-                NetCommand::Wget {
-                    host,
-                    port,
-                    url_path,
-                    dst_path,
-                } => {
+                NetCommand::Wget(req) => {
                     if !self.net.is_bound() {
                         console::warn!("http", "Sin IP asignada (espera DHCP o ejecuta 'net dhcp')");
                     } else if self.pending_wget.is_some() || self.net.has_active_transfer() {
@@ -1287,15 +1556,17 @@ impl Slice for EspC6 {
                     } else {
                         // Pre-flight 1: validar ruta/SD/DuplicateStem antes de abrir TCP/DNS
                         self.pending_wget = Some(PendingWget {
-                            host,
-                            port,
-                            url_path,
-                            dst_path,
+                            host: req.host,
+                            port: req.port,
+                            url_path: req.url_path,
+                            dst_path: req.dst_path,
                         });
-                        bus.emit(Event::Fs(FsCommand::StreamBegin { path: dst_path }));
+                        bus.emit(Event::Fs(Box::new(FsCommand::StreamBegin {
+                            path: req.dst_path,
+                        })));
                     }
                 }
-                NetCommand::StreamAck { ok } => {
+                &NetCommand::StreamAck { ok } => {
                     if let Some(p) = self.pending_wget.take() {
                         if ok {
                             let mut tx = TxQueue::new();
@@ -1308,6 +1579,8 @@ impl Slice for EspC6 {
                                 &mut tx,
                             );
                             self.flush_tx(&tx);
+                        } else {
+                            crate::kernel::runtime::net::finish_http(false, 0);
                         }
                     } else {
                         let mut tx = TxQueue::new();

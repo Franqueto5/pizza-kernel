@@ -1,12 +1,12 @@
-use crate::drivers::sd::BlockDevice;
+use crate::fs::BlockDevice;
 use crate::fs::fat32::{DirEntry, Fat32FileWriter, Fat32Volume};
 use crate::fs::{
     DirKind, FsError, PERM_EXEC, PERM_PLAY_AUD, PERM_PLAY_VID, PERM_READ, PERM_VIEW_IMG,
     PERM_WRITE, SYSTEM_DIRS, SystemDir, file_stem, same_stem, system_dir_by_kind,
     system_dir_by_name,
 };
-use crate::kernel::arbiter::{self, Access, Owner, ResourceId};
-use crate::kernel::{AudioCommand, DisplayCommand, Event, EventBus, FsCommand, FsStr, NetCommand};
+use crate::kernel::arbiter::{self, ResourceId};
+use crate::kernel::{AudioCommand, CompositorCommand, Event, EventBus, FsCommand, FsStr, NetCommand};
 use crate::media;
 use crate::platform::{console, psram, system};
 
@@ -246,7 +246,7 @@ pub fn handle_command<D: BlockDevice>(
     vol_slot: &mut Option<Fat32Volume>,
     stream_slot: &mut Option<ActiveStreamWrite>,
     dev: &mut D,
-    cmd: FsCommand,
+    cmd: &FsCommand,
     bus: &mut EventBus,
 ) {
     let Some(vol) = vol_slot.as_mut() else {
@@ -267,14 +267,11 @@ pub fn handle_command<D: BlockDevice>(
             write_bytes_checked(vol, dev, path.as_str(), text.as_str().as_bytes())
         }
         FsCommand::Rm(path) => cmd_rm(vol, dev, path.as_str()),
-        FsCommand::Open { kind, target } => cmd_open(vol, dev, kind, target.as_str(), bus),
-        FsCommand::SavePsram { path, offset, len } => {
-            cmd_save_psram(vol, dev, path.as_str(), offset as usize, len as usize);
-        }
+        &FsCommand::Open { kind, ref target } => cmd_open(vol, dev, kind, target.as_str(), bus),
         FsCommand::StreamBegin { path } => {
             cmd_stream_begin(vol, stream_slot, dev, path.as_str(), bus);
         }
-        FsCommand::StreamChunk {
+        &FsCommand::StreamChunk {
             offset,
             len,
             is_final,
@@ -282,6 +279,7 @@ pub fn handle_command<D: BlockDevice>(
             cmd_stream_chunk(vol, stream_slot, dev, offset as usize, len as usize, is_final, bus);
         }
         FsCommand::StreamAbort => cmd_stream_abort(vol, stream_slot, dev),
+        FsCommand::FdSync => {}
     }
 }
 
@@ -503,20 +501,6 @@ fn write_bytes_checked<D: BlockDevice>(vol: &mut Fat32Volume, dev: &mut D, path:
     }
 }
 
-fn cmd_save_psram<D: BlockDevice>(
-    vol: &mut Fat32Volume,
-    dev: &mut D,
-    path: &str,
-    offset: usize,
-    len: usize,
-) {
-    let Some(buf) = (unsafe { psram::slice_at(offset, len) }) else {
-        console::warn!("fs", "SavePsram: rango PSRAM invalido (off={}, len={})", offset, len);
-        return;
-    };
-    write_bytes_checked(vol, dev, path, buf);
-}
-
 fn cmd_rm<D: BlockDevice>(vol: &mut Fat32Volume, dev: &mut D, path: &str) {
     let (dir, entry) = match resolve_typed(vol, dev, None, PERM_WRITE, path) {
         Ok(v) => v,
@@ -550,6 +534,12 @@ fn cmd_open<D: BlockDevice>(
     target: &str,
     bus: &mut EventBus,
 ) {
+    let pending_args = if kind == DirKind::Bin {
+        Some(crate::kernel::runtime::exec::take_pending_args())
+    } else {
+        None
+    };
+
     let (required_perm, op, verb) = match kind {
         DirKind::Bin => (PERM_EXEC, "bin", "ejecutar binario"),
         DirKind::Img => (PERM_VIEW_IMG, "img", "abrir imagen"),
@@ -581,94 +571,59 @@ fn cmd_open<D: BlockDevice>(
         return;
     }
 
-    if dir.kind == DirKind::Img {
-        let size = entry.size as usize;
-        if size == 0 || size > media::MEDIA_RAW_MAX {
-            console::warn!(
-                "fs",
-                "Imagen /{}/{} fuera de limite ({} B, max {} MiB)",
-                dir.name,
+    if dir.kind == DirKind::Bin {
+        if let Some(read_n) = load_file_to_psram(
+            vol,
+            dev,
+            dir,
+            &entry,
+            &hdr[..n],
+            "Binario",
+            "Loader",
+        ) {
+            bus.emit(Event::Audio(AudioCommand::Stop));
+            let args_str = pending_args
+                .as_ref()
+                .and_then(|(b, l)| core::str::from_utf8(&b[..(*l as usize).min(b.len())]).ok())
+                .unwrap_or("");
+            if !crate::kernel::runtime::exec::queue(
+                media::MEDIA_RAW_OFFSET,
+                read_n,
                 entry.name_str(),
-                size,
-                media::MEDIA_RAW_MAX / (1024 * 1024),
-            );
-            return;
-        }
-        let Some(raw_buf) = (unsafe { psram::slice_at(media::MEDIA_RAW_OFFSET, size) }) else {
-            console::warn!("fs", "PSRAM no disponible para cargar imagen");
-            return;
-        };
-        let t0 = system::uptime_ms();
-        match vol.read_file(dev, &entry, raw_buf) {
-            Ok(read_n) => {
-                console::info!(
-                    "fs",
-                    "[{}] /{}/{} ({} B, firma={}) cargado a PSRAM en {} ms -> Display",
-                    dir.badge(),
-                    dir.name,
-                    entry.name_str(),
-                    read_n,
-                    detect_magic(&hdr[..n]),
-                    system::uptime_ms().saturating_sub(t0),
-                );
-                bus.emit(Event::Display(DisplayCommand::ShowImage {
-                    raw_offset: media::MEDIA_RAW_OFFSET as u32,
-                    raw_len: read_n as u32,
-                }));
+                args_str,
+            ) {
+                console::warn!("exec", "Ya hay un binario en ejecucion o pendiente");
             }
-            Err(e) => console::warn!(
-                "fs",
-                "Error leyendo /{}/{}: {:?}",
-                dir.name,
-                entry.name_str(),
-                e,
-            ),
         }
         return;
     }
 
-    if dir.kind == DirKind::Aud {
-        let size = entry.size as usize;
-        if size == 0 || size > media::MEDIA_RAW_MAX {
-            console::warn!(
-                "fs",
-                "Audio /{}/{} fuera de limite ({} B, max {} MiB)",
-                dir.name,
-                entry.name_str(),
-                size,
-                media::MEDIA_RAW_MAX / (1024 * 1024),
-            );
-            return;
-        }
-        let Some(raw_buf) = (unsafe { psram::slice_at(media::MEDIA_RAW_OFFSET, size) }) else {
-            console::warn!("fs", "PSRAM no disponible para cargar audio");
-            return;
-        };
-        let t0 = system::uptime_ms();
-        match vol.read_file(dev, &entry, raw_buf) {
-            Ok(read_n) => {
-                console::info!(
-                    "fs",
-                    "[{}] /{}/{} ({} B, firma={}) cargado a PSRAM en {} ms -> Audio",
-                    dir.badge(),
-                    dir.name,
-                    entry.name_str(),
-                    read_n,
-                    detect_magic(&hdr[..n]),
-                    system::uptime_ms().saturating_sub(t0),
-                );
+    if dir.kind == DirKind::Img || dir.kind == DirKind::Aud {
+        let is_img = dir.kind == DirKind::Img;
+        let kind_label = if is_img { "Imagen" } else { "Audio" };
+        let target_label = if is_img { "Display" } else { "Audio" };
+        if let Some(read_n) = load_file_to_psram(
+            vol,
+            dev,
+            dir,
+            &entry,
+            &hdr[..n],
+            kind_label,
+            target_label,
+        ) {
+            if is_img {
+                // Evitar corrupción si había un WAV reproduciéndose desde `MEDIA_RAW` (C3-M06)
+                bus.emit(Event::Audio(AudioCommand::Stop));
+                bus.emit(Event::Compositor(CompositorCommand::ShowImageRaw {
+                    raw_offset: media::MEDIA_RAW_OFFSET as u32,
+                    raw_len: read_n as u32,
+                }));
+            } else {
                 bus.emit(Event::Audio(AudioCommand::PlayPsram {
                     offset: media::MEDIA_RAW_OFFSET as u32,
                     len: read_n as u32,
                 }));
             }
-            Err(e) => console::warn!(
-                "fs",
-                "Error leyendo /{}/{}: {:?}",
-                dir.name,
-                entry.name_str(),
-                e,
-            ),
         }
         return;
     }
@@ -699,7 +654,7 @@ fn cmd_stream_begin<D: BlockDevice>(
     }
 
     // Pre-flight 1a: permiso global SD_WRITE en el Arbiter
-    if let Err(e) = arbiter::try_acquire(ResourceId::SdWrite, Owner::Core0Sd, Access::WriteExclusive)
+    if let Err(e) = arbiter::check_available(ResourceId::SdWrite)
     {
         console::warn!("fs", "StreamBegin rechazado (SD_WRITE bloqueado: {:?})", e);
         bus.emit(Event::Net(NetCommand::StreamAck { ok: false }));
@@ -880,5 +835,59 @@ fn cmd_stream_abort<D: BlockDevice>(
     if let Some(st) = stream_slot.take() {
         let _ = st.writer.abort(vol, dev);
         console::warn!("fs", "Descarga en curso abortada (temporal .PRT eliminado)");
+    }
+}
+fn load_file_to_psram<D: BlockDevice>(
+    vol: &Fat32Volume,
+    dev: &mut D,
+    dir: &SystemDir,
+    entry: &DirEntry,
+    hdr: &[u8],
+    kind_label: &str,
+    target_label: &str,
+) -> Option<usize> {
+    let size = entry.size as usize;
+    if size == 0 || size > media::MEDIA_RAW_MAX {
+        console::warn!(
+            "fs",
+            "{} /{}/{} fuera de limite ({} B, max {} MiB)",
+            kind_label,
+            dir.name,
+            entry.name_str(),
+            size,
+            media::MEDIA_RAW_MAX / (1024 * 1024),
+        );
+        return None;
+    }
+    let Some(raw_buf) = (unsafe { psram::slice_at(media::MEDIA_RAW_OFFSET, size) }) else {
+        console::warn!("fs", "PSRAM no disponible para cargar {}", kind_label);
+        return None;
+    };
+    let t0 = system::uptime_ms();
+    match vol.read_file(dev, entry, raw_buf) {
+        Ok(read_n) => {
+            console::info!(
+                "fs",
+                "[{}] /{}/{} ({} B, firma={}) cargado a PSRAM en {} ms -> {}",
+                dir.badge(),
+                dir.name,
+                entry.name_str(),
+                read_n,
+                detect_magic(hdr),
+                system::uptime_ms().saturating_sub(t0),
+                target_label,
+            );
+            Some(read_n)
+        }
+        Err(e) => {
+            console::warn!(
+                "fs",
+                "Error leyendo /{}/{}: {:?}",
+                dir.name,
+                entry.name_str(),
+                e,
+            );
+            None
+        }
     }
 }

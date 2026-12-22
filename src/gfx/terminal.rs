@@ -151,6 +151,7 @@ pub fn hit_test(root: Rect, lx: i32, ly: i32, kbd: KbdState) -> Option<KeyAction
     None
 }
 
+/// Renderizado completo de la terminal táctil (cabecera, logs, barra rápida y teclado).
 pub fn render(c: &mut Canvas<'_>, input: &str, lines: &[&str], kbd: KbdState) {
     let root = c.bounds();
     let lay = compute_layout(root);
@@ -185,7 +186,25 @@ pub fn render(c: &mut Canvas<'_>, input: &str, lines: &[&str], kbd: KbdState) {
         draw_key(c, *rect, label, 2, accent, accent);
     }
 
-    // 4) Filas 0..2 (10 teclas)
+    // 4) Teclado táctil
+    draw_keyboard(c, &lay, kbd);
+}
+
+/// Redibujo parcial (`C3-M10`): repinta únicamente el panel de logs y la línea de prompt,
+/// evitando limpiar el framebuffer o redibujar las 45 teclas en cada log/carácter.
+pub fn render_log_panel_only(c: &mut Canvas<'_>, input: &str, lines: &[&str]) {
+    let lay = compute_layout(c.bounds());
+    draw_log_panel(c, lay.log_panel, input, lines);
+}
+
+/// Redibujo parcial del teclado táctil (al alternar Shift o `?123/ABC`).
+pub fn render_keyboard_only(c: &mut Canvas<'_>, kbd: KbdState) {
+    let lay = compute_layout(c.bounds());
+    draw_keyboard(c, &lay, kbd);
+}
+
+fn draw_keyboard(c: &mut Canvas<'_>, lay: &TermLayout, kbd: KbdState) {
+    // Filas 0..2 (10 teclas)
     let row1 = if kbd.symbols { &ROW1_SYMS } else { &ROW1_ALPHA };
     let row2 = if kbd.symbols { &ROW2_SYMS } else { &ROW2_ALPHA };
     let row3 = if kbd.symbols { &ROW3_SYMS } else { &ROW3_ALPHA };
@@ -199,7 +218,7 @@ pub fn render(c: &mut Canvas<'_>, input: &str, lines: &[&str], kbd: KbdState) {
         }
     }
 
-    // 5) Fila 3: [↑] + 7 teclas centradas + [DEL]
+    // Fila 3: [↑] + 7 teclas centradas + [DEL]
     let r3 = split_weights(lay.kbd_rows[3], ROW3_WEIGHTS, lay.key_gap);
     let shift_col = if kbd.shift && !kbd.symbols {
         Color::YELLOW
@@ -214,7 +233,7 @@ pub fn render(c: &mut Canvas<'_>, input: &str, lines: &[&str], kbd: KbdState) {
     }
     draw_key(c, r3[8], "DEL", 2, Color::RED, Color::RED);
 
-    // 6) Fila 4: [?123/ABC] [,] [SPACE] [.] [ENTER]
+    // Fila 4: [?123/ABC] [,] [SPACE] [.] [ENTER]
     let r4 = split_weights(lay.kbd_rows[4], ROW4_WEIGHTS, lay.key_gap);
     let sym_label = if kbd.symbols { "ABC" } else { "?123" };
     let sym_col = if kbd.symbols { Color::CYAN } else { Color::YELLOW };

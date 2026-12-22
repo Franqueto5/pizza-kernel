@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "hello_rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+pizza-sdk = { path = "../../pizza-sdk" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"

@@ -1,7 +1,7 @@
 mod dns;
 mod tcp_http;
 
-pub use tcp_http::{DownloadReady, WgetFsAction, parse_wget_args};
+pub use tcp_http::{WgetFsAction, parse_wget_args};
 
 use crate::kernel::FsStr;
 use crate::platform::console;
@@ -154,7 +154,6 @@ pub struct NetStack {
     tx_frames: u32,
     dns: Option<DnsSession>,
     wget: Option<WgetSession>,
-    completed_dl: Option<DownloadReady>,
     fs_action: Option<WgetFsAction>,
     ephemeral_seq: u16,
 }
@@ -174,7 +173,6 @@ impl NetStack {
             tx_frames: 0,
             dns: None,
             wget: None,
-            completed_dl: None,
             fs_action: None,
             ephemeral_seq: 1,
         }
@@ -197,10 +195,6 @@ impl NetStack {
         self.wget.is_some() || self.dns.is_some()
     }
 
-    pub fn take_completed_download(&mut self) -> Option<DownloadReady> {
-        self.completed_dl.take()
-    }
-
     pub fn take_wget_fs_action(&mut self) -> Option<WgetFsAction> {
         self.fs_action.take()
     }
@@ -219,7 +213,6 @@ impl NetStack {
         self.ping = None;
         self.dns = None;
         self.wget = None;
-        self.completed_dl = None;
         self.fs_action = None;
     }
 
@@ -750,6 +743,7 @@ impl NetStack {
                 self.dhcp = DhcpState::Bound {
                     lease_start_ms: now_ms,
                 };
+                crate::kernel::runtime::net::publish_info(true, yiaddr, mask, gw, dns);
                 console::info!(
                     "net",
                     "DHCP ACK! IP={}.{}.{}.{} | GW={}.{}.{}.{} | DNS={}.{}.{}.{} | lease={} s",
@@ -818,6 +812,7 @@ impl NetStack {
                     let rtt = now_ms.saturating_sub(p.last_tx_ms);
                     p.recv += 1;
                     p.waiting_reply = false;
+                    crate::kernel::runtime::net::finish_ping(rtt as u32);
                     console::info!(
                         "net",
                         "  Reply de {}.{}.{}.{}: bytes={} seq={} ttl={} time={} ms",
@@ -931,6 +926,7 @@ impl NetStack {
             return;
         }
         if let Some(ip) = parse_ipv4(host.as_str()) {
+            crate::kernel::runtime::net::finish_dns(Some(ip));
             console::info!(
                 "net",
                 "DNS '{}' -> {}.{}.{}.{} (IP literal)",
@@ -976,6 +972,7 @@ impl NetStack {
             if !d.arp_sent || now_ms.saturating_sub(d.last_tx_ms) >= 1000 {
                 if d.arp_sent && now_ms.saturating_sub(d.start_ms) >= 3000 {
                     console::warn!("net", "DNS: sin respuesta ARP del gateway");
+                    crate::kernel::runtime::net::finish_dns(None);
                     return;
                 }
                 self.send_arp(tx, 1, MAC_BROADCAST, [0; 6], hop);
@@ -989,11 +986,13 @@ impl NetStack {
         if !d.sent || now_ms.saturating_sub(d.last_tx_ms) >= 1500 {
             if d.retries >= 4 {
                 console::warn!("net", "DNS timeout resolviendo '{}'", d.host.as_str());
+                crate::kernel::runtime::net::finish_dns(None);
                 return;
             }
             let mut qbuf = [0u8; 128];
             let Some(qlen) = dns::encode_query(d.host.as_str(), d.id, &mut qbuf) else {
                 console::warn!("net", "DNS: nombre de host invalido '{}'", d.host.as_str());
+                crate::kernel::runtime::net::finish_dns(None);
                 return;
             };
             self.send_udp_packet(tx, dst_mac, dns_ip, d.src_port, DNS_PORT, &qbuf[..qlen]);
@@ -1039,6 +1038,7 @@ impl NetStack {
         match dns::decode_response(pkt, d.id) {
             Ok((ip, ttl)) => {
                 self.dns = None;
+                crate::kernel::runtime::net::finish_dns(Some(ip));
                 let dt = now_ms.saturating_sub(d.start_ms);
                 console::info!(
                     "net",
@@ -1052,6 +1052,7 @@ impl NetStack {
             Err(0xFF) => {} // Ignorar paquete ajeno/malformado
             Err(rcode) => {
                 self.dns = None;
+                crate::kernel::runtime::net::finish_dns(None);
                 console::warn!("net", "DNS fallo para '{}' (rcode={})", d.host.as_str(), rcode);
             }
         }
@@ -1342,6 +1343,15 @@ impl NetStack {
         let mut need_ack = false;
 
         if !payload.is_empty() {
+            if w.waiting_fs {
+                // Staging PSRAM en curso hacia microSD: mantener Window=0 sin avanzar rcv_nxt
+                self.send_tcp(
+                    tx, dst_mac, w.remote_ip, w.local_port, w.port, w.snd_nxt, w.rcv_nxt,
+                    TCP_ACK, 0, &[],
+                );
+                self.wget = Some(w);
+                return;
+            }
             need_ack = true;
             let rel = seg_seq.wrapping_sub(w.rcv_nxt) as i32;
             let feed_res = if rel == 0 {
@@ -1437,6 +1447,7 @@ impl NetStack {
         let dst_mac = self.arp_lookup(hop).unwrap_or(MAC_BROADCAST);
 
         if !ok {
+            crate::kernel::runtime::net::finish_http(false, 0);
             // Falló Pre-flight 2 (magic bytes) o escritura SD: cortar TCP con RST
             if !w.waiting_final {
                 self.send_tcp(
@@ -1448,6 +1459,7 @@ impl NetStack {
         }
 
         if w.waiting_final {
+            crate::kernel::runtime::net::finish_http(true, w.total_len as u32);
             // Commit final completado: cerrar sesión wget
             return;
         }
