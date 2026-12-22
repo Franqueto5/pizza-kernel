@@ -1,4 +1,4 @@
-# PizzaOS Native ABI v1 — Especificación Normativa (Congelada — `v0.3`)
+# PizzaOS Native ABI v1 — Especificación Normativa (Fase 21 — `IFACE_NET` v2)
 
 Este documento congela el contrato binario **ABI C v1** entre `pizza-kernel` (ESP32-P4) y los ejecutables nativos RISC-V almacenados en `/bin` (C, C++, Rust, Zig o ensamblador).
 
@@ -14,7 +14,7 @@ Este documento congela el contrato binario **ABI C v1** entre `pizza-kernel` (ES
 
 ## 1. Política de Compatibilidad y Congelamiento
 
-1. **Inmutabilidad de v1:** Ningún campo existente en `PizzaApi`, las 7 sub-interfaces (`0x0001`–`0x0007`) ni los 5 tipos de datos C puede reordenarse, eliminarse o cambiar de firma/tipo dentro de `ABI_VERSION = 1`.
+1. **Inmutabilidad de v1:** Ningún campo existente en `PizzaApi`, las 8 sub-interfaces (`0x0001`–`0x0008`) ni los 6 tipos de datos C puede reordenarse, eliminarse o cambiar de firma/tipo dentro de `ABI_VERSION = 1`.
 2. **Evolución *append-only*:** Una sub-interfaz puede subir de versión (`version = 2`, etc.) **solo** agregando nuevos punteros de función al final del struct y actualizando `struct_size`. Los binarios viejos siguen siendo 100% compatibles sin recompilar.
 3. **Descubrimiento por capacidad:** Las apps deben validar `api->magic == 0x505A4131` y `api->abi_version >= 1`, y obtener cada subsistema mediante `api->query_interface(iface_id, min_version)`. Si devuelve `NULL`, la capacidad no está disponible o es más vieja que `min_version`.
 4. **Hardware futuro sin romper la ABI:**
@@ -34,7 +34,7 @@ Este documento congela el contrato binario **ABI C v1** entre `pizza-kernel` (ES
 | **Punto de entrada** | `int32_t pizza_main(const PizzaApi *api, int32_t argc, const char *const *argv)` |
 | **Sección de entrada** | `.text.pizza_main` ubicada al inicio de `.text` (`ENTRY(pizza_main)`) |
 | **Código de salida** | `0` = éxito; distinto de `0` = código de error definido por la app (registrado en consola) |
-| **`argc` / `argv` en v0.3** | `argc == 1`, `argv[0]` apunta al nombre NUL-terminado del binario (hasta 64 B). Versiones futuras podrán entregar `argc > 1` sin romper ABI v1. |
+| **`argc` / `argv`** | Hasta **16 argumentos** NUL-terminados (`argc` en `1..=16`, con soporte de comillas simples y dobles); `argv[0]` es el nombre del binario (hasta 64 B) y el pool de argumentos soporta hasta 272 B. |
 
 ---
 
@@ -96,6 +96,7 @@ Todos los structs usan `#[repr(C)]` y alineación de 4 bytes en `riscv32imafc-un
 | `PizzaFileStat` | `FdStatOut` | `8 B` | `4` | `size@0`, `is_dir@4`, `_pad[3]@5` |
 | `PizzaDirEntry` | `FdDirOut` | `88 B` | `4` | `name[80]@0`, `name_len@80`, `is_dir@81`, `_pad[2]@82`, `size@84` |
 | `PizzaTelemetrySnapshot` | `TelemetrySnapshot` | `52 B` | `4` | `valid_mask@0`, `rtc_year@4`, `rtc_ok@11`, `_pad0@12` (+3 B pad), `vbus_mv@16`, `vbat_mv@20`, `bat_pct@24`, `accel_mg@28`, `temp_dc@34`, `gyro_mdps@36`, `updated_ms@48` |
+| `PizzaNetInfo` | `NetInfo` | `20 B` | `1` | `bound@0`, `ip[4]@4`, `subnet[4]@8`, `gateway[4]@12`, `dns[4]@16` |
 
 ### 5.2 Tablas de funciones (vtables)
 
@@ -109,7 +110,7 @@ Todos los structs usan `#[repr(C)]` y alineación de 4 bytes en `riscv32imafc-un
 | `PizzaAudioApi` | `0x0005` | `1` | `28 B` | `init@8` | `stop@24` |
 | `PizzaSmpApi` | `0x0006` | `1` | `20 B` | `hart_id@8` | `wait@16` |
 | `PizzaDeviceApi` | `0x0007` | `1` | `40 B` | `dev_open@8` | `pin_release@36` |
-| *(Reservado)* `IFACE_NET` | `0x0008` | — | — | Reservado para red síncrona | — |
+| `PizzaNetApi` (`IFACE_NET`) | `0x0008` | `2` | `60 B` | `status@8` (v1) / `tcp_connect@24` (v2) | `udp_close@56` |
 | *(Reservado)* Vendor | `0x8000..=0xFFFF` | — | — | Extensiones de placa/proyecto | — |
 
 ---
@@ -168,6 +169,20 @@ Todos los structs usan `#[repr(C)]` y alineación de 4 bytes en `riscv32imafc-un
   - `pin_claim(gpio)` asigna un pin libre a la app (`PIZZA_OK`), o rechaza con `PIZZA_ERR_NO_PERM` (reservado por el kernel) / `PIZZA_ERR_BUSY` (ya reclamado).
   - `pin_release(gpio)` libera un pin previamente reclamado por la app.
   - **Pines reservados por el kernel en reTerminal D1001 (`init_board_pins`):** `3, 4, 6..=18, 20..=23, 30..=33, 36..=48`. Los demás pines (`0, 1, 2, 5, 19, 24..=29, 34, 35, 49..=54`) arrancan como `PIN_FREE`.
+- **Dispositivos integrados registrados:** `"i2c0"`, `"i2c1"`, `"gpio"` (Fase 18) y `"usb_serial"` (Fase 20, ring ISR 2 KiB + RX 4 KiB + TX 64 B).
+
+### 6.9 `IFACE_NET` (`0x0008`, `PizzaNetApi` v2 — retrocompatible con v1)
+- Los offsets `0..24` (`version`, `struct_size`, `status`, `dns_resolve`, `ping`, `http_get_to_file`) permanecen congelados respecto de v1 (`query_interface(IFACE_NET, 1)` sigue funcionando sin recompilar).
+- **Extensión append-only v2 (Fase 21 — `query_interface(IFACE_NET, 2)`):** pool estático en `.bss` con **4 sockets TCP** (`2 KiB` RX / `1 KiB` TX / MSS TX `440 B` c/u) y **4 sockets UDP** (cola de 4 datagramas × `512 B`, payload TX máximo `458 B`, soporta broadcast `255.255.255.255`). Todos los sockets abiertos se cierran automáticamente en `AppExecGuard::drop`.
+  - `tcp_connect(ip, port, timeout_ms) -> sock (0..3) | < 0`: si `timeout_ms > 0`, espera cooperativamente hasta `PIZZA_TCP_ESTABLISHED`; si `timeout_ms == 0`, retorna de inmediato en estado `PIZZA_TCP_CONNECTING`.
+  - `tcp_send(sock, data, len) -> bytes_queued (>= 0) | < 0`: encola sin bloquear y despacha segmentos de hasta `440 B` con retransmisión automática.
+  - `tcp_recv(sock, out, len) -> bytes_read (> 0) | 0 (sin datos aún) | PIZZA_ERR_NOT_READY (EOF) | PIZZA_ERR_IO (RST/abortado)`.
+  - `tcp_state(sock) -> PIZZA_TCP_CLOSED(0) | CONNECTING(1) | ESTABLISHED(2) | CLOSE_WAIT(3) | CLOSING(4)`.
+  - `tcp_close(sock) -> PIZZA_OK`: envía `FIN|ACK` si corresponde y libera el slot.
+  - `udp_open(local_port) -> sock (0..3) | < 0`: `local_port = 0` asigna puerto efímero (`49152..65535`).
+  - `udp_send_to(sock, ip, port, data, len) -> bytes_sent | < 0`: resuelve ARP automáticamente (hasta `500 ms` si la caché ARP está fría).
+  - `udp_recv_from(sock, out, len, out_ip, out_port) -> bytes_read (> 0) | 0 (sin datagramas)`.
+  - `udp_close(sock) -> PIZZA_OK`.
 
 ---
 
@@ -176,12 +191,13 @@ Todos los structs usan `#[repr(C)]` y alineación de 4 bytes en `riscv32imafc-un
 El kernel ejecuta cada binario dentro de `AppExecGuard::enter(kernel)` → `pizza_main(...)` → `drop(guard)`. Al retornar `pizza_main` (sea con código `0` o con error), el kernel garantiza automáticamente:
 
 1. Cierre de todos los file descriptors abiertos en `FdTable` (`close_all`).
-2. Cierre de todos los dispositivos abiertos vía `PizzaDeviceApi` (`close_all_devices`).
-3. Liberación de todos los pines marcados como `PIN_OWNER_APP` (`release_all_app_pins`).
-4. Salida de `ActiveView::App` si la app adquirió la pantalla y no llamó a `release()`.
-5. Reinicio de `APP_HEAP` (`app_arena::reset()`).
+2. Cierre de todos los sockets TCP/UDP abiertos en `IFACE_NET` v2 (`SockOp::CloseAll`, enviando `FIN|ACK` si corresponde).
+3. Cierre de todos los dispositivos abiertos vía `PizzaDeviceApi` (`close_all_devices`).
+4. Liberación de todos los pines marcados como `PIN_OWNER_APP` (`release_all_app_pins`).
+5. Salida de `ActiveView::App` si la app adquirió la pantalla y no llamó a `release()`.
+6. Reinicio de `APP_HEAP` (`app_arena::reset()`).
 
-**Responsabilidad de la app:** en bucles largos, llamar periódicamente a `api->yield_kernel()`, `api->sleep_ms(...)` o `input->poll(...)` para que el kernel procese interrupciones, timers y watchdog cooperativo. Nunca mantener secciones críticas globales cruzando `wfi()`.
+**Responsabilidad de la app y rescate de emergencia:** en bucles largos, llamar periódicamente a `api->yield_kernel()`, `api->sleep_ms(...)` o `input->poll(...)`. Como respaldo ante bloqueos en `ActiveView::App`, `disp->present()` y `dev_read("usb_serial")` bombean cooperativamente el kernel (al menos cada 5 ms), **5× `Ctrl+C` (`0x03`) consecutivos** en `COM4` inyectan `INPUT_POWER_BTN` (o reinician en `500 ms` si Core 0 no responde) y mantener el botón físico **POWER >= 3 s** dispara un reinicio directo desde la ISR de `TIMG0`. Nunca mantener secciones críticas globales cruzando `wfi()`.
 
 ---
 

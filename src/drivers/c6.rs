@@ -147,7 +147,12 @@ pub struct EspC6 {
     pending_wifi: Option<PendingWifiAction>,
     net: NetStack,
     pending_wget: Option<PendingWget>,
+    connect_target: Option<WifiConnectRequest>,
+    connect_retries_left: u8,
 }
+
+const WIFI_CONNECT_MAX_RETRIES: u8 = 3;
+const WIFI_RETRY_DELAY_MS: u64 = 1200;
 
 impl EspC6 {
     #[allow(clippy::too_many_arguments)]
@@ -186,6 +191,8 @@ impl EspC6 {
             pending_wifi: None,
             net: NetStack::new(),
             pending_wget: None,
+            connect_target: None,
+            connect_retries_left: 0,
         }
     }
 
@@ -208,6 +215,8 @@ impl EspC6 {
         self.sta_connected = false;
         self.last_rx_ms = 0;
         self.rpc_tlv_len = 0;
+        self.connect_target = None;
+        self.connect_retries_left = 0;
         self.wifi_op = WifiOp::Idle;
         self.pending_wifi = None;
         self.net.on_link_down();
@@ -837,6 +846,31 @@ impl EspC6 {
         }
     }
 
+    fn schedule_wifi_retry(&mut self, now: u64, reason: &str) {
+        if let Some(req) = self.connect_target {
+            if self.connect_retries_left > 0 {
+                let attempt = (WIFI_CONNECT_MAX_RETRIES - self.connect_retries_left) + 2;
+                self.connect_retries_left -= 1;
+                console::warn!(
+                    "wifi",
+                    "{} — reintentando '{}' (intento {}/{}) en {} ms...",
+                    reason,
+                    req.ssid.as_str(),
+                    attempt,
+                    WIFI_CONNECT_MAX_RETRIES + 1,
+                    WIFI_RETRY_DELAY_MS,
+                );
+                self.wifi_op = WifiOp::ConnectDelayAfterDisc {
+                    req,
+                    ready_ms: now + WIFI_RETRY_DELAY_MS,
+                };
+                return;
+            }
+            self.connect_target = None;
+        }
+        console::warn!("wifi", "{}", reason);
+    }
+
     fn begin_wifi_connect(&mut self, creq: WifiConnectRequest) {
         console::info!("wifi", "Conectando a '{}'...", creq.ssid.as_str());
         let mut req = [0u8; 192];
@@ -849,7 +883,10 @@ impl EspC6 {
                     deadline_ms: system::uptime_ms() + 2000,
                 };
             }
-            Err(e) => console::warn!("wifi", "Error enviando WifiSetConfig: {:?}", e),
+            Err(e) => {
+                console::warn!("wifi", "Error enviando WifiSetConfig: {:?}", e);
+                self.schedule_wifi_retry(system::uptime_ms(), "Error enviando WifiSetConfig");
+            }
         }
     }
 
@@ -877,6 +914,8 @@ impl EspC6 {
     }
 
     fn wifi_disconnect(&mut self) {
+        self.connect_target = None;
+        self.connect_retries_left = 0;
         if !self.wifi_started {
             console::info!("wifi", "Wi-Fi no iniciado");
             return;
@@ -1022,21 +1061,21 @@ impl EspC6 {
             }
             WifiOp::ConnectWaitSetConfig { uid, deadline_ms } => {
                 if now >= deadline_ms {
-                    console::warn!("wifi", "Timeout en WifiSetConfig");
+                    self.schedule_wifi_retry(now, "Timeout en WifiSetConfig");
                 } else {
                     self.wifi_op = WifiOp::ConnectWaitSetConfig { uid, deadline_ms };
                 }
             }
             WifiOp::ConnectWaitStart { uid, deadline_ms } => {
                 if now >= deadline_ms {
-                    console::warn!("wifi", "Timeout en WifiConnect");
+                    self.schedule_wifi_retry(now, "Timeout en WifiConnect");
                 } else {
                     self.wifi_op = WifiOp::ConnectWaitStart { uid, deadline_ms };
                 }
             }
             WifiOp::ConnectWaitEvent { deadline_ms } => {
                 if now >= deadline_ms {
-                    console::warn!("wifi", "Sin confirmacion de asociacion Wi-Fi (timeout)");
+                    self.schedule_wifi_retry(now, "Sin confirmacion de asociacion Wi-Fi (timeout)");
                 } else {
                     self.wifi_op = WifiOp::ConnectWaitEvent { deadline_ms };
                 }
@@ -1118,11 +1157,15 @@ impl EspC6 {
 
             self.handle_async_event(env.msg_id, env.payload);
 
-            if matches!(self.wifi_op, WifiOp::ConnectWaitEvent { .. })
-                && (env.msg_id == c6_proto::RPC_EVENT_STA_CONNECTED
-                    || env.msg_id == c6_proto::RPC_EVENT_STA_DISCONNECTED)
-            {
-                self.wifi_op = WifiOp::Idle;
+            if matches!(self.wifi_op, WifiOp::ConnectWaitEvent { .. }) {
+                if env.msg_id == c6_proto::RPC_EVENT_STA_CONNECTED {
+                    self.wifi_op = WifiOp::Idle;
+                    self.connect_target = None;
+                    self.connect_retries_left = 0;
+                } else if env.msg_id == c6_proto::RPC_EVENT_STA_DISCONNECTED {
+                    self.wifi_op = WifiOp::Idle;
+                    self.schedule_wifi_retry(now, "Asociacion Wi-Fi fallida/desconectada");
+                }
             }
             return;
         }
@@ -1352,6 +1395,7 @@ impl EspC6 {
                 let rc = c6_proto::decode_resp_field1(env.payload);
                 if rc != 0 {
                     console::warn!("wifi", "WifiSetConfig rechazo config (rc={})", rc);
+                    self.schedule_wifi_retry(now, "WifiSetConfig rechazo config");
                     return;
                 }
                 let mut req = [0u8; 32];
@@ -1373,6 +1417,7 @@ impl EspC6 {
                 let rc = c6_proto::decode_resp_field1(env.payload);
                 if rc != 0 {
                     console::warn!("wifi", "WifiConnect devolvio error rc={}", rc);
+                    self.schedule_wifi_retry(now, "WifiConnect devolvio error");
                 } else {
                     self.wifi_op = WifiOp::ConnectWaitEvent {
                         deadline_ms: now + 10_000,
@@ -1511,6 +1556,8 @@ impl Slice for EspC6 {
                 WifiCommand::Mac => self.start_wifi_command(PendingWifiAction::Mac),
                 WifiCommand::Scan => self.start_wifi_command(PendingWifiAction::Scan),
                 WifiCommand::Connect(req) => {
+                    self.connect_target = Some(**req);
+                    self.connect_retries_left = WIFI_CONNECT_MAX_RETRIES;
                     self.start_wifi_command(PendingWifiAction::Connect(**req));
                 }
                 WifiCommand::Disconnect => self.wifi_disconnect(),
@@ -1586,6 +1633,14 @@ impl Slice for EspC6 {
                         let mut tx = TxQueue::new();
                         self.net.on_stream_ack(ok, system::uptime_ms(), &mut tx);
                         self.flush_tx(&tx);
+                    }
+                }
+                NetCommand::SocketSync => {
+                    if let Some(op) = crate::kernel::runtime::net_sock::take_req() {
+                        let mut tx = TxQueue::new();
+                        let rc = self.net.handle_sock_op(op, system::uptime_ms(), &mut tx);
+                        self.flush_tx(&tx);
+                        crate::kernel::runtime::net_sock::set_result(rc);
                     }
                 }
             },

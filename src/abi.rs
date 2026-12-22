@@ -18,7 +18,7 @@ mod contract;
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use critical_section::Mutex;
 
@@ -28,7 +28,9 @@ use alloc::boxed::Box;
 use crate::kernel::{
     AudioCommand, CompositorCommand, DisplayCommand, Event, ExpanderCommand, FsCommand, FsStr,
     Kernel, LedAction, LedColor, NetCommand, Orientation, WgetRequest,
-    runtime::{self, AppSurface, FdDirOut, FdOp, FdStatOut, InputEvent, NetInfo, TelemetrySnapshot},
+    runtime::{
+        self, AppSurface, FdDirOut, FdOp, FdStatOut, InputEvent, NetInfo, SockOp, TelemetrySnapshot,
+    },
 };
 use crate::platform::{
     console,
@@ -63,7 +65,14 @@ pub const IFACE_TELEMETRY: u32 = 0x0004;
 pub const IFACE_AUDIO: u32 = 0x0005;
 pub const IFACE_SMP: u32 = 0x0006;
 pub const IFACE_DEVICE: u32 = 0x0007;
-pub const IFACE_NET: u32 = 0x0008; // Reservado para fachada síncrona de red
+pub const IFACE_NET: u32 = 0x0008; // Red síncrona + sockets TCP/UDP (v2)
+
+// Estados de socket TCP (`IFACE_NET` v2)
+pub const PIZZA_TCP_CLOSED: i32 = crate::net::TCP_STATE_CLOSED;
+pub const PIZZA_TCP_CONNECTING: i32 = crate::net::TCP_STATE_CONNECTING;
+pub const PIZZA_TCP_ESTABLISHED: i32 = crate::net::TCP_STATE_ESTABLISHED;
+pub const PIZZA_TCP_CLOSE_WAIT: i32 = crate::net::TCP_STATE_CLOSE_WAIT;
+pub const PIZZA_TCP_CLOSING: i32 = crate::net::TCP_STATE_CLOSING;
 
 // Niveles de log C
 pub const LOG_INFO: u32 = 0;
@@ -250,6 +259,28 @@ pub struct PizzaNetApi {
         dst_len: usize,
         timeout_ms: u32,
     ) -> i32,
+    // --- Extensión append-only `IFACE_NET` v2 (sockets TCP/UDP no bloqueantes) ---
+    pub tcp_connect: extern "C" fn(ip_ptr: *const u8, port: u16, timeout_ms: u32) -> i32,
+    pub tcp_send: extern "C" fn(sock: i32, data_ptr: *const u8, data_len: usize) -> i32,
+    pub tcp_recv: extern "C" fn(sock: i32, out_ptr: *mut u8, out_len: usize) -> i32,
+    pub tcp_close: extern "C" fn(sock: i32) -> i32,
+    pub tcp_state: extern "C" fn(sock: i32) -> i32,
+    pub udp_open: extern "C" fn(local_port: u16) -> i32,
+    pub udp_send_to: extern "C" fn(
+        sock: i32,
+        ip_ptr: *const u8,
+        port: u16,
+        data_ptr: *const u8,
+        data_len: usize,
+    ) -> i32,
+    pub udp_recv_from: extern "C" fn(
+        sock: i32,
+        out_ptr: *mut u8,
+        out_len: usize,
+        out_ip: *mut u8,
+        out_port: *mut u16,
+    ) -> i32,
+    pub udp_close: extern "C" fn(sock: i32) -> i32,
 }
 
 // ---------------------------------------------------------------------------
@@ -442,7 +473,69 @@ pub fn init_board_pins() {
             }
         }
     });
+    let _ = register_device(
+        "usb_serial",
+        DeviceOps {
+            open: usb_serial_open,
+            close: usb_serial_close,
+            ioctl: usb_serial_ioctl,
+            read: usb_serial_read,
+            write: usb_serial_write,
+        },
+    );
 }
+const IOCTL_USB_SERIAL_AVAILABLE: u32 = 0x01;
+const IOCTL_USB_SERIAL_FLUSH: u32 = 0x02;
+
+fn usb_serial_drain_isr() {
+    while let Some(b) = crate::platform::usb_rx::take_byte() {
+        runtime::usb_serial::push(b);
+    }
+}
+
+fn usb_serial_open() -> i32 {
+    if !runtime::usb_serial::claim() {
+        return PIZZA_ERR_BUSY;
+    }
+    while crate::platform::usb_rx::take_byte().is_some() {}
+    PIZZA_OK
+}
+
+fn usb_serial_close() -> i32 {
+    runtime::usb_serial::release();
+    PIZZA_OK
+}
+
+fn usb_serial_read(out: &mut [u8]) -> i32 {
+    usb_serial_drain_isr();
+    pump_kernel_throttled();
+    runtime::usb_serial::pop_slice(out) as i32
+}
+
+fn usb_serial_write(data: &[u8]) -> i32 {
+    crate::platform::usb_rx::write_bytes(data) as i32
+}
+
+fn usb_serial_ioctl(cmd: u32, arg: &mut [u8]) -> i32 {
+    match cmd {
+        IOCTL_USB_SERIAL_AVAILABLE => {
+            if arg.len() < 4 {
+                return PIZZA_ERR_INVALID;
+            }
+            usb_serial_drain_isr();
+            let avail = runtime::usb_serial::available() as u32;
+            arg[..4].copy_from_slice(&avail.to_le_bytes());
+            PIZZA_OK
+        }
+        IOCTL_USB_SERIAL_FLUSH => {
+            while crate::platform::usb_rx::take_byte().is_some() {}
+            runtime::usb_serial::clear();
+            PIZZA_OK
+        }
+        _ => PIZZA_ERR_UNSUPPORTED,
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // Backend VFS enchufable + Contexto RAII de ejecución de una app `/bin`
@@ -464,6 +557,18 @@ pub struct FsBackend {
 
 static FS_BACKEND: Mutex<RefCell<Option<FsBackend>>> = Mutex::new(RefCell::new(None));
 static ACTIVE_KERNEL: AtomicUsize = AtomicUsize::new(0);
+static LAST_PUMP_MS: AtomicU32 = AtomicU32::new(0);
+
+/// Garantiza bombeo cooperativo del kernel (touch, timers, red, rescate) al menos cada 5 ms
+/// incluso si la app omite `sleep_ms()` / `yield_kernel()` bajo render o I/O pesado.
+fn pump_kernel_throttled() {
+    let now = system::uptime_ms() as u32;
+    let prev = LAST_PUMP_MS.load(Ordering::Relaxed);
+    if now.wrapping_sub(prev) >= 5 {
+        LAST_PUMP_MS.store(now, Ordering::Relaxed);
+        let _ = with_kernel(|k| k.poll_once());
+    }
+}
 
 /// Registra el backend VFS síncrono (invocado por el loader/storage sin acoplar `abi` a `drivers`).
 pub fn register_fs_backend(backend: FsBackend) {
@@ -491,6 +596,7 @@ impl Drop for AppExecGuard {
         if let Some(fs) = critical_section::with(|cs| *FS_BACKEND.borrow_ref(cs)) {
             (fs.close_all)();
         }
+        let _ = dispatch_sock_op(SockOp::CloseAll);
         close_all_devices();
         release_all_app_pins();
         if runtime::display::is_app_active() {
@@ -698,10 +804,12 @@ extern "C" fn abi_display_present(dirty_offset: u32, dirty_len: u32) -> i32 {
     if !runtime::display::is_app_active() {
         return PIZZA_ERR_NO_PERM;
     }
-    emit_and_dispatch(Event::Display(DisplayCommand::AppPresent {
+    let rc = emit_and_dispatch(Event::Display(DisplayCommand::AppPresent {
         dirty_offset,
         dirty_len,
-    }))
+    }));
+    pump_kernel_throttled();
+    rc
 }
 
 extern "C" fn abi_display_set_orientation(orient: u8) -> i32 {
@@ -1244,13 +1352,162 @@ extern "C" fn abi_net_http_get_to_file(
     }
 }
 
+fn dispatch_sock_op(op: SockOp) -> i32 {
+    runtime::net_sock::set_req(op);
+    let rc = emit_and_dispatch(Event::Net(NetCommand::SocketSync));
+    if rc != PIZZA_OK {
+        let _ = runtime::net_sock::take_req();
+        return rc;
+    }
+    runtime::net_sock::take_result()
+}
+
+extern "C" fn abi_net_tcp_connect(ip_ptr: *const u8, port: u16, timeout_ms: u32) -> i32 {
+    if ip_ptr.is_null() || port == 0 {
+        return PIZZA_ERR_INVALID;
+    }
+    if runtime::net::info().bound == 0 {
+        return PIZZA_ERR_NOT_READY;
+    }
+    let ip = unsafe { [*ip_ptr, *ip_ptr.add(1), *ip_ptr.add(2), *ip_ptr.add(3)] };
+    let sock = dispatch_sock_op(SockOp::TcpConnect { ip, port });
+    if sock < 0 || timeout_ms == 0 {
+        return sock;
+    }
+    match poll_until(timeout_ms, || {
+        match dispatch_sock_op(SockOp::TcpState { sock }) {
+            PIZZA_TCP_ESTABLISHED => Some(Ok(sock)),
+            PIZZA_TCP_CLOSED | PIZZA_TCP_CLOSE_WAIT | PIZZA_TCP_CLOSING => Some(Err(PIZZA_ERR_IO)),
+            _ => None,
+        }
+    }) {
+        Some(Ok(s)) => s,
+        Some(Err(e)) => {
+            let _ = dispatch_sock_op(SockOp::TcpClose { sock });
+            e
+        }
+        None => {
+            let _ = dispatch_sock_op(SockOp::TcpClose { sock });
+            PIZZA_ERR_NOT_READY
+        }
+    }
+}
+
+extern "C" fn abi_net_tcp_send(sock: i32, data_ptr: *const u8, data_len: usize) -> i32 {
+    if data_len > 0 && data_ptr.is_null() {
+        return PIZZA_ERR_INVALID;
+    }
+    let _ = with_kernel(|k| k.poll_once());
+    dispatch_sock_op(SockOp::TcpSend {
+        sock,
+        data_ptr: data_ptr as usize,
+        data_len,
+    })
+}
+
+extern "C" fn abi_net_tcp_recv(sock: i32, out_ptr: *mut u8, out_len: usize) -> i32 {
+    if out_len > 0 && out_ptr.is_null() {
+        return PIZZA_ERR_INVALID;
+    }
+    let _ = with_kernel(|k| k.poll_once());
+    dispatch_sock_op(SockOp::TcpRecv {
+        sock,
+        out_ptr: out_ptr as usize,
+        out_len,
+    })
+}
+
+extern "C" fn abi_net_tcp_close(sock: i32) -> i32 {
+    dispatch_sock_op(SockOp::TcpClose { sock })
+}
+
+extern "C" fn abi_net_tcp_state(sock: i32) -> i32 {
+    let _ = with_kernel(|k| k.poll_once());
+    dispatch_sock_op(SockOp::TcpState { sock })
+}
+
+extern "C" fn abi_net_udp_open(local_port: u16) -> i32 {
+    if runtime::net::info().bound == 0 {
+        return PIZZA_ERR_NOT_READY;
+    }
+    dispatch_sock_op(SockOp::UdpOpen { local_port })
+}
+
+extern "C" fn abi_net_udp_send_to(
+    sock: i32,
+    ip_ptr: *const u8,
+    port: u16,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i32 {
+    if ip_ptr.is_null() || port == 0 || (data_len > 0 && data_ptr.is_null()) {
+        return PIZZA_ERR_INVALID;
+    }
+    if runtime::net::info().bound == 0 {
+        return PIZZA_ERR_NOT_READY;
+    }
+    let ip = unsafe { [*ip_ptr, *ip_ptr.add(1), *ip_ptr.add(2), *ip_ptr.add(3)] };
+    let op = SockOp::UdpSendTo {
+        sock,
+        ip,
+        port,
+        data_ptr: data_ptr as usize,
+        data_len,
+    };
+    let rc = dispatch_sock_op(op);
+    if rc != PIZZA_ERR_NOT_READY {
+        return rc;
+    }
+    // Si falló solo por caché ARP fría, esperar brevemente a que resuelva ARP y reintentar
+    match poll_until(500, || {
+        let r = dispatch_sock_op(op);
+        if r == PIZZA_ERR_NOT_READY { None } else { Some(r) }
+    }) {
+        Some(r) => r,
+        None => PIZZA_ERR_NOT_READY,
+    }
+}
+
+extern "C" fn abi_net_udp_recv_from(
+    sock: i32,
+    out_ptr: *mut u8,
+    out_len: usize,
+    out_ip: *mut u8,
+    out_port: *mut u16,
+) -> i32 {
+    if out_len > 0 && out_ptr.is_null() {
+        return PIZZA_ERR_INVALID;
+    }
+    let _ = with_kernel(|k| k.poll_once());
+    dispatch_sock_op(SockOp::UdpRecvFrom {
+        sock,
+        out_ptr: out_ptr as usize,
+        out_len,
+        out_ip_ptr: out_ip as usize,
+        out_port_ptr: out_port as usize,
+    })
+}
+
+extern "C" fn abi_net_udp_close(sock: i32) -> i32 {
+    dispatch_sock_op(SockOp::UdpClose { sock })
+}
+
 static NET_API: PizzaNetApi = PizzaNetApi {
-    version: 1,
+    version: 2,
     struct_size: size_of::<PizzaNetApi>() as u32,
     status: abi_net_status,
     dns_resolve: abi_net_dns_resolve,
     ping: abi_net_ping,
     http_get_to_file: abi_net_http_get_to_file,
+    tcp_connect: abi_net_tcp_connect,
+    tcp_send: abi_net_tcp_send,
+    tcp_recv: abi_net_tcp_recv,
+    tcp_close: abi_net_tcp_close,
+    tcp_state: abi_net_tcp_state,
+    udp_open: abi_net_udp_open,
+    udp_send_to: abi_net_udp_send_to,
+    udp_recv_from: abi_net_udp_recv_from,
+    udp_close: abi_net_udp_close,
 };
 
 // ---------------------------------------------------------------------------

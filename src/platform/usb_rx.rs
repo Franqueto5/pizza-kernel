@@ -1,7 +1,7 @@
 /// Recepción por interrupción de USB-Serial-JTAG (`USB_DEVICE`), desacoplada de `services/shell`.
 
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use critical_section::Mutex;
 use esp_hal::{
@@ -11,7 +11,7 @@ use esp_hal::{
     usb::usb_serial_jtag::UsbSerialJtag,
 };
 
-const RX_RING_SIZE: usize = 64;
+const RX_RING_SIZE: usize = 2048;
 
 struct RxRing {
     buf: [u8; RX_RING_SIZE],
@@ -49,8 +49,12 @@ impl RxRing {
 static USB_SERIAL: Mutex<RefCell<Option<UsbSerialJtag<'static, Blocking>>>> =
     Mutex::new(RefCell::new(None));
 
+const RESCUE_CTRL_C_COUNT: u8 = 5;
+
 static RX_RING: Mutex<RefCell<RxRing>> = Mutex::new(RefCell::new(RxRing::new()));
 static RX_PENDING: AtomicBool = AtomicBool::new(false);
+static CTRL_C_STREAK: AtomicU8 = AtomicU8::new(0);
+static RESCUE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Toma ownership de `USB_DEVICE` y habilita la interrupción de recepción RX.
 pub fn init(usb_device: USB_DEVICE<'static>) {
@@ -75,7 +79,40 @@ pub fn take_byte() -> Option<u8> {
 
 #[inline]
 pub fn has_pending() -> bool {
-    RX_PENDING.load(Ordering::Acquire)
+    RX_PENDING.load(Ordering::Acquire) || RESCUE_PENDING.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn is_rescue_pending() -> bool {
+    RESCUE_PENDING.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn take_rescue_pending() -> bool {
+    RESCUE_PENDING.swap(false, Ordering::AcqRel)
+}
+
+
+/// Escribe bytes crudos por USB-Serial-JTAG en paquetes de hasta 64 B.
+pub fn write_bytes(data: &[u8]) -> usize {
+    if data.is_empty() {
+        return 0;
+    }
+    let mut sent = 0usize;
+    for chunk in data.chunks(64) {
+        let ok = critical_section::with(|cs| {
+            if let Some(usb) = USB_SERIAL.borrow_ref_mut(cs).as_mut() {
+                usb.write(chunk).is_ok()
+            } else {
+                false
+            }
+        });
+        if !ok {
+            break;
+        }
+        sent += chunk.len();
+    }
+    sent
 }
 
 #[handler]
@@ -85,6 +122,17 @@ fn on_usb_rx() {
             let mut ring = RX_RING.borrow_ref_mut(cs);
             let mut got_any = false;
             while let Ok(byte) = usb.read_byte() {
+                if byte == 0x03 {
+                    let s = CTRL_C_STREAK.load(Ordering::Relaxed).saturating_add(1);
+                    if s >= RESCUE_CTRL_C_COUNT {
+                        CTRL_C_STREAK.store(0, Ordering::Relaxed);
+                        RESCUE_PENDING.store(true, Ordering::Release);
+                    } else {
+                        CTRL_C_STREAK.store(s, Ordering::Relaxed);
+                    }
+                } else {
+                    CTRL_C_STREAK.store(0, Ordering::Relaxed);
+                }
                 ring.push(byte);
                 got_any = true;
             }

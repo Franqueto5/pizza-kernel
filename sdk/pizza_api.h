@@ -259,6 +259,13 @@ typedef struct {
     uint8_t dns[4];
 } PizzaNetInfo;
 
+/* Estados de socket TCP (IFACE_NET v2) */
+#define PIZZA_TCP_CLOSED      0
+#define PIZZA_TCP_CONNECTING  1
+#define PIZZA_TCP_ESTABLISHED 2
+#define PIZZA_TCP_CLOSE_WAIT  3
+#define PIZZA_TCP_CLOSING     4
+
 typedef struct {
     uint32_t version;
     uint32_t struct_size;
@@ -266,6 +273,16 @@ typedef struct {
     int32_t (*dns_resolve)(const uint8_t *host, size_t host_len, uint32_t timeout_ms, uint8_t *out_ip);
     int32_t (*ping)(const uint8_t *ip, uint32_t timeout_ms);
     int32_t (*http_get_to_file)(const uint8_t *url, size_t url_len, const uint8_t *dst, size_t dst_len, uint32_t timeout_ms);
+    /* Extensión append-only IFACE_NET v2 (sockets TCP/UDP no bloqueantes) */
+    int32_t (*tcp_connect)(const uint8_t *ip, uint16_t port, uint32_t timeout_ms);
+    int32_t (*tcp_send)(int32_t sock, const uint8_t *data, size_t data_len);
+    int32_t (*tcp_recv)(int32_t sock, uint8_t *out, size_t out_len);
+    int32_t (*tcp_close)(int32_t sock);
+    int32_t (*tcp_state)(int32_t sock);
+    int32_t (*udp_open)(uint16_t local_port);
+    int32_t (*udp_send_to)(int32_t sock, const uint8_t *ip, uint16_t port, const uint8_t *data, size_t data_len);
+    int32_t (*udp_recv_from)(int32_t sock, uint8_t *out, size_t out_len, uint8_t *out_ip, uint16_t *out_port);
+    int32_t (*udp_close)(int32_t sock);
 } PizzaNetApi;
 
 typedef int32_t (*PizzaEntryFn)(const PizzaApi *api, int32_t argc, const char *const *argv);
@@ -295,7 +312,7 @@ PIZZA_STATIC_ASSERT(sizeof(PizzaAudioApi)          == 28, "ABI v1: PizzaAudioApi
 PIZZA_STATIC_ASSERT(sizeof(PizzaSmpApi)            == 20, "ABI v1: PizzaSmpApi != 20 B");
 PIZZA_STATIC_ASSERT(sizeof(PizzaDeviceApi)         == 40, "ABI v1: PizzaDeviceApi != 40 B");
 PIZZA_STATIC_ASSERT(sizeof(PizzaNetInfo)           == 20, "ABI v1: PizzaNetInfo != 20 B");
-PIZZA_STATIC_ASSERT(sizeof(PizzaNetApi)            == 24, "ABI v1: PizzaNetApi != 24 B");
+PIZZA_STATIC_ASSERT(sizeof(PizzaNetApi)            == 60, "ABI v1/net-v2: PizzaNetApi != 60 B");
 #undef PIZZA_STATIC_ASSERT
 #endif
 

@@ -10,8 +10,12 @@ use esp_hal::{
     timer::{PeriodicTimer, timg::TimerGroup},
 };
 
+use crate::platform::{gpio_irq, system, usb_rx};
+
 const MEDIA_PERIOD_MS: u64 = 5;
 const IDLE_PERIOD_MS: u64 = 25;
+const POWER_HARD_REBOOT_MS: u32 = 3000;
+const USB_RESCUE_HARD_REBOOT_MS: u32 = 500;
 
 pub const MEDIA_SRC_VIDEO: u8 = 1 << 1;
 
@@ -30,6 +34,8 @@ static FAST_CNT: AtomicU32 = AtomicU32::new(0);
 static FAST_DIV: AtomicU32 = AtomicU32::new(1);
 static SUB_TICKS: AtomicU32 = AtomicU32::new(0);
 static SUB_DIV: AtomicU32 = AtomicU32::new(40);
+static PWR_HOLD_MS: AtomicU32 = AtomicU32::new(0);
+static USB_RESCUE_MS: AtomicU32 = AtomicU32::new(0);
 
 pub fn init(timg0: TIMG0<'static>, fast_period_ms: u64) {
     let fast_ms = fast_period_ms.max(IDLE_PERIOD_MS);
@@ -117,6 +123,11 @@ pub fn take_media_tick() -> bool {
 }
 
 #[inline]
+pub fn clear_usb_rescue_timer() {
+    USB_RESCUE_MS.store(0, Ordering::Release);
+}
+
+#[inline]
 pub fn has_pending() -> bool {
     MEDIA_TICK_PENDING.load(Ordering::Acquire)
         || FAST_TICK_PENDING.load(Ordering::Acquire)
@@ -131,7 +142,36 @@ fn on_tick() {
         }
     });
 
-    if MEDIA_ACTIVE_MASK.load(Ordering::Acquire) != 0 {
+    let media_on = MEDIA_ACTIVE_MASK.load(Ordering::Acquire) != 0;
+    let step_ms = if media_on {
+        MEDIA_PERIOD_MS as u32
+    } else {
+        IDLE_PERIOD_MS as u32
+    };
+
+    // Escape físico irrompible: POWER mantenido >= 3 s reinicia incluso con Core 0 trabado
+    if gpio_irq::is_power_button_held() {
+        let held = PWR_HOLD_MS.load(Ordering::Relaxed).saturating_add(step_ms);
+        if held >= POWER_HARD_REBOOT_MS {
+            system::reboot();
+        }
+        PWR_HOLD_MS.store(held, Ordering::Relaxed);
+    } else if PWR_HOLD_MS.load(Ordering::Relaxed) != 0 {
+        PWR_HOLD_MS.store(0, Ordering::Relaxed);
+    }
+
+    // Escape por COM4 (5x Ctrl+C): si Core 0 no bombea poll_once en 500 ms, reinicio seguro
+    if usb_rx::is_rescue_pending() {
+        let elapsed = USB_RESCUE_MS.load(Ordering::Relaxed).saturating_add(step_ms);
+        if elapsed >= USB_RESCUE_HARD_REBOOT_MS {
+            system::reboot();
+        }
+        USB_RESCUE_MS.store(elapsed, Ordering::Relaxed);
+    } else if USB_RESCUE_MS.load(Ordering::Relaxed) != 0 {
+        USB_RESCUE_MS.store(0, Ordering::Relaxed);
+    }
+
+    if media_on {
         MEDIA_TICK_PENDING.store(true, Ordering::Release);
     }
 

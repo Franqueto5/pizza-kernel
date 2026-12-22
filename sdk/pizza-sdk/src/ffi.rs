@@ -374,6 +374,12 @@ impl NetInfo {
     }
 }
 
+pub const TCP_STATE_CLOSED: i32 = 0;
+pub const TCP_STATE_CONNECTING: i32 = 1;
+pub const TCP_STATE_ESTABLISHED: i32 = 2;
+pub const TCP_STATE_CLOSE_WAIT: i32 = 3;
+pub const TCP_STATE_CLOSING: i32 = 4;
+
 #[repr(C)]
 pub struct PizzaNetApi {
     pub version: u32,
@@ -393,6 +399,27 @@ pub struct PizzaNetApi {
         dst_len: usize,
         timeout_ms: u32,
     ) -> i32,
+    pub tcp_connect: extern "C" fn(ip_ptr: *const u8, port: u16, timeout_ms: u32) -> i32,
+    pub tcp_send: extern "C" fn(sock: i32, data_ptr: *const u8, data_len: usize) -> i32,
+    pub tcp_recv: extern "C" fn(sock: i32, out_ptr: *mut u8, out_len: usize) -> i32,
+    pub tcp_close: extern "C" fn(sock: i32) -> i32,
+    pub tcp_state: extern "C" fn(sock: i32) -> i32,
+    pub udp_open: extern "C" fn(local_port: u16) -> i32,
+    pub udp_send_to: extern "C" fn(
+        sock: i32,
+        ip_ptr: *const u8,
+        port: u16,
+        data_ptr: *const u8,
+        data_len: usize,
+    ) -> i32,
+    pub udp_recv_from: extern "C" fn(
+        sock: i32,
+        out_ptr: *mut u8,
+        out_len: usize,
+        out_ip: *mut u8,
+        out_port: *mut u16,
+    ) -> i32,
+    pub udp_close: extern "C" fn(sock: i32) -> i32,
 }
 
 // Verificación en compilación de layout congelado RV32 (espejo de src/abi/contract.rs)
@@ -417,5 +444,8 @@ const _: () = {
     assert!(size_of::<PizzaSmpApi>() == 20);
     assert!(size_of::<PizzaDeviceApi>() == 40);
     assert!(size_of::<NetInfo>() == 20 && align_of::<NetInfo>() == 1);
-    assert!(size_of::<PizzaNetApi>() == 24);
+    assert!(size_of::<PizzaNetApi>() == 60);
 };
+
+pub const IOCTL_USB_SERIAL_AVAILABLE: u32 = 0x01;
+pub const IOCTL_USB_SERIAL_FLUSH: u32 = 0x02;

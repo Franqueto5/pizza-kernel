@@ -49,9 +49,12 @@ pub mod map {
     pub const VIDEO_PCM_RING_CAP: usize = 1024 * 1024;
 
     // 24..32 MiB: Superficie decodificada para Display (2 slots de 4 MiB en video)
+    // Mientras corre una app `/bin` (sin video activo), los primeros 2 MiB actúan como
+    // shadow framebuffer estable (`APP_SHADOW_FB_OFFSET`) para abstraer el ping-pong FB0/FB1.
     pub const MEDIA_RGB_OFFSET: usize = 24 * 1024 * 1024;
     pub const MEDIA_RGB_MAX: usize = 8 * 1024 * 1024;
     pub const MEDIA_RGB_SLOT_BYTES: usize = 4 * 1024 * 1024;
+    pub const APP_SHADOW_FB_OFFSET: usize = MEDIA_RGB_OFFSET;
 
     // Invariantes verificadas en tiempo de compilación (C1-03)
     const _: () = {
@@ -79,6 +82,8 @@ pub mod map {
         assert!(VIDEO_PCM_RING_OFFSET + VIDEO_PCM_RING_CAP <= MEDIA_RAW_OFFSET + MEDIA_RAW_MAX);
         assert!(MEDIA_RAW_OFFSET + MEDIA_RAW_MAX <= MEDIA_RGB_OFFSET);
         assert!(MEDIA_RGB_SLOT_BYTES * 2 <= MEDIA_RGB_MAX);
+        assert!(APP_SHADOW_FB_OFFSET % 64 == 0);
+        assert!(APP_SHADOW_FB_OFFSET + FB_BYTES <= MEDIA_RGB_OFFSET + MEDIA_RGB_MAX);
         assert!(MEDIA_RGB_OFFSET + MEDIA_RGB_MAX <= TOTAL_BYTES);
     };
 }

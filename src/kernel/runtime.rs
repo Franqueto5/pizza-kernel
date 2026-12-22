@@ -615,6 +615,81 @@ pub mod net {
     }
 }
 
+/// Operación de socket TCP/UDP síncrona puenteada de `abi` hacia `drivers/c6` (`NetStack`)
+/// vía `NetCommand::SocketSync` (cero acoplamiento `abi -> drivers`).
+#[derive(Clone, Copy)]
+pub enum SockOp {
+    TcpConnect {
+        ip: [u8; 4],
+        port: u16,
+    },
+    TcpSend {
+        sock: i32,
+        data_ptr: usize,
+        data_len: usize,
+    },
+    TcpRecv {
+        sock: i32,
+        out_ptr: usize,
+        out_len: usize,
+    },
+    TcpClose {
+        sock: i32,
+    },
+    TcpState {
+        sock: i32,
+    },
+    UdpOpen {
+        local_port: u16,
+    },
+    UdpSendTo {
+        sock: i32,
+        ip: [u8; 4],
+        port: u16,
+        data_ptr: usize,
+        data_len: usize,
+    },
+    UdpRecvFrom {
+        sock: i32,
+        out_ptr: usize,
+        out_len: usize,
+        out_ip_ptr: usize,
+        out_port_ptr: usize,
+    },
+    UdpClose {
+        sock: i32,
+    },
+    CloseAll,
+}
+
+pub mod net_sock {
+    use super::*;
+
+    static REQ: Mutex<RefCell<Option<SockOp>>> = Mutex::new(RefCell::new(None));
+    static RESULT: Mutex<RefCell<i32>> = Mutex::new(RefCell::new(-7)); // PIZZA_ERR_NOT_READY
+
+    pub fn set_req(op: SockOp) {
+        critical_section::with(|cs| {
+            *REQ.borrow_ref_mut(cs) = Some(op);
+            *RESULT.borrow_ref_mut(cs) = -7;
+        });
+    }
+
+    pub fn take_req() -> Option<SockOp> {
+        critical_section::with(|cs| REQ.borrow_ref_mut(cs).take())
+    }
+
+    pub fn set_result(rc: i32) {
+        critical_section::with(|cs| {
+            *RESULT.borrow_ref_mut(cs) = rc;
+        });
+    }
+
+    pub fn take_result() -> i32 {
+        critical_section::with(|cs| *RESULT.borrow_ref(cs))
+    }
+}
+
 /// Cola de ejecución secuencial y no bloqueante para `/cfg/init.rc` + staging de guardado.
 pub mod init_rc {
     use super::*;
@@ -757,5 +832,100 @@ pub mod init_rc {
             s.len = 0;
             Some(n)
         })
+    }
+}
+
+/// Buffer circular de bytes de alta capacidad (4 KiB) para el dispositivo `"usb_serial"`.
+/// Mientras esté abierto por una app `/bin`, los bytes RX de USB-Serial-JTAG van directo aquí
+/// sin pasar por el `EventBus` ni saturar la cola de 32 eventos de `INPUT_KEY_BYTE`.
+pub mod usb_serial {
+    use super::*;
+
+    pub const RX_CAP: usize = 4096;
+
+    struct ByteRing {
+        buf: [u8; RX_CAP],
+        head: usize,
+        tail: usize,
+        len: usize,
+    }
+
+    impl ByteRing {
+        const fn new() -> Self {
+            Self {
+                buf: [0u8; RX_CAP],
+                head: 0,
+                tail: 0,
+                len: 0,
+            }
+        }
+    }
+
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    static RING: Mutex<RefCell<ByteRing>> = Mutex::new(RefCell::new(ByteRing::new()));
+
+    #[inline]
+    pub fn is_claimed() -> bool {
+        CLAIMED.load(Ordering::Acquire)
+    }
+
+    pub fn claim() -> bool {
+        if CLAIMED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        clear();
+        true
+    }
+
+    pub fn release() {
+        CLAIMED.store(false, Ordering::Release);
+        clear();
+    }
+
+    pub fn clear() {
+        critical_section::with(|cs| {
+            let mut r = RING.borrow_ref_mut(cs);
+            r.head = 0;
+            r.tail = 0;
+            r.len = 0;
+        });
+    }
+
+    pub fn push(byte: u8) {
+        critical_section::with(|cs| {
+            let mut r = RING.borrow_ref_mut(cs);
+            if r.len == RX_CAP {
+                r.head = (r.head + 1) % RX_CAP;
+                r.len -= 1;
+            }
+            let t = r.tail;
+            r.buf[t] = byte;
+            r.tail = (t + 1) % RX_CAP;
+            r.len += 1;
+        });
+    }
+
+    pub fn pop_slice(out: &mut [u8]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        critical_section::with(|cs| {
+            let mut r = RING.borrow_ref_mut(cs);
+            let n = out.len().min(r.len);
+            for slot in out.iter_mut().take(n) {
+                let h = r.head;
+                *slot = r.buf[h];
+                r.head = (h + 1) % RX_CAP;
+            }
+            r.len -= n;
+            n
+        })
+    }
+
+    pub fn available() -> usize {
+        critical_section::with(|cs| RING.borrow_ref(cs).len)
     }
 }

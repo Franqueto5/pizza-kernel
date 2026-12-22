@@ -315,6 +315,18 @@ impl Display {
         check((self.raw.present)(dirty_offset, dirty_len))
     }
 
+    /// Presenta el backbuffer y refresca `surf` con el puntero del nuevo backbuffer (doble buffer ping-pong).
+    pub fn present_and_swap(
+        &self,
+        surf: &mut AppSurface,
+        dirty_offset: u32,
+        dirty_len: u32,
+    ) -> Result<()> {
+        self.present(dirty_offset, dirty_len)?;
+        *surf = self.surface()?;
+        Ok(())
+    }
+
     pub fn present_all(&self) -> Result<()> {
         self.present(0, 0)
     }
@@ -598,6 +610,11 @@ impl Device {
     pub fn open_gpio(&self) -> Result<GpioDev> {
         Ok(GpioDev(self.open("gpio")?))
     }
+
+    /// Abre el canal binario `"usb_serial"` (ring RX 4 KiB + TX crudo, ideal para streaming >100 Hz).
+    pub fn open_usb_serial(&self) -> Result<UsbSerial> {
+        Ok(UsbSerial(self.open("usb_serial")?))
+    }
 }
 
 impl I2cDev {
@@ -663,6 +680,33 @@ impl GpioDev {
     }
 }
 
+
+/// Canal serie binario de alta capacidad sobre USB-Serial-JTAG (`"usb_serial"`).
+/// Mientras esté abierto, los bytes RX van directo a un ring de 4 KiB sin saturar `InputEvent`.
+pub struct UsbSerial(DevHandle);
+
+impl UsbSerial {
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+        self.0.read(out)
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Result<usize> {
+        self.0.write(data)
+    }
+
+    pub fn available(&mut self) -> Result<u32> {
+        let mut arg = [0u8; 4];
+        self.0.ioctl(ffi::IOCTL_USB_SERIAL_AVAILABLE, &mut arg)?;
+        Ok(u32::from_le_bytes(arg))
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        let mut empty = [];
+        self.0.ioctl(ffi::IOCTL_USB_SERIAL_FLUSH, &mut empty)?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Net {
     raw: &'static ffi::PizzaNetApi,
@@ -702,6 +746,117 @@ impl Net {
             timeout_ms,
         ))?;
         Ok(n as u32)
+    }
+
+    /// Abre una conexión TCP (`IFACE_NET` v2). Si `timeout_ms > 0`, espera hasta `ESTABLISHED`.
+    pub fn tcp_connect(&self, ip: [u8; 4], port: u16, timeout_ms: u32) -> Result<TcpStream> {
+        if self.raw.version < 2 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        let sock = check_val((self.raw.tcp_connect)(ip.as_ptr(), port, timeout_ms))?;
+        Ok(TcpStream {
+            raw: self.raw,
+            sock,
+        })
+    }
+
+    /// Abre un socket UDP (`IFACE_NET` v2). `local_port = 0` asigna un puerto efímero.
+    pub fn udp_open(&self, local_port: u16) -> Result<UdpSocket> {
+        if self.raw.version < 2 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        let sock = check_val((self.raw.udp_open)(local_port))?;
+        Ok(UdpSocket {
+            raw: self.raw,
+            sock,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpState {
+    Closed,
+    Connecting,
+    Established,
+    CloseWait,
+    Closing,
+}
+
+pub struct TcpStream {
+    raw: &'static ffi::PizzaNetApi,
+    sock: i32,
+}
+
+impl TcpStream {
+    pub fn send(&self, data: &[u8]) -> Result<usize> {
+        let n = check_val((self.raw.tcp_send)(self.sock, data.as_ptr(), data.len()))?;
+        Ok(n as usize)
+    }
+
+    /// Lectura no bloqueante: `Ok(0)` si aún no hay datos, `Err(PizzaError(PIZZA_ERR_NOT_READY))` en EOF.
+    pub fn recv(&self, out: &mut [u8]) -> Result<usize> {
+        let n = check_val((self.raw.tcp_recv)(self.sock, out.as_mut_ptr(), out.len()))?;
+        Ok(n as usize)
+    }
+
+    pub fn state(&self) -> Result<TcpState> {
+        let st = check_val((self.raw.tcp_state)(self.sock))?;
+        Ok(match st {
+            ffi::TCP_STATE_CONNECTING => TcpState::Connecting,
+            ffi::TCP_STATE_ESTABLISHED => TcpState::Established,
+            ffi::TCP_STATE_CLOSE_WAIT => TcpState::CloseWait,
+            ffi::TCP_STATE_CLOSING => TcpState::Closing,
+            _ => TcpState::Closed,
+        })
+    }
+}
+
+impl Drop for TcpStream {
+    fn drop(&mut self) {
+        let _ = (self.raw.tcp_close)(self.sock);
+    }
+}
+
+pub struct UdpSocket {
+    raw: &'static ffi::PizzaNetApi,
+    sock: i32,
+}
+
+impl UdpSocket {
+    /// Envía un datagrama UDP (hasta 458 B). Devuelve bytes enviados.
+    pub fn send_to(&self, ip: [u8; 4], port: u16, data: &[u8]) -> Result<usize> {
+        let n = check_val((self.raw.udp_send_to)(
+            self.sock,
+            ip.as_ptr(),
+            port,
+            data.as_ptr(),
+            data.len(),
+        ))?;
+        Ok(n as usize)
+    }
+
+    /// Lectura no bloqueante: `Ok(None)` si no hay datagramas pendientes.
+    pub fn recv_from(&self, out: &mut [u8]) -> Result<Option<(usize, [u8; 4], u16)>> {
+        let mut src_ip = [0u8; 4];
+        let mut src_port = 0u16;
+        let n = check_val((self.raw.udp_recv_from)(
+            self.sock,
+            out.as_mut_ptr(),
+            out.len(),
+            src_ip.as_mut_ptr(),
+            &mut src_port,
+        ))?;
+        if n == 0 {
+            Ok(None)
+        } else {
+            Ok(Some((n as usize, src_ip, src_port)))
+        }
+    }
+}
+
+impl Drop for UdpSocket {
+    fn drop(&mut self) {
+        let _ = (self.raw.udp_close)(self.sock);
     }
 }
 

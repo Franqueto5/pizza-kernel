@@ -1,6 +1,11 @@
 mod dns;
+mod sockets;
 mod tcp_http;
 
+pub use sockets::{
+    TCP_STATE_CLOSED, TCP_STATE_CLOSE_WAIT, TCP_STATE_CLOSING, TCP_STATE_CONNECTING,
+    TCP_STATE_ESTABLISHED,
+};
 pub use tcp_http::{WgetFsAction, parse_wget_args};
 
 use crate::kernel::FsStr;
@@ -12,7 +17,7 @@ use tcp_http::{
 };
 
 pub const MAX_TX_FRAME: usize = 500;
-const MAX_TX_SLOTS: usize = 2;
+const MAX_TX_SLOTS: usize = 4;
 
 const ETH_HDR_LEN: usize = 14;
 const ETH_TYPE_IPV4: u16 = 0x0800;
@@ -191,8 +196,8 @@ impl NetStack {
         matches!(self.dhcp, DhcpState::Bound { .. })
     }
 
-        pub fn has_active_transfer(&self) -> bool {
-        self.wget.is_some() || self.dns.is_some()
+    pub fn has_active_transfer(&self) -> bool {
+        self.wget.is_some() || self.dns.is_some() || sockets::has_active()
     }
 
     pub fn take_wget_fs_action(&mut self) -> Option<WgetFsAction> {
@@ -214,6 +219,7 @@ impl NetStack {
         self.dns = None;
         self.wget = None;
         self.fs_action = None;
+        sockets::abort_all();
     }
 
     pub fn start_dhcp(&mut self, now_ms: u64, tx: &mut TxQueue) {
@@ -316,6 +322,9 @@ impl NetStack {
                 if self.wget.is_some() {
                     self.step_wget(now_ms, tx);
                 }
+                if sockets::has_active() {
+                    self.poll_sockets(now_ms, tx);
+                }
             }
         }
     }
@@ -346,15 +355,18 @@ impl NetStack {
             DhcpState::Bound { .. } => "BOUND",
         };
         let arp_cnt = self.arp.iter().filter(|e| e.valid).count();
+        let (tcp_cnt, udp_cnt) = sockets::active_counts();
         console::info!(
             "net",
-            "MAC={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} | link={} | DHCP={} | RX={} TX={} ARP={}",
+            "MAC={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} | link={} | DHCP={} | RX={} TX={} ARP={} SOCK={}/{}",
             self.mac[0], self.mac[1], self.mac[2], self.mac[3], self.mac[4], self.mac[5],
             if self.link_up { "UP" } else { "DOWN" },
             state,
             self.rx_frames,
             self.tx_frames,
             arp_cnt,
+            tcp_cnt,
+            udp_cnt,
         );
         if self.is_bound() {
             let c = self.cfg;
@@ -573,8 +585,10 @@ impl NetStack {
         }
         if src_port == DHCP_SERVER_PORT && dst_port == DHCP_CLIENT_PORT {
             self.handle_dhcp(src_ip, &udp[8..udp_len], now_ms, tx);
-        } else if src_port == DNS_PORT {
+        } else if src_port == DNS_PORT && self.dns.map(|d| d.src_port == dst_port).unwrap_or(false) {
             self.handle_dns(dst_port, &udp[8..udp_len], now_ms, tx);
+        } else {
+            sockets::on_udp_rx(src_ip, src_port, dst_port, &udp[8..udp_len]);
         }
     }
 
@@ -1268,6 +1282,7 @@ impl NetStack {
             return;
         }
         let Some(mut w) = self.wget.take() else {
+            self.handle_tcp_socket(src_mac, src_ip, tcp, now_ms, tx);
             return;
         };
 
@@ -1275,6 +1290,7 @@ impl NetStack {
         let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
         if src_ip != w.remote_ip || src_port != w.port || dst_port != w.local_port {
             self.wget = Some(w);
+            self.handle_tcp_socket(src_mac, src_ip, tcp, now_ms, tx);
             return;
         }
 

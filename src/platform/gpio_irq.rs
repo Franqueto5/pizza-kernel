@@ -140,6 +140,13 @@ pub fn touch_int_is_high() -> bool {
     })
 }
 
+/// Lee en tiempo real el nivel físico del botón POWER (`GPIO3`, HIGH = presionado).
+/// Seguro para invocar desde ISRs (1 lectura MMIO sin locks).
+#[inline]
+pub fn is_power_button_held() -> bool {
+    ((GPIO::regs().in_().read().bits() >> 3) & 1) != 0
+}
+
 /// Indica si hay alguna interrupción GPIO pendiente para evitar entrar en `wfi()`.
 #[inline]
 pub fn has_pending() -> bool {

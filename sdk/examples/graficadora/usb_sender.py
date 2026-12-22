@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """
-usb_sender.py — Emisor de datos en tiempo real por USB-Serial para plotter.cpp (pizza-kernel)
+usb_sender.py — Emisor de datos en tiempo real por USB-Serial para plotter.cpp (pizza-kernel Fase 16B)
 
 Requisitos:
     pip install pyserial
 
-Ejemplos de uso (Windows COM4):
-    python usb_sender.py --port COM4 --mode multi --channels 3 --rate 25
-    python usb_sender.py --port COM4 --mode ecg --rate 30
-    python usb_sender.py --port COM4 --mode csv --csv datos.csv --rate 20
-    python usb_sender.py --port COM4 --mode stdin --channels 2
-    python usb_sender.py --port COM4 --launch --mode multi --channels 2
+Ejemplos de uso (Windows COM4, ahora con ring RX de 4 KiB en "usb_serial"):
+    py usb_sender.py --port COM4 --mode multi --channels 3 --rate 100
+    py usb_sender.py --port COM4 --mode ecg --channels 2 --rate 120
+    py usb_sender.py --port COM4 --mode csv --csv datos.csv --rate 60 --loop
+    py usb_sender.py --port COM4 --launch --mode multi --channels 3 --rate 100
 """
 
 import argparse
@@ -19,7 +18,7 @@ import math
 import struct
 import sys
 import time
-from typing import Iterable, List, Optional
+from typing import Iterable, List
 
 try:
     import serial
@@ -59,23 +58,38 @@ def encode_clear_frame() -> bytes:
     return SYNC_BYTES + bytes([hdr, chk])
 
 
+def open_serial_no_reset(port: str, baud: int) -> "serial.Serial":
+    """Abre el puerto serie sin togglear DTR/RTS para evitar resetear el ESP32-P4 en Windows."""
+    ser = serial.Serial()
+    ser.port = port
+    ser.baudrate = baud
+    ser.timeout = 0.05
+    ser.write_timeout = 0.5
+    ser.dsrdtr = False
+    ser.rtscts = False
+    ser.dtr = False
+    ser.rts = False
+    ser.open()
+    return ser
+
+
 def gen_sine(t: float, channels: int) -> List[float]:
-    return [50.0 * math.sin(2.0 * math.pi * 0.5 * t + i * 1.2) for i in range(channels)]
+    return [50.0 * math.sin(2.0 * math.pi * 0.8 * t + i * 1.2) for i in range(channels)]
 
 
 def gen_multi(t: float, channels: int) -> List[float]:
     out = [
-        60.0 * math.sin(2.0 * math.pi * 0.6 * t) + 15.0 * math.sin(2.0 * math.pi * 2.1 * t),
-        45.0 * math.cos(2.0 * math.pi * 0.35 * t),
-        35.0 * (1.0 if math.sin(2.0 * math.pi * 0.4 * t) >= 0 else -1.0),
-        40.0 * ((t * 0.5) % 2.0 - 1.0),
+        60.0 * math.sin(2.0 * math.pi * 1.0 * t) + 15.0 * math.sin(2.0 * math.pi * 3.5 * t),
+        45.0 * math.cos(2.0 * math.pi * 0.55 * t),
+        35.0 * (1.0 if math.sin(2.0 * math.pi * 0.7 * t) >= 0 else -1.0),
+        40.0 * ((t * 0.8) % 2.0 - 1.0),
     ]
     return out[:channels]
 
 
 def gen_square(t: float, channels: int) -> List[float]:
     return [
-        (40.0 + 15.0 * i) * (1.0 if math.sin(2.0 * math.pi * (0.4 + 0.15 * i) * t) >= 0 else -1.0)
+        (40.0 + 15.0 * i) * (1.0 if math.sin(2.0 * math.pi * (0.6 + 0.2 * i) * t) >= 0 else -1.0)
         for i in range(channels)
     ]
 
@@ -131,15 +145,15 @@ def iter_stdin(channels: int) -> Iterable[List[float]]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Envía muestras en tiempo real a plotter.cpp por USB-Serial (pizza-kernel)."
+        description="Envía muestras en tiempo real a plotter.cpp por usb_serial (pizza-kernel)."
     )
     ap.add_argument("--port", default="COM4", help="Puerto serie (ej. COM4 o /dev/ttyACM0)")
     ap.add_argument("--baud", type=int, default=115200, help="Baudrate (default: 115200)")
-    ap.add_argument("--rate", type=float, default=25.0,
-                    help="Muestras por segundo (recomendado 10..40 Hz para cola de 32 B)")
+    ap.add_argument("--rate", type=float, default=100.0,
+                    help="Muestras por segundo (default: 100 Hz; soporta 250+ Hz con usb_serial)")
     ap.add_argument("--mode", choices=["sine", "multi", "square", "ecg", "csv", "stdin"],
                     default="multi", help="Fuente de datos")
-    ap.add_argument("--channels", type=int, default=2, choices=[1, 2, 3, 4],
+    ap.add_argument("--channels", type=int, default=3, choices=[1, 2, 3, 4],
                     help="Cantidad de canales (1..4)")
     ap.add_argument("--csv", dest="csv_path", default=None, help="Archivo CSV para --mode csv")
     ap.add_argument("--loop", action="store_true", help="Repetir CSV indefinidamente")
@@ -160,14 +174,13 @@ def main() -> int:
     period = 1.0 / max(1.0, args.rate)
     print(f"Abriendo {args.port} @ {args.baud} bps | modo={args.mode} | ch={args.channels} | {args.rate:.1f} Hz")
 
-    with serial.Serial(args.port, args.baud, timeout=0.05, write_timeout=0.5) as ser:
+    with open_serial_no_reset(args.port, args.baud) as ser:
         if args.launch:
             print("Lanzando 'bin plotter' en la consola...")
             ser.write(b"bin plotter\r\n")
             ser.flush()
             time.sleep(0.8)
 
-        # Limpia el historial al arrancar una sesión nueva
         ser.write(encode_clear_frame())
         ser.flush()
 
@@ -177,17 +190,15 @@ def main() -> int:
         try:
             if args.mode == "csv":
                 for vals in iter_csv(args.csv_path, args.channels, args.loop):
-                    frame = encode_sample_frame(vals)
-                    ser.write(frame)
-                    ser.flush()
+                    ser.write(encode_sample_frame(vals))
                     sent += 1
                     if sent % max(1, int(args.rate)) == 0:
+                        ser.flush()
                         print(f"\r[TX {sent:6d}] vals={[round(v, 2) for v in vals]}   ", end="", flush=True)
                     time.sleep(period)
             elif args.mode == "stdin":
                 for vals in iter_stdin(args.channels):
-                    frame = encode_sample_frame(vals)
-                    ser.write(frame)
+                    ser.write(encode_sample_frame(vals))
                     ser.flush()
                     sent += 1
                     print(f"[TX {sent}] {vals}")
@@ -204,9 +215,9 @@ def main() -> int:
                     t = time.perf_counter() - t0
                     vals = gen_fn(t, args.channels)
                     ser.write(encode_sample_frame(vals))
-                    ser.flush()
                     sent += 1
                     if sent % max(1, int(args.rate)) == 0:
+                        ser.flush()
                         print(f"\r[TX {sent:6d}] t={t:6.1f}s vals={[round(v, 2) for v in vals]}   ",
                               end="", flush=True)
                     next_tick += period

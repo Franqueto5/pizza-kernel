@@ -79,8 +79,19 @@ impl Kernel {
             self.bus.emit(Event::Tick(timer::ticks()));
         }
 
+        if usb_rx::take_rescue_pending() {
+            timer::clear_usb_rescue_timer();
+            if runtime::display::is_app_active() {
+                self.bus.emit(Event::PowerButtonPressed);
+            }
+        }
+
         while let Some(byte) = usb_rx::take_byte() {
-            self.bus.emit(Event::SerialByte(byte));
+            if runtime::usb_serial::is_claimed() {
+                runtime::usb_serial::push(byte);
+            } else {
+                self.bus.emit(Event::SerialByte(byte));
+            }
         }
 
         if gpio_irq::take_power_button() {

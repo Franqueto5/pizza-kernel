@@ -37,6 +37,9 @@ impl Dashboard {
     fn flush(&mut self, bus: &mut EventBus) {
         self.pending_flush = false;
         self.samples_mask = 0;
+        if crate::kernel::runtime::display::is_app_active() {
+            return;
+        }
         bus.emit(Event::Display(DisplayCommand::Dashboard(self.data)));
     }
 

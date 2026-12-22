@@ -268,6 +268,8 @@ pub enum NetCommand {
     Dns(FsStr<48>),
     Wget(Box<WgetRequest>),
     StreamAck { ok: bool },
+    /// Despacho síncrono de una operación de socket TCP/UDP en `kernel::runtime::net_sock`.
+    SocketSync,
 }
 
 #[derive(Clone, Copy)]

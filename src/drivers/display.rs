@@ -377,6 +377,8 @@ pub struct Display {
     fb_cache_tag: u8,
     fb_cache_mask: u8,
     term_last_kbd: [Option<KbdState>; 2],
+    app_fb_synced: u8,
+    app_prev_dirty: Option<(usize, usize)>,
 }
 
 impl Display {
@@ -392,6 +394,8 @@ impl Display {
             fb_cache_tag: CACHE_TAG_NONE,
             fb_cache_mask: 0,
             term_last_kbd: [None, None],
+            app_fb_synced: 0,
+            app_prev_dirty: None,
         }
     }
 
@@ -676,11 +680,31 @@ impl Display {
         );
     }
 
+    #[inline]
+    fn fb_slot_bit(fb_ptr: usize) -> u8 {
+        let base = psram::base();
+        if base != 0 && fb_ptr >= base + psram::map::FB1_OFFSET {
+            0b10
+        } else {
+            0b01
+        }
+    }
+
     fn publish_surface(&mut self) {
         if let DisplayState::Active(dpi) = &mut self.state {
-            let fb = dpi.framebuffer_mut();
+            let ptr = if crate::kernel::runtime::display::is_app_active() {
+                if let Some(shadow) =
+                    unsafe { psram::slice_at(psram::map::APP_SHADOW_FB_OFFSET, FB_BYTES) }
+                {
+                    shadow.as_mut_ptr() as *mut u16
+                } else {
+                    dpi.framebuffer_mut().as_mut_ptr() as *mut u16
+                }
+            } else {
+                dpi.framebuffer_mut().as_mut_ptr() as *mut u16
+            };
             crate::kernel::runtime::display::publish(
-                fb.as_mut_ptr() as *mut u16,
+                ptr,
                 gfx::PANEL_W as u16,
                 gfx::PANEL_H as u16,
                 self.orientation,
@@ -690,7 +714,11 @@ impl Display {
     }
 
     fn app_present(&mut self, dirty_offset: u32, dirty_len: u32) {
-        if let DisplayState::Active(dpi) = &mut self.state {
+        let DisplayState::Active(dpi) = &mut self.state else {
+            return;
+        };
+        let Some(shadow) = (unsafe { psram::slice_at(psram::map::APP_SHADOW_FB_OFFSET, FB_BYTES) })
+        else {
             let range = if dirty_len == 0 {
                 None
             } else {
@@ -698,12 +726,51 @@ impl Display {
             };
             commit_dirty(dpi, range);
             self.publish_surface();
+            return;
+        };
+
+        let fb = dpi.framebuffer_mut();
+        let fb_len = fb.len().min(FB_BYTES);
+        let fb_bit = Self::fb_slot_bit(fb.as_ptr() as usize);
+
+        let cur = if dirty_len == 0 || (dirty_offset as usize) >= fb_len {
+            (0usize, fb_len)
+        } else {
+            let off = dirty_offset as usize;
+            let len = (dirty_len as usize).min(fb_len - off);
+            (off, len)
+        };
+
+        // Si este buffer hardware (FB0 o FB1) aún no se sincronizó desde EnterApp,
+        // copiar el shadow completo; luego sincronizar la unión (prev_dirty U cur_dirty)
+        // para que los redibujos parciales jamás parpadeen entre FB0 y FB1.
+        let (copy_off, copy_len) = if (self.app_fb_synced & fb_bit) == 0 {
+            self.app_fb_synced |= fb_bit;
+            (0usize, fb_len)
+        } else if let Some((po, pl)) = self.app_prev_dirty {
+            let start = po.min(cur.0);
+            let end = po
+                .saturating_add(pl)
+                .max(cur.0.saturating_add(cur.1))
+                .min(fb_len);
+            (start, end.saturating_sub(start))
+        } else {
+            (0usize, fb_len)
+        };
+
+        if copy_len > 0 {
+            fb[copy_off..copy_off + copy_len]
+                .copy_from_slice(&shadow[copy_off..copy_off + copy_len]);
         }
+        self.app_prev_dirty = Some(cur);
+        commit_dirty(dpi, Some((copy_off, copy_len)));
     }
 
     fn set_orientation(&mut self, orientation: Orientation) {
         self.video_bg_clean = 0;
         self.invalidate_fb_cache();
+        self.app_fb_synced = 0;
+        self.app_prev_dirty = None;
         self.orientation = orientation;
         self.publish_surface();
     }
@@ -1148,7 +1215,24 @@ impl Slice for Display {
                             is_rgb565,
                         );
                     }
-                    DisplayCommand::AppSyncSurface => self.publish_surface(),
+                    DisplayCommand::AppSyncSurface => {
+                        self.invalidate_fb_cache();
+                        self.app_fb_synced = 0;
+                        self.app_prev_dirty = None;
+                        if let Some(shadow) =
+                            unsafe { psram::slice_at(psram::map::APP_SHADOW_FB_OFFSET, FB_BYTES) }
+                        {
+                            shadow.fill(0);
+                        }
+                        if let DisplayState::Active(dpi) = &mut self.state {
+                            let fb = dpi.framebuffer_mut();
+                            let fb_bit = Self::fb_slot_bit(fb.as_ptr() as usize);
+                            fb.fill(0);
+                            self.app_fb_synced = fb_bit;
+                            commit_clean(dpi);
+                        }
+                        self.publish_surface();
+                    }
                     DisplayCommand::AppPresent {
                         dirty_offset,
                         dirty_len,

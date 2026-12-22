@@ -30,6 +30,9 @@ impl Terminal {
     }
 
     fn redraw(&self, bus: &mut EventBus) {
+        if crate::kernel::runtime::display::is_app_active() {
+            return;
+        }
         bus.emit(Event::Display(DisplayCommand::Terminal(self.input, self.kbd)));
     }
 

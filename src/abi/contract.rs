@@ -12,9 +12,10 @@ use crate::abi::{
     IFACE_TELEMETRY, MAX_GPIOS, PIN_FREE, PIN_OWNER_APP, PIN_OWNER_KERNEL, PIZZA_ABI_MAGIC,
     PIZZA_ABI_VERSION, PIZZA_ERR_BUSY, PIZZA_ERR_INVALID, PIZZA_ERR_IO, PIZZA_ERR_NO_MEM,
     PIZZA_ERR_NO_PERM, PIZZA_ERR_NOT_FOUND, PIZZA_ERR_NOT_READY, PIZZA_ERR_TOO_MANY,
-    PIZZA_ERR_UNSUPPORTED, PIZZA_OK, PizzaApi, PizzaAudioApi, PizzaDeviceApi, PizzaDirEntry,
-    PizzaDisplayApi, PizzaFileStat, PizzaFsApi, PizzaInputApi, PizzaNetApi, PizzaSmpApi,
-    PizzaTelemetryApi,
+    PIZZA_ERR_UNSUPPORTED, PIZZA_OK, PIZZA_TCP_CLOSED, PIZZA_TCP_CLOSE_WAIT, PIZZA_TCP_CLOSING,
+    PIZZA_TCP_CONNECTING, PIZZA_TCP_ESTABLISHED, PizzaApi, PizzaAudioApi, PizzaDeviceApi,
+    PizzaDirEntry, PizzaDisplayApi, PizzaFileStat, PizzaFsApi, PizzaInputApi, PizzaNetApi,
+    PizzaSmpApi, PizzaTelemetryApi,
 };
 use crate::kernel::runtime::{AppSurface, InputEvent, NetInfo, TelemetrySnapshot};
 use crate::platform::psram::map;
@@ -43,6 +44,12 @@ const _: () = {
     assert!(IFACE_SMP == 0x0006);
     assert!(IFACE_DEVICE == 0x0007);
     assert!(IFACE_NET == 0x0008);
+
+    assert!(PIZZA_TCP_CLOSED == 0);
+    assert!(PIZZA_TCP_CONNECTING == 1);
+    assert!(PIZZA_TCP_ESTABLISHED == 2);
+    assert!(PIZZA_TCP_CLOSE_WAIT == 3);
+    assert!(PIZZA_TCP_CLOSING == 4);
 
     assert!(MAX_GPIOS == 55);
     assert!(PIN_FREE == 0);
@@ -164,8 +171,10 @@ const _: () = {
     assert!(offset_of!(NetInfo, ip) == 4);
     assert!(offset_of!(NetInfo, dns) == 16);
 
-    assert!(size_of::<PizzaNetApi>() == 24);
+    assert!(size_of::<PizzaNetApi>() == 60);
     assert!(align_of::<PizzaNetApi>() == 4);
     assert!(offset_of!(PizzaNetApi, status) == 8);
     assert!(offset_of!(PizzaNetApi, http_get_to_file) == 20);
+    assert!(offset_of!(PizzaNetApi, tcp_connect) == 24);
+    assert!(offset_of!(PizzaNetApi, udp_close) == 56);
 };
