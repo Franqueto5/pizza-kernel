@@ -614,3 +614,148 @@ pub mod net {
         critical_section::with(|cs| HTTP_RES.borrow_ref_mut(cs).take())
     }
 }
+
+/// Cola de ejecución secuencial y no bloqueante para `/cfg/init.rc` + staging de guardado.
+pub mod init_rc {
+    use super::*;
+
+    pub const MAX_SCRIPT_LEN: usize = 1024;
+    pub const MAX_CMD_LEN: usize = 224;
+
+    struct Runner {
+        buf: [u8; MAX_SCRIPT_LEN],
+        len: u16,
+        cursor: u16,
+        active: bool,
+        wait_until_ms: u64,
+    }
+
+    impl Runner {
+        const fn new() -> Self {
+            Self {
+                buf: [0u8; MAX_SCRIPT_LEN],
+                len: 0,
+                cursor: 0,
+                active: false,
+                wait_until_ms: 0,
+            }
+        }
+    }
+
+    struct PendingSave {
+        buf: [u8; MAX_SCRIPT_LEN],
+        len: u16,
+        ready: bool,
+    }
+
+    impl PendingSave {
+        const fn new() -> Self {
+            Self {
+                buf: [0u8; MAX_SCRIPT_LEN],
+                len: 0,
+                ready: false,
+            }
+        }
+    }
+
+    static RUNNER: Mutex<RefCell<Runner>> = Mutex::new(RefCell::new(Runner::new()));
+    static SAVE: Mutex<RefCell<PendingSave>> = Mutex::new(RefCell::new(PendingSave::new()));
+
+    pub fn load(bytes: &[u8]) {
+        let n = bytes.len().min(MAX_SCRIPT_LEN);
+        critical_section::with(|cs| {
+            let mut r = RUNNER.borrow_ref_mut(cs);
+            r.buf[..n].copy_from_slice(&bytes[..n]);
+            r.len = n as u16;
+            r.cursor = 0;
+            r.active = n > 0;
+            r.wait_until_ms = 0;
+        });
+    }
+
+    pub fn is_active() -> bool {
+        critical_section::with(|cs| RUNNER.borrow_ref(cs).active)
+    }
+
+    pub fn stop() {
+        critical_section::with(|cs| {
+            let mut r = RUNNER.borrow_ref_mut(cs);
+            r.active = false;
+            r.cursor = r.len;
+            r.wait_until_ms = 0;
+        });
+    }
+
+    pub fn delay_ms(ms: u32, now_ms: u64) {
+        critical_section::with(|cs| {
+            let mut r = RUNNER.borrow_ref_mut(cs);
+            let target = now_ms.saturating_add(u64::from(ms));
+            if target > r.wait_until_ms {
+                r.wait_until_ms = target;
+            }
+        });
+    }
+
+    /// Devuelve la próxima línea ejecutable (saltando vacías y comentarios `#`).
+    pub fn next_line(now_ms: u64, out: &mut [u8; MAX_CMD_LEN]) -> Option<usize> {
+        critical_section::with(|cs| {
+            let mut r = RUNNER.borrow_ref_mut(cs);
+            if !r.active || now_ms < r.wait_until_ms {
+                return None;
+            }
+            let total = r.len as usize;
+            let mut pos = r.cursor as usize;
+            while pos < total {
+                let start = pos;
+                while pos < total && r.buf[pos] != b'\n' {
+                    pos += 1;
+                }
+                let mut end = pos;
+                if pos < total && r.buf[pos] == b'\n' {
+                    pos += 1;
+                }
+                let mut s = start;
+                while s < end && matches!(r.buf[s], b' ' | b'\t' | b'\r') {
+                    s += 1;
+                }
+                while end > s && matches!(r.buf[end - 1], b' ' | b'\t' | b'\r') {
+                    end -= 1;
+                }
+                if s >= end || r.buf[s] == b'#' {
+                    continue;
+                }
+                let line_len = (end - s).min(MAX_CMD_LEN);
+                out[..line_len].copy_from_slice(&r.buf[s..s + line_len]);
+                r.cursor = pos as u16;
+                return Some(line_len);
+            }
+            r.cursor = total as u16;
+            r.active = false;
+            None
+        })
+    }
+
+    pub fn set_pending_save(bytes: &[u8]) {
+        let n = bytes.len().min(MAX_SCRIPT_LEN);
+        critical_section::with(|cs| {
+            let mut s = SAVE.borrow_ref_mut(cs);
+            s.buf[..n].copy_from_slice(&bytes[..n]);
+            s.len = n as u16;
+            s.ready = true;
+        });
+    }
+
+    pub fn take_pending_save(out: &mut [u8; MAX_SCRIPT_LEN]) -> Option<usize> {
+        critical_section::with(|cs| {
+            let mut s = SAVE.borrow_ref_mut(cs);
+            if !s.ready {
+                return None;
+            }
+            let n = (s.len as usize).min(MAX_SCRIPT_LEN);
+            out[..n].copy_from_slice(&s.buf[..n]);
+            s.ready = false;
+            s.len = 0;
+            Some(n)
+        })
+    }
+}

@@ -17,7 +17,7 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "help" => {
             console::info!(
                 "shell",
-                "Comandos: help | info | mem | uptime | led <color|on|off|toggle|status> | i2c scan [0|1] | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term | smp | sd | wifi | net | ping | dns | wget | audio | aud"
+                "Comandos: help | info | mem | uptime | led <color|on|off|toggle|status> | i2c scan [0|1] | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term | smp | sd | wifi | net | ping | dns | wget | audio | aud | sleep | initrc"
             );
         }
         "info" => {
@@ -404,6 +404,103 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
             _ => console::warn!(
                 "shell",
                 "Uso: audio <init|status|vol 0..100|mute|unmute|amp on|off|beep [hz] [ms]|test>"
+            ),
+        },
+        "sleep" => match parts.next().and_then(|s| s.parse::<u32>().ok()) {
+            Some(ms) => {
+                let ms = ms.min(30_000);
+                if crate::kernel::runtime::init_rc::is_active() {
+                    crate::kernel::runtime::init_rc::delay_ms(ms, system::uptime_ms());
+                } else {
+                    console::info!("shell", "sleep {} ms (pausa activa dentro de /cfg/init.rc)", ms);
+                }
+            }
+            None => console::warn!("shell", "Uso: sleep <ms> (max 30000)"),
+        },
+        "initrc" => match parts.next() {
+            None | Some("show") => {
+                bus.emit(Event::Fs(Box::new(FsCommand::Cat(FsStr::from_str(
+                    "/cfg/init.rc",
+                )))));
+            }
+            Some("run") => {
+                if crate::kernel::runtime::init_rc::is_active() {
+                    console::warn!("init", "/cfg/init.rc ya esta en ejecucion");
+                } else {
+                    bus.emit(Event::Sd(SdCommand::RunInitRc));
+                }
+            }
+            Some("stop") => {
+                crate::kernel::runtime::init_rc::stop();
+                console::info!("init", "Ejecucion de /cfg/init.rc detenida");
+            }
+            Some("clear") => {
+                crate::kernel::runtime::init_rc::stop();
+                bus.emit(Event::Fs(Box::new(FsCommand::Rm(FsStr::from_str(
+                    "/cfg/init.rc",
+                )))));
+            }
+            Some("set") => {
+                let raw = line
+                    .trim_start()
+                    .strip_prefix("initrc")
+                    .map(str::trim_start)
+                    .and_then(|s| s.strip_prefix("set"))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if raw.is_empty() {
+                    console::warn!(
+                        "shell",
+                        "Uso: initrc set <cmd1>; <cmd2>; ... (ej: initrc set c6 init; sleep 800; wifi -ssid:MI_RED -pwd:CLAVE)"
+                    );
+                } else {
+                    let mut out = [0u8; crate::kernel::runtime::init_rc::MAX_SCRIPT_LEN];
+                    let mut pos = 0usize;
+                    for seg in raw.split(';') {
+                        let s = seg.trim();
+                        if s.is_empty() {
+                            continue;
+                        }
+                        let b = s.as_bytes();
+                        if pos + b.len() + 1 > out.len() {
+                            break;
+                        }
+                        out[pos..pos + b.len()].copy_from_slice(b);
+                        pos += b.len();
+                        out[pos] = b'\n';
+                        pos += 1;
+                    }
+                    if pos == 0 {
+                        console::warn!("shell", "initrc set: no hay comandos validos");
+                    } else {
+                        crate::kernel::runtime::init_rc::set_pending_save(&out[..pos]);
+                        bus.emit(Event::Sd(SdCommand::SaveInitRc { append: false }));
+                    }
+                }
+            }
+            Some("add") => {
+                let raw = line
+                    .trim_start()
+                    .strip_prefix("initrc")
+                    .map(str::trim_start)
+                    .and_then(|s| s.strip_prefix("add"))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if raw.is_empty() {
+                    console::warn!("shell", "Uso: initrc add <comando>");
+                } else {
+                    let mut out = [0u8; crate::kernel::runtime::init_rc::MAX_SCRIPT_LEN];
+                    let b = raw.as_bytes();
+                    let n = b.len().min(out.len() - 1);
+                    out[..n].copy_from_slice(&b[..n]);
+                    out[n] = b'\n';
+                    crate::kernel::runtime::init_rc::set_pending_save(&out[..n + 1]);
+                    bus.emit(Event::Sd(SdCommand::SaveInitRc { append: true }));
+                }
+            }
+            _ => console::warn!(
+                "shell",
+                "Uso: initrc <show|run|stop|clear|set <cmd1>; <cmd2>|add <cmd>>"
             ),
         },
         _ => {

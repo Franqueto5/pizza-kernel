@@ -169,6 +169,8 @@ pub enum SdCommand {
     Info,
     Dump(u32),
     Format,
+    RunInitRc,
+    SaveInitRc { append: bool },
 }
 
 #[derive(Clone, Copy)]

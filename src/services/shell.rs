@@ -2,8 +2,8 @@ pub mod commands;
 
 use alloc::string::String;
 
-use crate::kernel::{Event, EventBus, EventMask, Slice};
-use crate::platform::console;
+use crate::kernel::{Event, EventBus, EventMask, Slice, runtime};
+use crate::platform::{console, system};
 
 const MAX_LINE_LEN: usize = 224;
 
@@ -27,7 +27,10 @@ impl Slice for Shell {
     }
 
     fn interests(&self) -> EventMask {
-        EventMask::BOOT_COMPLETE.union(EventMask::SERIAL_BYTE).union(EventMask::RUN_COMMAND)
+        EventMask::BOOT_COMPLETE
+            .union(EventMask::SERIAL_BYTE)
+            .union(EventMask::RUN_COMMAND)
+            .union(EventMask::FAST_TICK)
     }
 
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
@@ -75,6 +78,22 @@ impl Slice for Shell {
                 let line = cmd.as_str();
                 console::info!("shell", "> {}", line);
                 commands::execute(line, bus);
+            }
+            Event::FastTick => {
+                if !runtime::display::is_app_active() && runtime::init_rc::is_active() {
+                    let now = system::uptime_ms();
+                    let mut buf = [0u8; runtime::init_rc::MAX_CMD_LEN];
+                    if let Some(len) = runtime::init_rc::next_line(now, &mut buf) {
+                        if let Ok(cmd) = core::str::from_utf8(&buf[..len]) {
+                            console::info!("init", "> {}", cmd);
+                            commands::execute(cmd, bus);
+                            if !cmd.starts_with("sleep") {
+                                let pace_ms = if cmd.starts_with("c6 init") { 900 } else { 150 };
+                                runtime::init_rc::delay_ms(pace_ms, system::uptime_ms());
+                            }
+                        }
+                    }
+                }
             }
             _ => {}
         }

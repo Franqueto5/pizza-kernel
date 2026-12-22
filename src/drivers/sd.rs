@@ -77,6 +77,7 @@ pub struct SdCard {
     fds: FdTable,
     stream_write: Option<crate::fs::vfs::ActiveStreamWrite>,
     video: Option<crate::fs::video_stream::ActiveVideo>,
+    boot_script_loaded: bool,
 }
 impl SdCard {
     #[allow(clippy::too_many_arguments)]
@@ -104,6 +105,7 @@ impl SdCard {
             fds: FdTable::new(),
             stream_write: None,
             video: None,
+            boot_script_loaded: false,
         }
     }
 
@@ -253,6 +255,10 @@ impl SdCard {
                 );
                 crate::fs::vfs::ensure_system_dirs(&mut v, self);
                 self.vol = Some(v);
+                if !self.boot_script_loaded {
+                    self.boot_script_loaded = true;
+                    self.load_init_rc(false);
+                }
             }
             Err(e) => {
                 self.vol = None;
@@ -262,6 +268,113 @@ impl SdCard {
                     e
                 );
             }
+        }
+    }
+
+
+    fn load_init_rc(&mut self, verbose_missing: bool) {
+        let Some(mut vol) = self.vol.take() else {
+            if verbose_missing {
+                console::warn!("init", "microSD no montada (usa 'sd init')");
+            }
+            return;
+        };
+        let mut fds = core::mem::replace(&mut self.fds, FdTable::new());
+        let mut buf = [0u8; runtime::init_rc::MAX_SCRIPT_LEN];
+        let mut total = 0usize;
+        let open_res = fds.open(&mut vol, self, "/cfg/init.rc", OpenMode::Read);
+        match open_res {
+            Ok(fd) => {
+                while total < buf.len() {
+                    match fds.read(&vol, self, fd, &mut buf[total..]) {
+                        Ok(0) => break,
+                        Ok(n) => total += n,
+                        Err(e) => {
+                            console::warn!("init", "Error leyendo /cfg/init.rc: {:?}", e);
+                            break;
+                        }
+                    }
+                }
+                let _ = fds.close(&mut vol, self, fd);
+                self.vol = Some(vol);
+                self.fds = fds;
+                if total == 0 {
+                    if verbose_missing {
+                        console::info!("init", "/cfg/init.rc esta vacio");
+                    }
+                    return;
+                }
+                console::info!("init", "Cargando /cfg/init.rc ({} B)...", total);
+                runtime::init_rc::load(&buf[..total]);
+            }
+            Err(FsError::NotFound) => {
+                self.vol = Some(vol);
+                self.fds = fds;
+                if verbose_missing {
+                    console::warn!("init", "/cfg/init.rc no existe (usa 'initrc set <cmds>')");
+                }
+            }
+            Err(e) => {
+                self.vol = Some(vol);
+                self.fds = fds;
+                console::warn!("init", "No se pudo abrir /cfg/init.rc: {:?}", e);
+            }
+        }
+    }
+
+    fn save_init_rc(&mut self, append: bool) {
+        let mut staged = [0u8; runtime::init_rc::MAX_SCRIPT_LEN];
+        let Some(staged_len) = runtime::init_rc::take_pending_save(&mut staged) else {
+            return;
+        };
+        let Some(mut vol) = self.vol.take() else {
+            console::warn!("init", "microSD no montada — no se pudo guardar /cfg/init.rc");
+            return;
+        };
+        let mut fds = core::mem::replace(&mut self.fds, FdTable::new());
+
+        let mut final_buf = [0u8; runtime::init_rc::MAX_SCRIPT_LEN];
+        let mut final_len = 0usize;
+
+        if append {
+            if let Ok(fd) = fds.open(&mut vol, self, "/cfg/init.rc", OpenMode::Read) {
+                while final_len < final_buf.len() {
+                    match fds.read(&vol, self, fd, &mut final_buf[final_len..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => final_len += n,
+                    }
+                }
+                let _ = fds.close(&mut vol, self, fd);
+            }
+            if final_len > 0 && final_buf[final_len - 1] != b'\n' && final_len < final_buf.len() {
+                final_buf[final_len] = b'\n';
+                final_len += 1;
+            }
+        }
+
+        let copy_len = staged_len.min(final_buf.len().saturating_sub(final_len));
+        final_buf[final_len..final_len + copy_len].copy_from_slice(&staged[..copy_len]);
+        final_len += copy_len;
+
+        let res = match fds.open(&mut vol, self, "/cfg/init.rc", OpenMode::WriteTruncate) {
+            Ok(fd) => {
+                let w = fds.write(&mut vol, self, fd, &final_buf[..final_len]);
+                let c = fds.close(&mut vol, self, fd);
+                w.and(c)
+            }
+            Err(e) => Err(e),
+        };
+
+        self.vol = Some(vol);
+        self.fds = fds;
+
+        match res {
+            Ok(()) => console::info!(
+                "init",
+                "Guardado /cfg/init.rc ({} B) — proba 'initrc show' o reinicia con CTRL+R",
+                final_len
+            ),
+            Err(e) => console::warn!("init", "Error guardando /cfg/init.rc: {:?}", e),
         }
     }
 
@@ -706,7 +819,13 @@ impl Slice for SdCard {
 
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
-            Event::BootComplete => self.log_info(),
+            Event::BootComplete => {
+                self.log_info();
+                if self.is_inserted() {
+                    console::info!("sd", "microSD detectada al arranque — montando automaticamente...");
+                    bus.emit(Event::Sd(SdCommand::Init));
+                }
+            }
             &Event::Sd(cmd) => match cmd {
                 SdCommand::Init => match self.init_card() {
                     Ok(_) => {
@@ -739,6 +858,8 @@ impl Slice for SdCard {
                         Err(e) => console::warn!("fs", "Error formateando microSD: {:?}", e),
                     }
                 }
+                SdCommand::RunInitRc => self.load_init_rc(true),
+                SdCommand::SaveInitRc { append } => self.save_init_rc(append),
             },
             Event::Fs(cmd) => {
                 if matches!(cmd.as_ref(), FsCommand::FdSync) {
