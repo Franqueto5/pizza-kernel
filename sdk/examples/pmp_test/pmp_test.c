@@ -19,6 +19,7 @@
  *   bin pmp_test smp_fault    -> Instrucción ilegal `unimp` en Core 1 U-mode -> Core 1 recupera y retorna 0
  *   bin pmp_test smp_all      -> Suite completa Core 1 U-mode + PMP (kram, mmio, csr, wx, nx, stack, fault, fpu)
  *   bin pmp_test smp_loop     -> while(1){} en Core 1 U-mode -> Preempción HW PMP-NX vía SWI al salir
+ *   bin pmp_test dma          -> Suite frontera DMA/ABI (PPA blit_rgb565, SDHOST FS, C6 Net y Device)
  */
 
 #include "../../pizza_api.h"
@@ -286,7 +287,194 @@ static int32_t run_safe_suite(const PizzaApi *api) {
     } else {
         log_line(api, PIZZA_LOG_ERROR, "Resultado suite segura: HAY FALLOS");
     }
-    log_line(api, PIZZA_LOG_INFO, "Pruebas HW fault: kram_r | kram_w | mmio | flash | fb0 | shadow | shadow_ok | csr | wx | nx | stack | null | loop | smp_all | smp_loop");
+    log_line(api, PIZZA_LOG_INFO, "Pruebas HW fault: kram_r | kram_w | mmio | flash | fb0 | shadow | shadow_ok | csr | wx | nx | stack | null | loop | smp_all | smp_loop | dma");
+    return fails;
+}
+
+/* Suite de frontera DMA y validacion de punteros ABI (PPA 2D-DMA, SDHOST FS, C6 Net, Device) */
+static int32_t run_dma_suite(const PizzaApi *api) {
+    int fails = 0;
+
+    log_line(api, PIZZA_LOG_INFO, "=== Suite frontera DMA / ABI (PPA + FS + Net + Device) ===");
+
+    /* 1. PPA 2D-DMA CH1 (IFACE_DISPLAY v2 blit_rgb565) */
+    const PizzaDisplayApi *disp = (const PizzaDisplayApi *)api->query_interface(PIZZA_IFACE_DISPLAY, 2);
+    if (disp) {
+        PizzaAppSurface surf;
+        int32_t acq = disp->acquire(&surf);
+        if (acq == PIZZA_OK && surf.fb_ptr != 0) {
+            int32_t r;
+            int ok;
+
+            r = disp->blit_rgb565(0, 0, 64, 64, (const uint16_t *)0x4FF40000u, 64);
+            ok = (r == PIZZA_ERR_INVALID);
+            log_check(api, "PPA blit rechaza L2MEM kernel (0x4FF40000)", ok, r);
+            if (!ok) fails++;
+
+            r = disp->blit_rgb565(0, 0, 64, 64, (const uint16_t *)0x40000000u, 64);
+            ok = (r == PIZZA_ERR_INVALID);
+            log_check(api, "PPA blit rechaza Flash kernel (0x40000000)", ok, r);
+            if (!ok) fails++;
+
+            r = disp->blit_rgb565(0, 0, 64, 64, (const uint16_t *)0x48000000u, 64);
+            ok = (r == PIZZA_ERR_INVALID);
+            log_check(api, "PPA blit rechaza FB0 HW (0x48000000)", ok, r);
+            if (!ok) fails++;
+
+            r = disp->blit_rgb565(0, 0, 64, 64, (const uint16_t *)0x49A00000u, 64);
+            ok = (r == PIZZA_ERR_INVALID);
+            log_check(api, "PPA blit rechaza APP_DMA_BOUNCE (0x49A00000)", ok, r);
+            if (!ok) fails++;
+
+            r = disp->blit_rgb565(0, 0, 64, 64, (const uint16_t *)0x50000000u, 64);
+            ok = (r == PIZZA_ERR_INVALID);
+            log_check(api, "PPA blit rechaza MMIO (0x50000000)", ok, r);
+            if (!ok) fails++;
+
+            uint16_t *sprite = (uint16_t *)api->alloc((64u * 64u + 2u) * sizeof(uint16_t), 4);
+            if (sprite != 0) {
+                /* stride < w y overflow 32-bit en stride * h * 2 */
+                r = disp->blit_rgb565(0, 0, 64, 64, sprite, 32);
+                ok = (r == PIZZA_ERR_INVALID);
+                log_check(api, "PPA blit rechaza stride < w", ok, r);
+                if (!ok) fails++;
+
+                r = disp->blit_rgb565(0, 0, 0x40000000, 4, sprite, 0x40000000u);
+                ok = (r == PIZZA_ERR_INVALID);
+                log_check(api, "PPA blit rechaza overflow stride*h*2", ok, r);
+                if (!ok) fails++;
+
+                /* Blit legitimo de 8 KiB (>= 4 KiB -> PPA bounce) desde offset alineado solo a 2 B */
+                (void)disp->set_orientation(0);
+                uint16_t *unaligned2 = sprite + 1;
+                for (size_t i = 0; i < 64u * 64u; i++) {
+                    unaligned2[i] = 0x07E0u;
+                }
+                r = disp->blit_rgb565(0, 0, 64, 64, unaligned2, 64);
+                volatile uint16_t *fb = (volatile uint16_t *)surf.fb_ptr;
+                ok = (r == PIZZA_OK && fb[0] == 0x07E0u && fb[63 * 800 + 63] == 0x07E0u);
+                log_check(api, "PPA blit 8 KiB por APP_DMA_BOUNCE (align 2 B)", ok, r);
+                if (!ok) fails++;
+
+                /* Auto-blit solapado sobre APP_SHADOW_FB (debe pasar por bounce sin UB) */
+                fb[0] = 0xF800u;
+                fb[63] = 0x001Fu;
+                r = disp->blit_rgb565(64, 0, 64, 64, surf.fb_ptr, 800);
+                ok = (r == PIZZA_OK && fb[64] == 0xF800u && fb[64 + 63] == 0x001Fu);
+                log_check(api, "PPA auto-blit solapado en APP_SHADOW_FB via bounce", ok, r);
+                if (!ok) fails++;
+            } else {
+                log_check(api, "APP_HEAP alloc para sprite 8 KiB", 0, PIZZA_ERR_NO_MEM);
+                fails++;
+            }
+
+            disp->release();
+        } else {
+            log_line(api, PIZZA_LOG_WARN, "[SKIP] Display no inicializado (ejecuta 'disp init' antes de 'bin pmp_test dma' para probar PPA)");
+        }
+    }
+
+    /* 2. microSD IDMAC (IFACE_FS read/write) */
+    const PizzaFsApi *fs = (const PizzaFsApi *)api->query_interface(PIZZA_IFACE_FS, 1);
+    if (fs) {
+        const char *p = "/bin/pmp_test";
+        int32_t fd = fs->open((const uint8_t *)p, c_strlen(p), PIZZA_FS_READ);
+        if (fd >= 1) {
+            int32_t r;
+            int ok;
+
+            r = fs->read(fd, (uint8_t *)0x4FF40000u, 64);
+            ok = (r == PIZZA_ERR_INVALID);
+            log_check(api, "FS/IDMAC read rechaza L2MEM kernel", ok, r);
+            if (!ok) fails++;
+
+            r = fs->read(fd, (uint8_t *)0x48000000u, 64);
+            ok = (r == PIZZA_ERR_INVALID);
+            log_check(api, "FS/IDMAC read rechaza FB0 HW", ok, r);
+            if (!ok) fails++;
+
+            r = fs->read(fd, (uint8_t *)0x49A00000u, 64);
+            ok = (r == PIZZA_ERR_INVALID);
+            log_check(api, "FS/IDMAC read rechaza APP_DMA_BOUNCE", ok, r);
+            if (!ok) fails++;
+
+            r = fs->read(fd, (uint8_t *)(uintptr_t)&run_safe_suite, 64);
+            ok = (r == PIZZA_ERR_INVALID);
+            log_check(api, "FS/IDMAC read rechaza .text W^X", ok, r);
+            if (!ok) fails++;
+
+            fs->close(fd);
+        } else {
+            log_check(api, "FS open /bin/pmp_test para pruebas IDMAC", 0, fd);
+            fails++;
+        }
+
+        int32_t rw = fs->write(1, (const uint8_t *)0x4FF40000u, 64);
+        int okw = (rw == PIZZA_ERR_INVALID);
+        log_check(api, "FS/IDMAC write rechaza L2MEM kernel", okw, rw);
+        if (!okw) fails++;
+    }
+
+    /* 3. Wi-Fi / ESP32-C6 SDIO (IFACE_NET v2) */
+    const PizzaNetApi *net = (const PizzaNetApi *)api->query_interface(PIZZA_IFACE_NET, 2);
+    if (net) {
+        uint8_t ip[4] = { 192, 168, 1, 1 };
+        int32_t r;
+        int ok;
+
+        r = net->tcp_send(0, (const uint8_t *)0x4FF40000u, 64);
+        ok = (r == PIZZA_ERR_INVALID);
+        log_check(api, "Net/C6 tcp_send rechaza L2MEM kernel", ok, r);
+        if (!ok) fails++;
+
+        r = net->tcp_recv(0, (uint8_t *)0x4FF40000u, 64);
+        ok = (r == PIZZA_ERR_INVALID);
+        log_check(api, "Net/C6 tcp_recv rechaza L2MEM kernel", ok, r);
+        if (!ok) fails++;
+
+        r = net->udp_send_to(0, ip, 5005, (const uint8_t *)0x4FF40000u, 64);
+        ok = (r == PIZZA_ERR_INVALID);
+        log_check(api, "Net/C6 udp_send_to rechaza L2MEM kernel", ok, r);
+        if (!ok) fails++;
+
+        r = net->udp_recv_from(0, (uint8_t *)0x4FF40000u, 64, 0, 0);
+        ok = (r == PIZZA_ERR_INVALID);
+        log_check(api, "Net/C6 udp_recv_from rechaza L2MEM kernel", ok, r);
+        if (!ok) fails++;
+    }
+
+    /* 4. Devices (IFACE_DEVICE ioctl/read/write) */
+    const PizzaDeviceApi *dev = (const PizzaDeviceApi *)api->query_interface(PIZZA_IFACE_DEVICE, 1);
+    if (dev) {
+        int32_t h = dev->dev_open((const uint8_t *)"i2c1", 4);
+        if (h >= 0) {
+            int32_t r;
+            int ok;
+
+            r = dev->dev_ioctl(h, PIZZA_IOCTL_I2C_WRITE, (uint8_t *)0x4FF40000u, 8);
+            ok = (r == PIZZA_ERR_INVALID);
+            log_check(api, "Device ioctl rechaza L2MEM kernel", ok, r);
+            if (!ok) fails++;
+
+            r = dev->dev_read(h, (uint8_t *)0x4FF40000u, 8);
+            ok = (r == PIZZA_ERR_INVALID);
+            log_check(api, "Device read rechaza L2MEM kernel", ok, r);
+            if (!ok) fails++;
+
+            r = dev->dev_write(h, (const uint8_t *)0x4FF40000u, 8);
+            ok = (r == PIZZA_ERR_INVALID);
+            log_check(api, "Device write rechaza L2MEM kernel", ok, r);
+            if (!ok) fails++;
+
+            dev->dev_close(h);
+        }
+    }
+
+    if (fails == 0) {
+        log_line(api, PIZZA_LOG_INFO, "Resultado suite DMA/ABI: TODOS PASS (0 fallos)");
+    } else {
+        log_line(api, PIZZA_LOG_ERROR, "Resultado suite DMA/ABI: HAY FALLOS");
+    }
     return fails;
 }
 
@@ -478,6 +666,10 @@ int32_t pizza_main(const PizzaApi *api, int32_t argc, const char *const *argv) {
         return 0;
     }
 
-    log_line(api, PIZZA_LOG_WARN, "Modo desconocido. Usar: safe | kram_r | kram_w | mmio | flash | fb0 | shadow | shadow_ok | csr | wx | nx | stack | null | loop | smp_fault | smp_all | smp_loop");
+    if (c_streq(mode, "dma")) {
+        return run_dma_suite(api);
+    }
+
+    log_line(api, PIZZA_LOG_WARN, "Modo desconocido. Usar: safe | dma | kram_r | kram_w | mmio | flash | fb0 | shadow | shadow_ok | csr | wx | nx | stack | null | loop | smp_fault | smp_all | smp_loop");
     return PIZZA_ERR_INVALID;
 }
