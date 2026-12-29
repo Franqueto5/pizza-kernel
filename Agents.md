@@ -11,7 +11,7 @@
 - **Dependencias fijadas (`Cargo.toml`):** `esp-hal = { package = "esp-hal-p4-pre-v3", version = "1.1.0-p4v13.2", features = ["esp32p4", "unstable"] }`, `critical-section = "1.2"`, `embedded-alloc = "0.7"`, `esp-println = "0.19"`.
   - **Regla estricta:** Cero crates externos de protocolos de red o códecs multimedia.
   - En `esp-hal-p4-pre-v3`, `UsbSerialJtag::write` devuelve `Result<(), _>` (no `Result<usize, _>`), por lo que el TX binario fragmenta en bloques de 64 B.
-- **Compilación y flasheo:** Windows PowerShell con `cargo run --release` (`espflash 4.2.0` exacto en `COM4`). Exigir siempre **0 errores y 0 warnings**.
+- **Compilación y flasheo:** `cargo run --release` (`espflash 4.2.0` exacto; `.cargo/config.toml` auto-detecta el puerto y respeta `ESPFLASH_PORT`). Exigir siempre **0 errores y 0 warnings**.
 
 ---
 
@@ -29,11 +29,11 @@
    - `services -> [gfx, kernel, media, net, platform]`
    - **`services/` y `abi/` NUNCA importan `drivers/` ni `esp_hal`.** Los puentes síncronos viajan por `kernel::runtime` + `Event` (`Event::FsSync`, `NetCommand::SocketSync`).
 2. **Tamaño de `Event`:** `size_of::<Event>() <= 72 B` (payloads grandes van en `Box<...>` o en `kernel::runtime`).
-3. **ISRs deterministas:** Jamás allocar en heap ni imprimir desde una ISR; solo limpiar flags HW y empujar a atómicos o ring buffers estáticos. En RV32 no existe `AtomicU64`: usar siempre `AtomicU32` con `wrapping_sub`.
+3. **ISRs deterministas y contrato de `EventBus`:** Jamás allocar en heap, imprimir ni llamar `EventBus::emit()` desde una ISR o desde Core 1 (`EventBus` es exclusivo de Core 0 fuera de ISR; `emit()` solo incrementa `DROPPED_EVENTS` si la cola está llena). Las ISRs solo limpian flags HW y empujan a atómicos o ring buffers estáticos en `platform/`. En RV32 no existe `AtomicU64`: usar siempre `AtomicU32` con `wrapping_sub`.
 4. **Dual-core y `wfi`:** Nunca sostener `critical_section` global cruzando `wfi()` ni a través de I/O bloqueante.
 5. **Rust 2024:** En patrones sobre `&Event` usar `&Event::...`; evitar paréntesis redundantes en `if let` (solo usarlos cuando `let ... else` los requiera).
 6. **Heap de 64 KiB:** Buffers grandes (>1 KiB) de red, audio o video deben vivir en `.bss` (L2MEM) o en su partición dedicada de PSRAM, nunca dentro de structs en el heap de 64 KiB.
-7. **Sincronización de documentación:** En **cada actualización o fase nueva**, actualizar en el mismo parche todos los archivos `.md` del repositorio (`Readme.md`, `Agents.md`, `docs/ABI_V1.md`, `docs/BIN_DEV_GUIDE.md` y, cuando cambie la evidencia de silicio o tests, `docs/HARDWARE_VERIFICATION.md`) manteniendo una única numeración lineal de fases.
+7. **Sincronización de documentación:** En **cada actualización o fase nueva**, actualizar en el mismo parche todos los archivos `.md` del repositorio (`Readme.md`, `Agents.md`, `docs/ABI_V1.md`, `docs/BIN_DEV_GUIDE.md`, `docs/CHANGELOG.md` y, cuando cambie la evidencia de silicio o tests, `docs/HARDWARE_VERIFICATION.md`) manteniendo una única numeración lineal de fases.
 
 ---
 
@@ -43,7 +43,7 @@
 - `4..8 MiB`: `APP_CODE` (`4..6 MiB`) y `APP_HEAP` (`6..8 MiB`, reseteable en `AppExecGuard`).
 - `8..16 MiB`: `NET_DL` (staging HTTP `wget`).
 - `16..24 MiB`: `MEDIA_RAW` (incluye `VIDEO_FRAME_BUF`, `VIDEO_PCM_STAGE` y `VIDEO_PCM_RING` de 1 MiB).
-- `24..32 MiB`: `MEDIA_RGB` (2 slots de 4 MiB en video; primeros 2 MiB reutilizados como `APP_SHADOW_FB_OFFSET` persistente para apps `/bin` para eliminar parpadeo por ping-pong `FB0`/`FB1`).
+- `24..32 MiB`: `MEDIA_RGB` (2 slots de 4 MiB en video; mientras corre `/bin`: `24..26 MiB` = `APP_SHADOW_FB_OFFSET` mapeado en `pmp11`, y `26..28 MiB` = `APP_DMA_BOUNCE_OFFSET` exclusivo del kernel fuera de PMP U-mode para staging DMA en `blit_rgb565`).
 
 ---
 
@@ -91,16 +91,17 @@
   - **Correcciones base en `sdk/pizza-sdk`:** `ffi.rs` corrige `size_of::<PizzaFsApi>() == 52` + añade `offset_of!` para v2/v3; `lib.rs` corrige `Display` v2 (`PizzaError(ffi::PIZZA_ERR_*)`) y expone `.version()` en `Display`/`Fs`/`Telemetry`/`Net`; nuevo `src/fb.rs` con primitivas 2D RGB565 rotadas (`put_pixel`, `fill_rect`, `draw_rect`, `draw_line`, `draw_hline_dashed`, `fill_circle`, `draw_circle`, `draw_line_thick`, `fill_round_rect`, `draw_round_rect` + variantes clipped), `ClipRect`, `DirtyRect`, `StrBuf<N>` y `crc32`.
   - **Módulo `pizza_sdk::ui` (9 submódulos acíclicos + paraguas `ui/mod.rs`):** `board.rs`, `theme.rs` (4 paletas + `Role`), `layout.rs` (`Rect`, `Insets`, `Grid` con presupuesto estricto, `LayerStack` Z modal), `signal.rs` (`SignalQueue` tipado sin raw pointers + `Timer` sin deriva), `widgets.rs` (`DrawCtx`, Panel/Badge/Header/Label/Progress, `Button`, `List<const N>`), `controls.rs` (`Slider` H/V, `Switch`, `Stepper`, `Segmented`), `keyboard.rs` (`TextInput<const CAP>` + `Keyboard` 3 layouts sin zonas muertas con redibujo parcial por tecla), `extras.rs` (`Chart<const CAP, const MAX_CH>`, `Toast`, `Dialog`) y `app.rs` (`UiApp` con liberación RAII vía `Drop`).
   - **Demo interactiva Rust de 4 pestañas:** `sdk/examples/ui_demo_rs` (`/bin/ui_demo_rs`, `64.9 KiB` ELF32 W^X, 0 `*UND*`, 0 warnings) + `hello_rs` validados en `riscv32imafc-unknown-none-elf`.
-- **Consolidación post-Fase 37 (actual — Hardening, modularización ABI, tests de host 19/19 y evidencia en silicio):**
-  - **Hardening de kernel y red:** contador atómico `DROPPED_EVENTS` en `src/kernel/bus.rs` (expuesto en `info`), guardia de reentrada `dispatching` en `Kernel::dispatch_pending`/`dispatch_immediate`, backoff exponencial RTO (`tcp_rto_ms`, tope `8 s`) en `src/net/sockets.rs`, y corrección de idempotencia/colisión en `Fat32Volume::create_dir` (`src/fs/fat32.rs`).
-  - **Modularización de `src/abi.rs` (92 KB → fachada de 1.5 KB + 7 submódulos acíclicos):** `src/abi/{types,registry,guard,sys_display,sys_fs,sys_net,sys_misc}.rs`, además de `contract.rs`, `elf.rs` (con `validate_elf32_riscv` pura) y `vdso.rs`.
-  - **Suite de 19 tests de host (`x86_64`, sin hardware):** `sdk/pizza-sdk` (`8/8 PASS` en `src/tests.rs`) + `tests/host-tests` (`11/11 PASS` compilando directamente `src/abi/elf.rs`, `src/fs/fat32.rs`, `src/net.rs` y `src/kernel/bus.rs`).
-  - **Precisión documental y evidencia:** alineación de terminología (kernel monolítico modular + sandbox U-mode/PMP; stack TCP/IP embebido mínimo en `.bss`) y registro de logs/métricas reales de ESP32-P4 v1.3 en `docs/HARDWARE_VERIFICATION.md`.
+- **Consolidación post-Fase 37 (actual — Hardening, frontera DMA, modularización ABI, tests de host 21/21 e higiene):**
+  - **Hardening de kernel y red:** `EventBus` documentado y validado con contrato `"solo Core 0, fuera de ISR"`, `DROPPED_EVENTS` sin `console::warn!` dentro de `emit()` (reporte agregado en `Kernel::poll_once()` y en `info`), guardia de reentrada `dispatching` en `Kernel::dispatch_pending`/`dispatch_immediate`, backoff exponencial RTO (`tcp_rto_ms`, tope `8 s`) en `src/net/sockets.rs`, y corrección de idempotencia/colisión en `Fat32Volume::create_dir` (`src/fs/fat32.rs`).
+  - **Cierre total de la frontera DMA:** `APP_DMA_BOUNCE_OFFSET` (`26..28 MiB` PSRAM, fuera de `pmp11`/U-mode) para staging obligatorio en `abi_gfx_blit_rgb565` (cero punteros de usuario en los 5 motores DMA del P4 y eliminación del aliasing UB sobre `APP_SHADOW_FB`), módulo puro `src/abi/bounds.rs` y suite `bin pmp_test dma` (`sdk/examples/pmp_test`).
+  - **Modularización de `src/abi.rs` (92 KB → fachada de 1.5 KB + submódulos acíclicos):** `src/abi/{types,bounds,registry,guard,sys_display,sys_fs,sys_net,sys_misc,contract,elf,vdso}.rs`.
+  - **Suite de 21 tests de host (`x86_64`, sin hardware):** `sdk/pizza-sdk` (`8/8 PASS` en `src/tests.rs`) + `tests/host-tests` (`13/13 PASS` compilando directamente `src/abi/{bounds,elf}.rs`, `src/fs/fat32.rs`, `src/net.rs` y `src/kernel/bus.rs`).
+  - **Higiene y evidencia:** `.cargo/config.toml` con puerto auto-detectado, `Readme.md` conciso orientado a evidencia (~7 KB), historial completo movido a `docs/CHANGELOG.md` y matriz de evidencia + auditoría de los 5 motores DMA en `docs/HARDWARE_VERIFICATION.md`.
 
 ---
 
 ## Próximos pasos planificados (Fase 38+)
 
-1. **Prueba en placa de `/bin/ui_demo_rs`:** Ejecutar el binario Rust ya compilado (`64.9 KiB`) en el reTerminal D1001 para equiparar su verificación física con `/bin/ui_demo`.
+1. **Pruebas en placa de `bin pmp_test dma` y `/bin/ui_demo_rs`:** Ejecutar en el reTerminal D1001 los dos binarios ya compilados y validados en host para cerrar su evidencia en silicio.
 2. **Verificación en hardware de `"uart1"` / RS-485:** Queda en el usuario confirmar pines `PIN_FREE` expuestos, descomentar `drivers::uart1::attach(...)` en `src/main.rs` y validar TX/RX + DE/RE con el periférico real.
 3. **Evaluación futura:** Audio PCM personalizado (`"audio_pcm"` / `IFACE_AUDIO` v2), `"pwm"`/`"spi"`/`"adc"` en `PIN_FREE` y HTTPS/TLS.

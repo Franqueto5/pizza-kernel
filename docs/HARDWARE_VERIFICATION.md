@@ -19,17 +19,40 @@ Este documento registra con precisión **qué corre hoy en silicio real** (con s
 | Display MIPI-DSI 800×1280 RGB565 + Touch GSL3670 + Dashboard | **Verificado en silicio** | JD9365 ID `93 65 04` (1200 Mbps / 40 MHz), FW GSL3670 `22,935 B` en `963 ms` (`0xB0 = 5A 5A 5A 5A OK`), Dashboard `1 Hz` |
 | Audio ES8311 + I2S0 + Video `/vid` AVI MJPEG (HW JPEG + PPA) | **Verificado en silicio** | `12 fps` inicial (commit `c606cdc`) → **`26 fps` a `1280×720` con audio** (commit `7bc9341`) |
 | Sandbox HW RISC-V U-mode + 16 PMP + vDSO `ecall` (Core 0 + Core 1) | **Verificado en silicio** | `pmp` audita ambos cores (`gran=128 B`); **`bin pmp_test` 23/23 PASS** (14/14 Core 0 + 9/9 Core 1 `smp_all`/`smp_loop`) sin reiniciar + `smp ping 134 µs` |
+| Frontera DMA (`APP_DMA_BOUNCE` en PPA + `bin pmp_test dma`) | **Compilado y validado en host** *(pendiente de ejecución en placa)* | 0 punteros de usuario en los 5 motores DMA; `tests_abi` PASS en host y ELF `pmp_test` (`17.9 KB` W^X) validado por `tests_elf` |
 | Binario existente `/bin/elev_wifi` bajo U-mode + PMP | **Verificado en silicio** | `43,940 B` ELF32 W^X corriendo sin recompilar (UDP:5005 + HTTP:80 + SD CRC32 + PPA) |
 | SDK UI modular C/C++ (`/bin/ui_demo`, 4 pestañas) | **Verificado en silicio** | `78.8 KB` ELF32 W^X probado en pantalla táctil (lista, sliders/LED, teclado 3 layouts, gráfico IMU, rotación 0°/90°, 4 temas) |
 | SDK UI modular Rust (`/bin/ui_demo_rs`, 4 pestañas) | **Compilado y validado en host** *(pendiente de ejecución en placa)* | `64.9 KiB` ELF32 W^X (`0` warnings, `0 *UND*`), ELF validado por `tests_elf` y lógica UI por `pizza-sdk` (8/8 PASS) |
-| Tests unitarios de host (`sdk/pizza-sdk` + `tests/host-tests`) | **Verificado en host (`x86_64`)** | **19/19 PASS** sobre código real de producción (`elf.rs`, `fat32.rs`, `net/`, `bus.rs`, `pizza-sdk`) |
+| Tests unitarios de host (`sdk/pizza-sdk` + `tests/host-tests`) | **Verificado en host (`x86_64`)** | **21/21 PASS** sobre código real de producción (`bounds.rs`, `elf.rs`, `fat32.rs`, `net.rs`, `bus.rs`, `pizza-sdk`) |
+| Stack de red TCP/IP embebido (`src/net/`) | **Laboratorio LAN (sin TLS)** | Pool estático `.bss` (4 TCP + 4 UDP, MSS `440 B`, ventana fija, RTO backoff hasta `8 s`). No es una frontera de seguridad de red |
 | Driver `"uart1"` / RS-485 (`src/drivers/uart1.rs`) | **Experimental — NO probado en hardware** | Desconectado por defecto (`PIZZA_ERR_NOT_READY`) hasta asignar 2 pines `PIN_FREE` en `src/main.rs` |
 
 ---
 
-## 2. Capturas reales de consola (`COM4`, ESP32-P4 v1.3)
+## 2. Auditoría de aislamiento DMA (los 5 motores DMA del ESP32-P4)
 
-### 2.1 Arranque, microSD FAT32, Wi-Fi ESP32-C6, DHCP, SNTP → RTC, Display y Touch
+El PMP de RISC-V solo protege accesos originados por los cores CPU, no los maestros DMA de periféricos. Esta tabla documenta el aislamiento real de cada motor DMA frente a syscalls de `/bin`:
+
+| Motor DMA | Archivo | ¿Llega un puntero de `/bin` al descriptor DMA? | Mecanismo de aislamiento |
+| :--- | :--- | :---: | :--- |
+| **HW JPEG** (`2D-DMA CH0`) | `src/drivers/hw_jpeg.rs` | **No** | No expuesto en ABI v1; solo invocado por el shell (`img`/`vid`) sobre `MEDIA_RAW` → `MEDIA_RGB`. |
+| **SDHOST IDMAC** (microSD Slot 0 + Wi-Fi C6 Slot 1) | `src/drivers/sdhost.rs` | **No** | 100 % detrás del *bounce buffer* fijo `DMA_BUF` (`32 KiB` en L2MEM). CPU copia solo contra slices validados por `src/abi/bounds.rs` (y en `IFACE_NET` a través de buffers `.bss`). |
+| **I2S0** (`AHB-GDMA CH0`) | `src/drivers/i2s0.rs` | **No** | `IFACE_AUDIO` v1 no recibe punteros; usa el anillo estático `BUFS` en L2MEM. |
+| **MIPI-DSI VDMA** + `present`/`present_rect` | `src/drivers/display.rs` | **No** | Recibe offsets/rectángulos enteros acotados; copia únicamente entre particiones fijas (`APP_SHADOW_FB` → `FB0`/`FB1`). |
+| **PPA SRM** (`2D-DMA CH1`) en `disp->blit_rgb565` | `src/abi/sys_display.rs` + `src/drivers/hw_ppa.rs` | **No** | `abi_gfx_blit_rgb565` valida `src_ptr` vía `src/abi/bounds.rs` y copia el rectángulo recortado a `APP_DMA_BOUNCE` (`26..28 MiB` PSRAM, **fuera de `pmp11`**, inaccesible en U-mode en Core 0 y Core 1) antes de lanzar 2D-DMA CH1. También elimina el aliasing UB si `src_ptr` solapa `APP_SHADOW_FB`. |
+
+Para verificar la frontera DMA en silicio tras flashear el kernel actualizado y subir el nuevo `sdk/examples/pmp_test/pmp_test` (`17,876 B`), ejecutar en `COM4`:
+
+```text
+disp init
+bin pmp_test dma
+```
+
+---
+
+## 3. Capturas reales de consola (`COM4`, ESP32-P4 v1.3)
+
+### 3.1 Arranque, microSD FAT32, Wi-Fi ESP32-C6, DHCP, SNTP → RTC, Display y Touch
 
 ```text
 Chip type:         esp32p4 (revision v1.3)
@@ -62,7 +85,7 @@ App/part. size:    633,296/16,384,000 bytes, 3.87%
 [  369750 ms][INFO][dash] Dashboard en vivo -> ON (1 Hz)
 ```
 
-### 2.2 Auditoría dual-core CLIC + PMP (`pmp`) y deploy OTA (`wget`)
+### 3.2 Auditoría dual-core CLIC + PMP (`pmp`) y deploy OTA (`wget`)
 
 ```text
 wget http://192.168.1.200:8000/pmp_test /bin
@@ -78,7 +101,7 @@ pmp
 [  975862 ms][INFO][pmp] Core 1 PMP (16 entradas, gran=128 B): activas=0 | bloqueadas(L=1)=0 | libres=16 | U-mode + vDSO: ACTIVO
 ```
 
-### 2.3 Suite de aislamiento por hardware (`bin pmp_test` — 23/23 PASS sin reinicios)
+### 3.3 Suite de aislamiento por hardware (`bin pmp_test` — 23/23 PASS sin reinicios)
 
 **Core 0 (14/14 PASS):**
 - Suite segura sin faults (`bin pmp_test`): 8/8 checks PASS en `10 ms` (`stack=192/24544 B`) — vDSO + `APP_HEAP`, bloqueo FS `/bin` y `/cfg/init.rc`, rechazo puntero RAM kernel, bloqueo I2C `0x20`/`0x51`, rechazo SMP fuera de `PF_X` y bloqueo de `led_set` en Core 1.
@@ -123,7 +146,7 @@ smp ping
 
 ---
 
-## 3. Suite reproducible de tests en host (sin hardware, 19/19 PASS)
+## 4. Suite reproducible de tests en host (sin hardware, 21/21 PASS)
 
 Los tests de host se ejecutan sobre los **archivos fuente reales del kernel y del SDK** (sin copiar lógica) usando un target nativo del host (por ejemplo `x86_64-pc-windows-msvc` o `x86_64-unknown-linux-gnu`), sobreescribiendo el target RISC-V por defecto de `.cargo/config.toml`:
 
@@ -131,17 +154,18 @@ Los tests de host se ejecutan sobre los **archivos fuente reales del kernel y de
 # 1) Tests del SDK Rust (8/8 PASS): StrBuf, UTF-8, Grid, LayerStack, SignalQueue, Timer, Button/List, Controls, Keyboard
 cargo test --manifest-path sdk/pizza-sdk/Cargo.toml --target x86_64-pc-windows-msvc
 
-# 2) Tests sobre los módulos reales del kernel (11/11 PASS):
-#    src/abi/elf.rs, src/fs/fat32.rs, src/net.rs (TCP/UDP/SNTP/RTO) y src/kernel/bus.rs
+# 2) Tests sobre los módulos reales del kernel (13/13 PASS):
+#    src/abi/{bounds,elf}.rs, src/fs/fat32.rs, src/net.rs (TCP/UDP/SNTP/RTO) y src/kernel/bus.rs
 cargo test --manifest-path tests/host-tests/Cargo.toml --target x86_64-pc-windows-msvc
 ```
 
 *(En Linux/macOS sustituir `--target x86_64-pc-windows-msvc` por el triple del host, p. ej. `x86_64-unknown-linux-gnu`. En Windows MSVC ejecutar dentro de Developer PowerShell o cargando `vcvars64.bat` para disponer de `link.exe`.)*
 
-### Cobertura actual (`19/19 PASS`)
+### Cobertura actual (`21/21 PASS`)
 
 1. **`sdk/pizza-sdk` (`8 tests`):** `StrBuf` (UTF-8, enteros, punto fijo, IPv4, CRC32), truncado UTF-8 seguro, presupuesto estricto de `Grid` y sub-grillas, bloqueo modal de `LayerStack`, `SignalQueue` + `Timer` wrap-safe 32-bit, `Button` + `List` (arrastre vs tap y reacción a señales), `Slider`/`Stepper`/`Switch`/`Segmented`, y `Keyboard` (hit-test sin zonas muertas, teclado físico COM4, `ESC` revert, `NUM_ONLY` y `Enter`).
-2. **`tests/host-tests` (`11 tests`):**
+2. **`tests/host-tests` (`13 tests`):**
+   - **Frontera ABI/DMA (`src/abi/bounds.rs`, 2 tests):** rechazo de NULL, L2MEM kernel, Flash, `FB0`/`FB1`, `NET_DL`, `MEDIA_RAW`, `APP_DMA_BOUNCE`, MMIO, zona roja de stack, escritura en `.text` (W^X) y `argv`, desalineación y overflow aritmético; validación de `check_blit_bounds`, `ranges_overlap` (anti-aliasing contra `APP_SHADOW_FB`) y protección de rutas `/bin`, `/cfg/init.rc`, `..` y `~PIZZADL.PRT`.
    - **ELF32 (`src/abi/elf.rs`, 3 tests):** rechazo de binarios truncados, magia inválida, `ilp32d`, `PT_DYNAMIC`, solapamientos, OOB y `e_entry` no ejecutable; validación W^X sintética y sobre los binarios ELF reales compilados (`pmp_test`, `ui_demo`, `ui_demo_rs`).
    - **FAT32 (`src/fs/fat32.rs`, 2 tests):** `format_fat32` + `mount` + 6 directorios, `create_dir_named` (idempotencia y detección de colisión con archivo — bug real corregido gracias al test), lectura/escritura multi-sector, `open_append`/`finish_append`, `rename_entry` atómico in-place, `delete_entry` y rechazo de disco en blanco.
    - **Red TCP/UDP y SNTP (`src/net.rs` + `src/net/{sockets,sntp}.rs`, 5 tests):** backoff exponencial `tcp_rto_ms` (`1000 -> 2000 -> 4000 -> 8000 ms`), máquina de estados cliente TCP completa (`DHCP -> ARP -> SYN -> RTO -> SYN|ACK -> ESTABLISHED -> Tx/Rx -> FIN -> CLOSE_WAIT -> Close`), servidor TCP (`Listen -> SYN/ACK -> Accept`), UDP completo y SNTPv4 (`encode`/`decode`, KoD, calendario bisiesto y zona horaria).

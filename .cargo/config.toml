@@ -2,7 +2,8 @@
 target = "riscv32imafc-unknown-none-elf"
 
 [target.riscv32imafc-unknown-none-elf]
-runner = "espflash flash --monitor --port COM4"
+# Auto-detecta el puerto USB-Serial-JTAG (usar ESPFLASH_PORT=COM4 o --port si hay varias placas)
+runner = "espflash flash --monitor"
 
 [env]
 ESP_HAL_CONFIG_MIN_CHIP_REVISION = "103"
