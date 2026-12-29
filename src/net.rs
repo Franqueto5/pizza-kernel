@@ -1,6 +1,10 @@
+#[path = "net/dns.rs"]
 mod dns;
-mod sntp;
-mod sockets;
+#[path = "net/sntp.rs"]
+pub(crate) mod sntp;
+#[path = "net/sockets.rs"]
+pub(crate) mod sockets;
+#[path = "net/tcp_http.rs"]
 mod tcp_http;
 
 pub use sockets::{

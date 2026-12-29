@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "pizza-host-tests"
+version = "0.1.0"
+edition = "2024"
+description = "Host unit tests for pizza-kernel pure logic (ELF32, FAT32, TCP/UDP/SNTP, EventBus)"
+
+[dependencies]
+critical-section = { version = "1.2", features = ["std"] }

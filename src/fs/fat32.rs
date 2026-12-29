@@ -1018,12 +1018,42 @@ impl Fat32Volume {
     }
 
     /// Crea un subdirectorio 8.3 (ej. `/AUD`) dentro de `parent_cluster` sin reformatear el volumen.
+    /// Es idempotente si ya existe una carpeta con el mismo nombre 8.3 y devuelve `DuplicateStem` si choca con un archivo.
     pub fn create_dir<D: BlockDevice>(
         &mut self,
         dev: &mut D,
         parent_cluster: u32,
         fat_name: &[u8; 11],
     ) -> Result<u32, FsError> {
+        // 0) Verificar colisión previa en `parent_cluster` (evita entradas duplicadas y fuga de clusters)
+        let mut scan_clus = parent_cluster;
+        let mut scan_sec = [0u8; 512];
+        'check: while scan_clus >= 2 && scan_clus < FAT_EOC_MIN {
+            let base = self.cluster_lba(scan_clus);
+            for s in 0..self.spc {
+                dev.read_block(base + s, &mut scan_sec)?;
+                for idx in 0..16 {
+                    let off = idx * 32;
+                    let first = scan_sec[off];
+                    if first == 0x00 {
+                        break 'check;
+                    }
+                    if first == 0xE5 || scan_sec[off + 11] == 0x0F {
+                        continue;
+                    }
+                    if &scan_sec[off..off + 11] == fat_name {
+                        if (scan_sec[off + 11] & 0x10) != 0 {
+                            let hi = u16::from_le_bytes([scan_sec[off + 20], scan_sec[off + 21]]);
+                            let lo = u16::from_le_bytes([scan_sec[off + 26], scan_sec[off + 27]]);
+                            return Ok((u32::from(hi) << 16) | u32::from(lo));
+                        }
+                        return Err(FsError::DuplicateStem);
+                    }
+                }
+            }
+            scan_clus = self.read_fat(dev, scan_clus)?;
+        }
+
         let new_clus = self.alloc_cluster(dev, true)?;
 
         // 1) Inicializar entradas estándar '.' y '..' (en FAT32 '..' -> 0 si el padre es root)

@@ -30,7 +30,7 @@ const MAX_LOAD_SEGS: usize = 16;
 
 static PREV_LOAD_END: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElfError {
     TooSmall,
     BadMagic,
@@ -44,6 +44,25 @@ pub enum ElfError {
     NoLoadSegments,
     EntryOutOfBounds,
     EntryNotExecutable,
+}
+
+/// Plan de carga validado (puro, independiente de PSRAM/hardware y testeable en host).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElfPlan {
+    pub entry_addr: usize,
+    pub load_min: usize,
+    pub load_max: usize,
+    pub ro_min: usize,
+    pub ro_max: usize,
+    pub exec_min: usize,
+    pub exec_max: usize,
+    pub rw_min: usize,
+    pub rw_max: usize,
+    pub has_wx_split: bool,
+    pub segments: usize,
+    pub e_phoff: usize,
+    pub e_phentsize: usize,
+    pub e_phnum: usize,
 }
 
 pub struct LoadedElf {
@@ -75,9 +94,13 @@ fn read_u32_le(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-/// Parsea `elf_bytes`, limpia memoria residual de ejecuciones previas, copia segmentos `PT_LOAD`
-/// en `APP_CODE`, limpia `.bss`, sincroniza ICache en Core 0 y marca `fence.i` diferido en Core 1.
-pub fn load_elf32_riscv(elf_bytes: &[u8]) -> Result<LoadedElf, ElfError> {
+/// 1ª pasada pura: valida cabecera ELF32 RISC-V, ABI flotante, ausencia de segmentos dinámicos,
+/// cotas estrictas dentro de `[code_base .. code_end)`, no solapamiento y partición W^X.
+pub fn validate_elf32_riscv(
+    elf_bytes: &[u8],
+    code_base: usize,
+    code_end: usize,
+) -> Result<ElfPlan, ElfError> {
     if elf_bytes.len() < 52 {
         return Err(ElfError::TooSmall);
     }
@@ -116,17 +139,14 @@ pub fn load_elf32_riscv(elf_bytes: &[u8]) -> Result<LoadedElf, ElfError> {
         return Err(ElfError::BadProgramHeaders);
     }
 
-    let code_base = psram::app_arena::code_base();
-    if code_base == 0 {
+    if code_base == 0 || code_end <= code_base {
         return Err(ElfError::NoPsram);
     }
-    let code_end = code_base + psram::map::APP_CODE_MAX;
 
     if e_entry < code_base || e_entry >= code_end || (e_entry & 1) != 0 {
         return Err(ElfError::EntryOutOfBounds);
     }
 
-    // 1ª pasada: validar TODOS los program headers antes de escribir PSRAM
     let mut load_count = 0usize;
     let mut load_min = usize::MAX;
     let mut load_max = 0usize;
@@ -230,9 +250,55 @@ pub fn load_elf32_riscv(elf_bytes: &[u8]) -> Result<LoadedElf, ElfError> {
         return Err(ElfError::EntryNotExecutable);
     }
 
+    let (ro_min_out, ro_max_out) = if ro_min < ro_max {
+        (ro_min, ro_max)
+    } else {
+        (0, 0)
+    };
+    let (rw_min_out, rw_max_out) = if rw_min < rw_max {
+        (rw_min, rw_max)
+    } else {
+        (0, 0)
+    };
+    let ro_end_a4 = (ro_max_out + 3) & !3usize;
+    let rw_start_a4 = rw_min_out & !3usize;
+    let rw_end_a4 = (rw_max_out + 3) & !3usize;
+    let ro_start_a4 = ro_min_out & !3usize;
+    let has_wx_split = !any_wx_segment
+        && ro_min_out < ro_max_out
+        && (rw_min_out == 0 || ro_end_a4 <= rw_start_a4 || rw_end_a4 <= ro_start_a4);
+
+    Ok(ElfPlan {
+        entry_addr: e_entry,
+        load_min,
+        load_max,
+        ro_min: ro_min_out,
+        ro_max: ro_max_out,
+        exec_min,
+        exec_max,
+        rw_min: rw_min_out,
+        rw_max: rw_max_out,
+        has_wx_split,
+        segments: load_count,
+        e_phoff,
+        e_phentsize,
+        e_phnum,
+    })
+}
+
+/// Parsea `elf_bytes`, limpia memoria residual de ejecuciones previas, copia segmentos `PT_LOAD`
+/// en `APP_CODE`, limpia `.bss`, sincroniza ICache en Core 0 y marca `fence.i` diferido en Core 1.
+pub fn load_elf32_riscv(elf_bytes: &[u8]) -> Result<LoadedElf, ElfError> {
+    let code_base = psram::app_arena::code_base();
+    if code_base == 0 {
+        return Err(ElfError::NoPsram);
+    }
+    let code_end = code_base + psram::map::APP_CODE_MAX;
+    let plan = validate_elf32_riscv(elf_bytes, code_base, code_end)?;
+
     // Limpiar la huella previa en APP_CODE (y huecos entre segmentos) antes de cargar el nuevo ELF
     let prev_end = PREV_LOAD_END.load(Ordering::Acquire).clamp(code_base, code_end);
-    let wipe_end = prev_end.max(load_max);
+    let wipe_end = prev_end.max(plan.load_max);
     if wipe_end > code_base {
         unsafe {
             core::ptr::write_bytes(code_base as *mut u8, 0, wipe_end - code_base);
@@ -240,8 +306,8 @@ pub fn load_elf32_riscv(elf_bytes: &[u8]) -> Result<LoadedElf, ElfError> {
     }
 
     // 2ª pasada: copiar segmentos y limpiar .bss en PSRAM
-    for i in 0..e_phnum {
-        let off = e_phoff + i * e_phentsize;
+    for i in 0..plan.e_phnum {
+        let off = plan.e_phoff + i * plan.e_phentsize;
         if read_u32_le(elf_bytes, off) != PT_LOAD {
             continue;
         }
@@ -265,45 +331,27 @@ pub fn load_elf32_riscv(elf_bytes: &[u8]) -> Result<LoadedElf, ElfError> {
         }
     }
 
-    PREV_LOAD_END.store(load_max, Ordering::Release);
+    PREV_LOAD_END.store(plan.load_max, Ordering::Release);
 
     // Sincronizar DCache -> PSRAM -> ICache + fence.i en Core 0 y marcar fence.i en Core 1
     unsafe {
-        cache::sync_icache_range(load_min, load_max - load_min);
+        cache::sync_icache_range(plan.load_min, plan.load_max - plan.load_min);
     }
     smp::request_icache_invalidate();
 
-    let (ro_min_out, ro_max_out) = if ro_min < ro_max {
-        (ro_min, ro_max)
-    } else {
-        (0, 0)
-    };
-    let (rw_min_out, rw_max_out) = if rw_min < rw_max {
-        (rw_min, rw_max)
-    } else {
-        (0, 0)
-    };
-    let ro_end_a4 = (ro_max_out + 3) & !3usize;
-    let rw_start_a4 = rw_min_out & !3usize;
-    let rw_end_a4 = (rw_max_out + 3) & !3usize;
-    let ro_start_a4 = ro_min_out & !3usize;
-    let has_wx_split = !any_wx_segment
-        && ro_min_out < ro_max_out
-        && (rw_min_out == 0 || ro_end_a4 <= rw_start_a4 || rw_end_a4 <= ro_start_a4);
-
-    let entry: PizzaEntryFn = unsafe { core::mem::transmute::<usize, PizzaEntryFn>(e_entry) };
+    let entry: PizzaEntryFn = unsafe { core::mem::transmute::<usize, PizzaEntryFn>(plan.entry_addr) };
     Ok(LoadedElf {
         entry,
-        entry_addr: e_entry,
-        load_min,
-        load_max,
-        ro_min: ro_min_out,
-        ro_max: ro_max_out,
-        exec_min,
-        exec_max,
-        rw_min: rw_min_out,
-        rw_max: rw_max_out,
-        has_wx_split,
-        segments: load_count,
+        entry_addr: plan.entry_addr,
+        load_min: plan.load_min,
+        load_max: plan.load_max,
+        ro_min: plan.ro_min,
+        ro_max: plan.ro_max,
+        exec_min: plan.exec_min,
+        exec_max: plan.exec_max,
+        rw_min: plan.rw_min,
+        rw_max: plan.rw_max,
+        has_wx_split: plan.has_wx_split,
+        segments: plan.segments,
     })
 }

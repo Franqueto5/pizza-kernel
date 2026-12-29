@@ -4,6 +4,7 @@
 //! con aserciones en tiempo de compilación para `riscv32` (`target_pointer_width = "32"`).
 
 use core::ffi::c_void;
+#[cfg(target_pointer_width = "32")]
 use core::mem::{align_of, offset_of, size_of};
 
 pub const PIZZA_ABI_MAGIC: u32 = 0x505A_4131; // "PZA1"

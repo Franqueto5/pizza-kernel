@@ -3,11 +3,14 @@
 //! Cero dependencias externas, RAII automático para archivos (`File`), directorios (`Dir`)
 //! y dispositivos (`DevHandle`), formateo de logs sin heap (`fmt`) y parser seguro de `argc`/`argv`.
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 
 pub mod fb;
 pub mod ffi;
 pub mod ui;
+
+#[cfg(test)]
+mod tests;
 
 use core::ffi::c_void;
 use core::fmt::{self, Write as _};
