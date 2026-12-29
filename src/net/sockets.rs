@@ -19,7 +19,7 @@ pub const MAX_TCP_SOCKETS: usize = 4;
 pub const MAX_UDP_SOCKETS: usize = 4;
 
 pub const TCP_RX_CAP: usize = 2048;
-pub const TCP_TX_CAP: usize = 1024;
+pub const TCP_TX_CAP: usize = 4096;
 /// Payload máximo por segmento TCP saliente (`14 Eth + 20 IP + 20 TCP + 440 = 494 <= 500 B`).
 pub const TCP_TX_MSS: usize = 440;
 /// Payload máximo por datagrama UDP saliente (`14 Eth + 20 IP + 8 UDP + 458 = 500 B`).
@@ -34,6 +34,26 @@ pub const TCP_STATE_CONNECTING: i32 = 1;
 pub const TCP_STATE_ESTABLISHED: i32 = 2;
 pub const TCP_STATE_CLOSE_WAIT: i32 = 3;
 pub const TCP_STATE_CLOSING: i32 = 4;
+pub const TCP_STATE_LISTEN: i32 = 5;
+
+/// Bytes todavía pendientes de ACK en el buffer TX de un socket TCP (Fase 29: drain limpio en `tcp_close`).
+pub fn tcp_tx_pending(sock: i32) -> usize {
+    if sock < 0 || (sock as usize) >= MAX_TCP_SOCKETS {
+        return 0;
+    }
+    critical_section::with(|cs| {
+        let p = POOL.borrow_ref(cs);
+        let s = &p.tcp[sock as usize];
+        if !s.in_use {
+            return 0;
+        }
+        if matches!(s.state, TcpSockState::Established | TcpSockState::CloseWait) {
+            s.tx_len
+        } else {
+            0
+        }
+    })
+}
 
 // Códigos de error ABI locales (sin importar `abi` para mantener el DAG acíclico)
 const ERR_OK: i32 = 0;
@@ -46,6 +66,8 @@ const ERR_TOO_MANY: i32 = -9;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TcpSockState {
     Closed,
+    Listen,
+    SynReceived,
     ArpWait,
     SynSent,
     Established,
@@ -56,6 +78,8 @@ enum TcpSockState {
 #[derive(Clone, Copy)]
 struct TcpSocket {
     in_use: bool,
+    accepted: bool,
+    listener_idx: u8,
     state: TcpSockState,
     remote_ip: [u8; 4],
     remote_port: u16,
@@ -77,6 +101,8 @@ impl TcpSocket {
     const fn empty() -> Self {
         Self {
             in_use: false,
+            accepted: true,
+            listener_idx: 0xFF,
             state: TcpSockState::Closed,
             remote_ip: [0; 4],
             remote_port: 0,
@@ -97,6 +123,8 @@ impl TcpSocket {
 
     fn reset(&mut self) {
         self.in_use = false;
+        self.accepted = true;
+        self.listener_idx = 0xFF;
         self.state = TcpSockState::Closed;
         self.remote_ip = [0; 4];
         self.remote_port = 0;
@@ -150,7 +178,10 @@ impl TcpSocket {
     fn public_state(&self) -> i32 {
         match self.state {
             TcpSockState::Closed | TcpSockState::Aborted => TCP_STATE_CLOSED,
-            TcpSockState::ArpWait | TcpSockState::SynSent => TCP_STATE_CONNECTING,
+            TcpSockState::Listen => TCP_STATE_LISTEN,
+            TcpSockState::ArpWait | TcpSockState::SynSent | TcpSockState::SynReceived => {
+                TCP_STATE_CONNECTING
+            }
             TcpSockState::Established => TCP_STATE_ESTABLISHED,
             TcpSockState::CloseWait => TCP_STATE_CLOSE_WAIT,
         }
@@ -443,6 +474,12 @@ impl NetStack {
                 self.sock_udp_recv_from(sock, out, out_ip_ptr as *mut u8, out_port_ptr as *mut u16)
             }
             SockOp::UdpClose { sock } => self.sock_udp_close(sock),
+            SockOp::TcpListen { local_port } => self.sock_tcp_listen(local_port),
+            SockOp::TcpAccept {
+                listener,
+                out_ip_ptr,
+                out_port_ptr,
+            } => self.sock_tcp_accept(listener, out_ip_ptr as *mut u8, out_port_ptr as *mut u16),
             SockOp::CloseAll => {
                 self.sock_close_all(tx);
                 ERR_OK
@@ -518,7 +555,10 @@ impl NetStack {
             }
             match s.state {
                 TcpSockState::Established => {}
-                TcpSockState::ArpWait | TcpSockState::SynSent => return ERR_NOT_READY,
+                TcpSockState::Listen => return ERR_INVALID,
+                TcpSockState::ArpWait | TcpSockState::SynSent | TcpSockState::SynReceived => {
+                    return ERR_NOT_READY;
+                }
                 TcpSockState::Aborted => return ERR_IO,
                 TcpSockState::CloseWait | TcpSockState::Closed => {
                     return ERR_NOT_READY;
@@ -586,10 +626,12 @@ impl NetStack {
                 return n as i32;
             }
             match s.state {
-                TcpSockState::Established | TcpSockState::ArpWait | TcpSockState::SynSent => 0,
-                TcpSockState::CloseWait | TcpSockState::Closed => {
-                    ERR_NOT_READY
-                }
+                TcpSockState::Listen => ERR_INVALID,
+                TcpSockState::Established
+                | TcpSockState::ArpWait
+                | TcpSockState::SynSent
+                | TcpSockState::SynReceived => 0,
+                TcpSockState::CloseWait | TcpSockState::Closed => ERR_NOT_READY,
                 TcpSockState::Aborted => ERR_IO,
             }
         });
@@ -612,6 +654,7 @@ impl NetStack {
             if !s.in_use {
                 return ERR_INVALID;
             }
+            let was_listener = s.state == TcpSockState::Listen;
             if matches!(s.state, TcpSockState::Established | TcpSockState::CloseWait) {
                 fin_pkt = Some(PendingTcpTx::new(
                     s.remote_ip,
@@ -625,6 +668,13 @@ impl NetStack {
                 ));
             }
             s.reset();
+            if was_listener {
+                for child in &mut p.tcp {
+                    if child.in_use && !child.accepted && child.listener_idx == idx as u8 {
+                        child.reset();
+                    }
+                }
+            }
             ERR_OK
         });
 
@@ -647,6 +697,68 @@ impl NetStack {
                 s.public_state()
             }
         })
+    }
+
+    fn sock_tcp_listen(&self, local_port: u16) -> i32 {
+        if !self.is_bound() {
+            return ERR_NOT_READY;
+        }
+        if local_port == 0 {
+            return ERR_INVALID;
+        }
+        critical_section::with(|cs| {
+            let mut p = POOL.borrow_ref_mut(cs);
+            if p.port_in_use(local_port) {
+                return ERR_BUSY;
+            }
+            let Some((idx, slot)) = p.tcp.iter_mut().enumerate().find(|(_, s)| !s.in_use) else {
+                return ERR_TOO_MANY;
+            };
+            slot.reset();
+            slot.in_use = true;
+            slot.accepted = true;
+            slot.listener_idx = 0xFF;
+            slot.local_port = local_port;
+            slot.state = TcpSockState::Listen;
+            idx as i32
+        })
+    }
+
+    fn sock_tcp_accept(&self, listener: i32, out_ip: *mut u8, out_port: *mut u16) -> i32 {
+        if listener < 0 || (listener as usize) >= MAX_TCP_SOCKETS {
+            return ERR_INVALID;
+        }
+        let l_idx = listener as usize;
+        let found = critical_section::with(|cs| {
+            let mut p = POOL.borrow_ref_mut(cs);
+            if !p.tcp[l_idx].in_use || p.tcp[l_idx].state != TcpSockState::Listen {
+                return Err(ERR_INVALID);
+            }
+            for (idx, s) in p.tcp.iter_mut().enumerate() {
+                if s.in_use
+                    && !s.accepted
+                    && s.listener_idx == l_idx as u8
+                    && matches!(s.state, TcpSockState::Established | TcpSockState::CloseWait)
+                {
+                    s.accepted = true;
+                    return Ok(Some((idx as i32, s.remote_ip, s.remote_port)));
+                }
+            }
+            Ok(None)
+        });
+        match found {
+            Err(e) => e,
+            Ok(None) => ERR_NOT_READY,
+            Ok(Some((sock, rip, rport))) => {
+                if !out_ip.is_null() {
+                    unsafe { core::ptr::copy_nonoverlapping(rip.as_ptr(), out_ip, 4) };
+                }
+                if !out_port.is_null() {
+                    unsafe { *out_port = rport };
+                }
+                sock
+            }
+        }
     }
 
     fn sock_udp_open(&mut self, local_port: u16, now_ms: u64) -> i32 {
@@ -844,6 +956,26 @@ impl NetStack {
                             }
                         }
                     }
+                    TcpSockState::SynReceived => {
+                        if now_ms.saturating_sub(s.last_tx_ms) >= 1000 {
+                            if s.retries >= 4 {
+                                s.reset();
+                            } else {
+                                s.retries += 1;
+                                s.last_tx_ms = now_ms;
+                                tcp_pkt = Some(PendingTcpTx::new(
+                                    s.remote_ip,
+                                    s.local_port,
+                                    s.remote_port,
+                                    s.snd_una,
+                                    s.rcv_nxt,
+                                    TCP_SYN | TCP_ACK,
+                                    s.rx_free() as u16,
+                                    &[],
+                                ));
+                            }
+                        }
+                    }
                     TcpSockState::SynSent => {
                         if now_ms.saturating_sub(s.last_tx_ms) >= 1000 {
                             if s.retries >= 4 {
@@ -937,22 +1069,103 @@ impl NetStack {
         let mut reply_ack: Option<PendingTcpTx> = None;
         let mut next_data: Option<PendingTcpTx> = None;
 
+        let mut learned_arp = false;
+
         critical_section::with(|cs| {
             let mut p = POOL.borrow_ref_mut(cs);
-            let Some(s) = p.tcp.iter_mut().find(|s| {
+            let existing_idx = p.tcp.iter().position(|s| {
                 s.in_use
+                    && s.state != TcpSockState::Listen
                     && s.remote_ip == src_ip
                     && s.remote_port == src_port
                     && s.local_port == dst_port
-            }) else {
+            });
+
+            // Nueva conexión entrante hacia un socket en estado Listen
+            if existing_idx.is_none() {
+                if (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN {
+                    let Some(l_idx) = p
+                        .tcp
+                        .iter()
+                        .position(|s| s.in_use && s.state == TcpSockState::Listen && s.local_port == dst_port)
+                    else {
+                        return;
+                    };
+                    let Some(c_idx) = p.tcp.iter().position(|s| !s.in_use) else {
+                        return;
+                    };
+                    let isn = ((now_ms as u32).wrapping_mul(2654435761))
+                        ^ (u32::from(dst_port) << 16)
+                        ^ u32::from(src_port)
+                        | 1;
+                    let c = &mut p.tcp[c_idx];
+                    c.reset();
+                    c.in_use = true;
+                    c.accepted = false;
+                    c.listener_idx = l_idx as u8;
+                    c.state = TcpSockState::SynReceived;
+                    c.remote_ip = src_ip;
+                    c.remote_port = src_port;
+                    c.local_port = dst_port;
+                    c.snd_una = isn;
+                    c.snd_nxt = isn.wrapping_add(1);
+                    c.rcv_nxt = seg_seq.wrapping_add(1);
+                    c.last_tx_ms = now_ms;
+                    c.retries = 0;
+                    learned_arp = true;
+                    reply_ack = Some(PendingTcpTx::new(
+                        src_ip,
+                        dst_port,
+                        src_port,
+                        isn,
+                        c.rcv_nxt,
+                        TCP_SYN | TCP_ACK,
+                        TCP_RX_CAP as u16,
+                        &[],
+                    ));
+                }
                 return;
-            };
+            }
+
+            let s = &mut p.tcp[existing_idx.unwrap()];
 
             if (flags & TCP_RST) != 0 {
-                s.state = TcpSockState::Aborted;
-                s.tx_len = 0;
-                s.tx_in_flight = 0;
+                if !s.accepted {
+                    s.reset();
+                } else {
+                    s.state = TcpSockState::Aborted;
+                    s.tx_len = 0;
+                    s.tx_in_flight = 0;
+                }
                 return;
+            }
+
+            if s.state == TcpSockState::SynReceived {
+                if (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN {
+                    // Retransmisión de SYN del cliente: reenviar SYN|ACK
+                    reply_ack = Some(PendingTcpTx::new(
+                        s.remote_ip,
+                        s.local_port,
+                        s.remote_port,
+                        s.snd_una,
+                        s.rcv_nxt,
+                        TCP_SYN | TCP_ACK,
+                        s.rx_free() as u16,
+                        &[],
+                    ));
+                    return;
+                }
+                if (flags & TCP_ACK) != 0 && seg_ack == s.snd_nxt {
+                    s.snd_una = seg_ack;
+                    s.retries = 0;
+                    s.state = TcpSockState::Established;
+                    // Si el ACK ya trae datos (ej. GET / HTTP/1.1), continuar abajo para procesarlos
+                    if payload.is_empty() && (flags & TCP_FIN) == 0 {
+                        return;
+                    }
+                } else {
+                    return;
+                }
             }
 
             if s.state == TcpSockState::SynSent {
@@ -1051,6 +1264,10 @@ impl NetStack {
             }
         });
 
+        if learned_arp {
+            let hop = self.next_hop(src_ip);
+            self.arp_insert(hop, src_mac, now_ms);
+        }
         if let Some(pkt) = reply_ack {
             self.emit_pending_tcp(tx, &pkt, Some(src_mac));
         }

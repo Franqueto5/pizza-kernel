@@ -279,7 +279,6 @@ pub fn handle_command<D: BlockDevice>(
             cmd_stream_chunk(vol, stream_slot, dev, offset as usize, len as usize, is_final, bus);
         }
         FsCommand::StreamAbort => cmd_stream_abort(vol, stream_slot, dev),
-        FsCommand::FdSync => {}
     }
 }
 
@@ -581,6 +580,7 @@ fn cmd_open<D: BlockDevice>(
             "Binario",
             "Loader",
         ) {
+            bus.emit(Event::Video(crate::kernel::VideoCommand::Stop));
             bus.emit(Event::Audio(AudioCommand::Stop));
             let args_str = pending_args
                 .as_ref()
@@ -613,6 +613,7 @@ fn cmd_open<D: BlockDevice>(
         ) {
             if is_img {
                 // Evitar corrupción si había un WAV reproduciéndose desde `MEDIA_RAW` (C3-M06)
+                bus.emit(Event::Video(crate::kernel::VideoCommand::Stop));
                 bus.emit(Event::Audio(AudioCommand::Stop));
                 bus.emit(Event::Compositor(CompositorCommand::ShowImageRaw {
                     raw_offset: media::MEDIA_RAW_OFFSET as u32,

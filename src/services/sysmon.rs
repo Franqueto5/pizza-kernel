@@ -172,12 +172,12 @@ impl Slice for RuntimeBridge {
                 }
             }
             &Event::SerialByte(b) => {
-                if runtime::display::is_app_active() {
+                if runtime::exec::is_active() || runtime::display::is_app_active() {
                     runtime::input::push(InputEvent::key_byte(b));
                 }
             }
             Event::PowerButtonPressed => {
-                if runtime::display::is_app_active() {
+                if runtime::exec::is_active() || runtime::display::is_app_active() {
                     runtime::input::push(InputEvent::power_button());
                 }
             }

@@ -55,6 +55,13 @@ fn main() -> ! {
     abi::init_fs_backend();
     drivers::i2c::register_abi_devices();
     drivers::gpio::register_abi_device();
+    drivers::uart1::register_abi_device();
+    // --- UART1 / RS-485 (EXPERIMENTAL, NO PROBADO — DESCONECTADO POR DEFECTO) ---
+    // Para conectarlo, elegí 2 pines PIN_FREE (ej. GPIO24=TX, GPIO25=RX) y opcionalmente
+    // un pin DE/RE para RS-485 (ej. Some(26)), y descomentá este bloque:
+    // if let Ok(u1) = esp_hal::uart::Uart::new(sys.peripherals.UART1, esp_hal::uart::Config::default()) {
+    //     drivers::uart1::attach(u1.with_tx(sys.peripherals.GPIO24).with_rx(sys.peripherals.GPIO25), None);
+    // }
     media::register_hw_jpeg(drivers::hw_jpeg::media_decode_hook);
 
     console::info!(

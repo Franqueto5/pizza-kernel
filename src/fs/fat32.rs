@@ -748,14 +748,11 @@ impl Fat32Volume {
         Ok(done)
     }
 
-    pub fn delete_entry<D: BlockDevice>(
+    fn unlink_dir_entry<D: BlockDevice>(
         &mut self,
         dev: &mut D,
         entry: &DirEntry,
     ) -> Result<(), FsError> {
-        if entry.first_cluster >= 2 {
-            self.free_chain(dev, entry.first_cluster)?;
-        }
         let mut sec = [0u8; 512];
         for i in 0..entry.lfn_count as usize {
             let (lba, off) = entry.lfn_slots[i];
@@ -766,6 +763,70 @@ impl Fat32Volume {
         dev.read_block(entry.entry_lba, &mut sec)?;
         sec[entry.entry_offset as usize] = 0xE5;
         dev.write_block(entry.entry_lba, &sec)?;
+        Ok(())
+    }
+
+    pub fn delete_entry<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        entry: &DirEntry,
+    ) -> Result<(), FsError> {
+        if entry.first_cluster >= 2 {
+            self.free_chain(dev, entry.first_cluster)?;
+        }
+        self.unlink_dir_entry(dev, entry)
+    }
+
+    /// Renombra o mueve un archivo regular de forma segura ante cortes de energía.
+    ///
+    /// - Si `existing_dst` existe, actualiza `first_cluster` y `size` en la entrada SFN
+    ///   de destino en una sola escritura de sector de 512 B (sin ventana de archivo ausente
+    ///   ni truncado a 0 B), luego desvincula `src` sin liberar su cadena y por último libera
+    ///   la cadena previa de `existing_dst`.
+    /// - Si `existing_dst` es `None`, crea primero la nueva entrada en `dst_dir_cluster`
+    ///   apuntando a la cadena de `src` y luego desvincula `src`.
+    pub fn rename_entry<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        src: &DirEntry,
+        dst_dir_cluster: u32,
+        dst_name: &str,
+        existing_dst: Option<&DirEntry>,
+    ) -> Result<(), FsError> {
+        if let Some(old_dst) = existing_dst {
+            if src.entry_lba == old_dst.entry_lba && src.entry_offset == old_dst.entry_offset {
+                return Ok(());
+            }
+            let mut sec = [0u8; 512];
+            dev.read_block(old_dst.entry_lba, &mut sec)?;
+            let off = old_dst.entry_offset as usize;
+            let hi = ((src.first_cluster >> 16) as u16).to_le_bytes();
+            let lo = ((src.first_cluster & 0xFFFF) as u16).to_le_bytes();
+            let sz = src.size.to_le_bytes();
+            sec[off + 20..off + 22].copy_from_slice(&hi);
+            sec[off + 26..off + 28].copy_from_slice(&lo);
+            sec[off + 28..off + 32].copy_from_slice(&sz);
+            dev.write_block(old_dst.entry_lba, &sec)?;
+
+            self.unlink_dir_entry(dev, src)?;
+            if old_dst.first_cluster >= 2 && old_dst.first_cluster != src.first_cluster {
+                self.free_chain(dev, old_dst.first_cluster)?;
+            }
+            self.sync_fsinfo(dev);
+            return Ok(());
+        }
+
+        let attr = if src.attr == 0 { 0x20 } else { src.attr & !0x10 };
+        let _ = self.insert_file_entry(
+            dev,
+            dst_dir_cluster,
+            dst_name,
+            attr,
+            src.first_cluster,
+            src.size,
+        )?;
+        self.unlink_dir_entry(dev, src)?;
+        self.sync_fsinfo(dev);
         Ok(())
     }
 
@@ -943,6 +1004,17 @@ impl Fat32Volume {
         self.sync_fsinfo(dev);
 
         Ok(())
+    }
+
+    /// Crea un subdirectorio con nombre 8.3 válido (ej. `"cfg"`) dentro de `parent_cluster`.
+    pub fn create_dir_named<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        parent_cluster: u32,
+        name: &str,
+    ) -> Result<u32, FsError> {
+        let sfn = try_clean_sfn(name).ok_or(FsError::InvalidName)?;
+        self.create_dir(dev, parent_cluster, &sfn)
     }
 
     /// Crea un subdirectorio 8.3 (ej. `/AUD`) dentro de `parent_cluster` sin reformatear el volumen.
@@ -1290,6 +1362,7 @@ pub struct Fat32FileWriter {
     in_cluster_off: u32,
     part_lba: u32,
     part_off: u16,
+    is_append: bool,
 }
 
 impl Fat32FileWriter {
@@ -1302,7 +1375,48 @@ impl Fat32FileWriter {
             in_cluster_off: 0,
             part_lba: 0,
             part_off: 0,
+            is_append: false,
         }
+    }
+
+    /// Abre un archivo existente en modo append (O(1) al cerrar, sin reescribir el contenido previo).
+    pub fn open_append<D: BlockDevice>(
+        vol: &Fat32Volume,
+        dev: &mut D,
+        dir_cluster: u32,
+        entry: &DirEntry,
+    ) -> Result<Self, FsError> {
+        let cluster_bytes = vol.spc * 512;
+        let mut last = entry.first_cluster;
+        if last >= 2 {
+            let mut cur = last;
+            let mut guard = 0u32;
+            while cur >= 2 && cur < FAT_EOC_MIN && guard < 1_000_000 {
+                last = cur;
+                let nxt = vol.read_fat(dev, cur)?;
+                if nxt >= FAT_EOC_MIN || nxt < 2 {
+                    break;
+                }
+                cur = nxt;
+                guard += 1;
+            }
+        }
+        let in_cluster_off = if entry.size == 0 || entry.first_cluster < 2 {
+            0
+        } else {
+            let rem = entry.size % cluster_bytes;
+            if rem == 0 { cluster_bytes } else { rem }
+        };
+        Ok(Self {
+            dir_cluster,
+            first_cluster: entry.first_cluster,
+            last_cluster: last,
+            written: entry.size,
+            in_cluster_off,
+            part_lba: entry.entry_lba,
+            part_off: entry.entry_offset,
+            is_append: true,
+        })
     }
 
     #[inline]
@@ -1328,19 +1442,30 @@ impl Fat32FileWriter {
         while offset < data.len() {
             if self.first_cluster == 0 {
                 let first = vol.alloc_cluster(dev, false)?;
-                let (lba, off) = vol.insert_file_entry(
-                    dev,
-                    self.dir_cluster,
-                    "~PIZZADL.PRT",
-                    ATTR_HIDDEN_ARCHIVE,
-                    first,
-                    0,
-                )?;
-                self.first_cluster = first;
-                self.last_cluster = first;
-                self.in_cluster_off = 0;
-                self.part_lba = lba;
-                self.part_off = off;
+                if self.is_append && self.part_lba != 0 {
+                    dev.read_block(self.part_lba, &mut sec)?;
+                    let off = self.part_off as usize;
+                    sec[off + 20..off + 22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
+                    sec[off + 26..off + 28].copy_from_slice(&((first & 0xFFFF) as u16).to_le_bytes());
+                    dev.write_block(self.part_lba, &sec)?;
+                    self.first_cluster = first;
+                    self.last_cluster = first;
+                    self.in_cluster_off = 0;
+                } else {
+                    let (lba, off) = vol.insert_file_entry(
+                        dev,
+                        self.dir_cluster,
+                        "~PIZZADL.PRT",
+                        ATTR_HIDDEN_ARCHIVE,
+                        first,
+                        0,
+                    )?;
+                    self.first_cluster = first;
+                    self.last_cluster = first;
+                    self.in_cluster_off = 0;
+                    self.part_lba = lba;
+                    self.part_off = off;
+                }
             } else if self.in_cluster_off >= cluster_bytes {
                 let next = vol.alloc_cluster(dev, false)?;
                 vol.write_fat(dev, self.last_cluster, next)?;
@@ -1408,6 +1533,12 @@ impl Fat32FileWriter {
             sec[self.part_off as usize] = 0xE5;
             dev.write_block(self.part_lba, &sec)?;
         }
+        vol.sync_fsinfo(dev);
+        Ok(())
+    }
+
+    /// Finaliza una escritura en modo append sincronizando FSInfo (la entrada ya fue actualizada in-place).
+    pub fn finish_append<D: BlockDevice>(self, vol: &mut Fat32Volume, dev: &mut D) -> Result<(), FsError> {
         vol.sync_fsinfo(dev);
         Ok(())
     }

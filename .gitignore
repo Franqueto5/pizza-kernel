@@ -1,5 +1,5 @@
 ﻿# Artefactos de compilación de Rust
-/target/
+target/
 **/*.rs.bk
 *.pdb
 

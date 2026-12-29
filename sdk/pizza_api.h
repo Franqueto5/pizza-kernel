@@ -34,6 +34,7 @@ extern "C" {
 #define PIZZA_ERR_NOT_READY    -7
 #define PIZZA_ERR_UNSUPPORTED  -8
 #define PIZZA_ERR_TOO_MANY     -9
+#define PIZZA_ERR_TIMEOUT     -10
 
 /* IDs de sub-interfaces consultables con api->query_interface(id, min_version) */
 #define PIZZA_IFACE_DISPLAY     0x0001u
@@ -78,6 +79,7 @@ extern "C" {
 /* Modos y seek de VFS */
 #define PIZZA_FS_READ           0u
 #define PIZZA_FS_WRITE_TRUNC    1u
+#define PIZZA_FS_APPEND         2u
 #define PIZZA_SEEK_START        0u
 #define PIZZA_SEEK_CURRENT      1u
 #define PIZZA_SEEK_END          2u
@@ -189,6 +191,11 @@ typedef struct {
     int32_t (*clear)(uint8_t r, uint8_t g, uint8_t b);
     int32_t (*fill_rect)(int32_t x, int32_t y, int32_t w, int32_t h, uint8_t r, uint8_t g, uint8_t b);
     int32_t (*draw_text)(int32_t x, int32_t y, const uint8_t *text, size_t len, int32_t scale, uint8_t r, uint8_t g, uint8_t b);
+    /* Extensión append-only v2 (Fase 25): dirty-rect 2D, texto con fondo, medición y blit RGB565 */
+    int32_t (*present_rect)(int32_t x, int32_t y, int32_t w, int32_t h);
+    int32_t (*draw_text_bg)(int32_t x, int32_t y, const uint8_t *text, size_t len, int32_t scale, uint16_t fg_rgb565, uint16_t bg_rgb565);
+    int32_t (*measure_text)(const uint8_t *text, size_t len, int32_t scale, int32_t *out_w, int32_t *out_h);
+    int32_t (*blit_rgb565)(int32_t dst_x, int32_t dst_y, int32_t w, int32_t h, const uint16_t *src, uint32_t src_stride_px);
 } PizzaDisplayApi;
 
 typedef struct {
@@ -211,12 +218,18 @@ typedef struct {
     int32_t (*stat)(const uint8_t *path, size_t path_len, PizzaFileStat *out_stat);
     int32_t (*remove)(const uint8_t *path, size_t path_len);
     int32_t (*close)(int32_t fd);
+    /* Extensión append-only v2 (Fase 23): renombrado atómico en FAT32 */
+    int32_t (*rename)(const uint8_t *src, size_t src_len, const uint8_t *dst, size_t dst_len);
+    /* Extensión append-only v3 (Fase 29): creación idempotente de subdirectorios 8.3 */
+    int32_t (*mkdir)(const uint8_t *path, size_t path_len);
 } PizzaFsApi;
 
 typedef struct {
     uint32_t version;
     uint32_t struct_size;
     int32_t (*snapshot)(PizzaTelemetrySnapshot *out_snap);
+    /* Extensión append-only v2 (Fase 31): fija fecha/hora en el RTC PCF8563 */
+    int32_t (*rtc_set)(uint16_t year, uint8_t month, uint8_t day, uint8_t hour, uint8_t min, uint8_t sec);
 } PizzaTelemetryApi;
 
 typedef struct {
@@ -265,6 +278,7 @@ typedef struct {
 #define PIZZA_TCP_ESTABLISHED 2
 #define PIZZA_TCP_CLOSE_WAIT  3
 #define PIZZA_TCP_CLOSING     4
+#define PIZZA_TCP_LISTEN      5
 
 typedef struct {
     uint32_t version;
@@ -283,6 +297,9 @@ typedef struct {
     int32_t (*udp_send_to)(int32_t sock, const uint8_t *ip, uint16_t port, const uint8_t *data, size_t data_len);
     int32_t (*udp_recv_from)(int32_t sock, uint8_t *out, size_t out_len, uint8_t *out_ip, uint16_t *out_port);
     int32_t (*udp_close)(int32_t sock);
+    /* Extensión append-only IFACE_NET v3 (servidor TCP no bloqueante) */
+    int32_t (*tcp_listen)(uint16_t local_port);
+    int32_t (*tcp_accept)(int32_t listener, uint8_t *out_ip, uint16_t *out_port);
 } PizzaNetApi;
 
 typedef int32_t (*PizzaEntryFn)(const PizzaApi *api, int32_t argc, const char *const *argv);
@@ -304,15 +321,15 @@ PIZZA_STATIC_ASSERT(sizeof(PizzaDirEntry)          == 88, "ABI v1: PizzaDirEntry
 PIZZA_STATIC_ASSERT(sizeof(PizzaTelemetrySnapshot) == 52, "ABI v1: PizzaTelemetrySnapshot != 52 B");
 
 PIZZA_STATIC_ASSERT(sizeof(PizzaApi)               == 60, "ABI v1: PizzaApi != 60 B");
-PIZZA_STATIC_ASSERT(sizeof(PizzaDisplayApi)        == 40, "ABI v1: PizzaDisplayApi != 40 B");
+PIZZA_STATIC_ASSERT(sizeof(PizzaDisplayApi)        == 56, "ABI v1/display-v2: PizzaDisplayApi != 56 B");
 PIZZA_STATIC_ASSERT(sizeof(PizzaInputApi)          == 20, "ABI v1: PizzaInputApi != 20 B");
-PIZZA_STATIC_ASSERT(sizeof(PizzaFsApi)             == 44, "ABI v1: PizzaFsApi != 44 B");
-PIZZA_STATIC_ASSERT(sizeof(PizzaTelemetryApi)      == 12, "ABI v1: PizzaTelemetryApi != 12 B");
+PIZZA_STATIC_ASSERT(sizeof(PizzaFsApi)             == 52, "ABI v1: PizzaFsApi v3 != 52 B");
+PIZZA_STATIC_ASSERT(sizeof(PizzaTelemetryApi)      == 16, "ABI v1: PizzaTelemetryApi != 16 B");
 PIZZA_STATIC_ASSERT(sizeof(PizzaAudioApi)          == 28, "ABI v1: PizzaAudioApi != 28 B");
 PIZZA_STATIC_ASSERT(sizeof(PizzaSmpApi)            == 20, "ABI v1: PizzaSmpApi != 20 B");
 PIZZA_STATIC_ASSERT(sizeof(PizzaDeviceApi)         == 40, "ABI v1: PizzaDeviceApi != 40 B");
 PIZZA_STATIC_ASSERT(sizeof(PizzaNetInfo)           == 20, "ABI v1: PizzaNetInfo != 20 B");
-PIZZA_STATIC_ASSERT(sizeof(PizzaNetApi)            == 60, "ABI v1/net-v2: PizzaNetApi != 60 B");
+PIZZA_STATIC_ASSERT(sizeof(PizzaNetApi)            == 68, "ABI v1/net-v3: PizzaNetApi != 68 B");
 #undef PIZZA_STATIC_ASSERT
 #endif
 

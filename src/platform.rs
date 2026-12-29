@@ -1,3 +1,4 @@
+pub mod app_guard;
 pub mod boot;
 pub mod cache;
 pub mod console;

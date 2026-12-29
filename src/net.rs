@@ -1,17 +1,20 @@
 mod dns;
+mod sntp;
 mod sockets;
 mod tcp_http;
 
 pub use sockets::{
     TCP_STATE_CLOSED, TCP_STATE_CLOSE_WAIT, TCP_STATE_CLOSING, TCP_STATE_CONNECTING,
-    TCP_STATE_ESTABLISHED,
+    TCP_STATE_ESTABLISHED, TCP_STATE_LISTEN, tcp_tx_pending,
 };
+pub use sntp::parse_tz_offset_min;
 pub use tcp_http::{WgetFsAction, parse_wget_args};
 
-use crate::kernel::FsStr;
+use crate::kernel::{DateTime, FsStr};
 use crate::platform::console;
 
 use dns::{DNS_PORT, DnsPendingWget, DnsSession};
+use sntp::{DEFAULT_NTP_HOST, FALLBACK_IPS, SNTP_PACKET_LEN, SNTP_PORT, SntpSession};
 use tcp_http::{
     NET_DL_OFFSET, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TCP_WINDOW, TcpState, WgetSession,
 };
@@ -161,6 +164,15 @@ pub struct NetStack {
     wget: Option<WgetSession>,
     fs_action: Option<WgetFsAction>,
     ephemeral_seq: u16,
+    sntp: Option<SntpSession>,
+    ntp_server: FsStr<48>,
+    ntp_tz_min: i16,
+    ntp_auto: bool,
+    ntp_synced: bool,
+    ntp_last_unix: i64,
+    ntp_last_sync_ms: u64,
+    ntp_stratum: u8,
+    pending_rtc_set: Option<DateTime>,
 }
 
 impl NetStack {
@@ -180,6 +192,15 @@ impl NetStack {
             wget: None,
             fs_action: None,
             ephemeral_seq: 1,
+            sntp: None,
+            ntp_server: FsStr { buf: [0; 48], len: 0 },
+            ntp_tz_min: 0,
+            ntp_auto: true,
+            ntp_synced: false,
+            ntp_last_unix: 0,
+            ntp_last_sync_ms: 0,
+            ntp_stratum: 0,
+            pending_rtc_set: None,
         }
     }
 
@@ -197,11 +218,15 @@ impl NetStack {
     }
 
     pub fn has_active_transfer(&self) -> bool {
-        self.wget.is_some() || self.dns.is_some() || sockets::has_active()
+        self.wget.is_some() || self.dns.is_some() || self.sntp.is_some() || sockets::has_active()
     }
 
     pub fn take_wget_fs_action(&mut self) -> Option<WgetFsAction> {
         self.fs_action.take()
+    }
+
+    pub fn take_pending_rtc_set(&mut self) -> Option<DateTime> {
+        self.pending_rtc_set.take()
     }
 
     pub fn on_link_up(&mut self, now_ms: u64, tx: &mut TxQueue) {
@@ -219,6 +244,8 @@ impl NetStack {
         self.dns = None;
         self.wget = None;
         self.fs_action = None;
+        self.sntp = None;
+        self.pending_rtc_set = None;
         sockets::abort_all();
     }
 
@@ -321,6 +348,9 @@ impl NetStack {
                 }
                 if self.wget.is_some() {
                     self.step_wget(now_ms, tx);
+                }
+                if self.sntp.is_some() {
+                    self.step_sntp(now_ms, tx);
                 }
                 if sockets::has_active() {
                     self.poll_sockets(now_ms, tx);
@@ -587,6 +617,8 @@ impl NetStack {
             self.handle_dhcp(src_ip, &udp[8..udp_len], now_ms, tx);
         } else if src_port == DNS_PORT && self.dns.map(|d| d.src_port == dst_port).unwrap_or(false) {
             self.handle_dns(dst_port, &udp[8..udp_len], now_ms, tx);
+        } else if src_port == SNTP_PORT && self.sntp.map(|s| s.src_port == dst_port).unwrap_or(false) {
+            self.handle_sntp(src_ip, dst_port, &udp[8..udp_len], now_ms);
         } else {
             sockets::on_udp_rx(src_ip, src_port, dst_port, &udp[8..udp_len]);
         }
@@ -771,6 +803,9 @@ impl NetStack {
                 if gw != [0; 4] {
                     self.send_arp(tx, 1, MAC_BROADCAST, [0; 6], gw);
                 }
+                if self.ntp_auto && !self.ntp_synced {
+                    self.start_sntp(None, true, now_ms, tx);
+                }
             }
             DhcpState::Requesting { xid: cur_xid, .. } if xid == cur_xid && msg_type == 6 => {
                 console::warn!("net", "DHCP NAK recibido, reiniciando Discover...");
@@ -948,13 +983,14 @@ impl NetStack {
             );
             return;
         }
-        self.start_dns_internal(host, None, now_ms, tx);
+        self.start_dns_internal(host, None, false, now_ms, tx);
     }
 
     fn start_dns_internal(
         &mut self,
         host: FsStr<48>,
         then_wget: Option<DnsPendingWget>,
+        then_sntp: bool,
         now_ms: u64,
         tx: &mut TxQueue,
     ) {
@@ -971,6 +1007,7 @@ impl NetStack {
             sent: false,
             arp_sent: false,
             then_wget,
+            then_sntp,
         });
         self.step_dns(now_ms, tx);
     }
@@ -987,6 +1024,9 @@ impl NetStack {
                 if d.arp_sent && now_ms.saturating_sub(d.start_ms) >= 3000 {
                     console::warn!("net", "DNS: sin respuesta ARP del gateway");
                     crate::kernel::runtime::net::finish_dns(None);
+                    if d.then_sntp {
+                        self.fallback_sntp_after_dns(now_ms, tx);
+                    }
                     return;
                 }
                 self.send_arp(tx, 1, MAC_BROADCAST, [0; 6], hop);
@@ -1001,6 +1041,9 @@ impl NetStack {
             if d.retries >= 4 {
                 console::warn!("net", "DNS timeout resolviendo '{}'", d.host.as_str());
                 crate::kernel::runtime::net::finish_dns(None);
+                if d.then_sntp {
+                    self.fallback_sntp_after_dns(now_ms, tx);
+                }
                 return;
             }
             let mut qbuf = [0u8; 128];
@@ -1062,17 +1105,310 @@ impl NetStack {
                 if let Some(pw) = d.then_wget {
                     self.begin_wget_tcp(d.host, pw.port, pw.url_path, pw.dst_path, ip, now_ms, tx);
                 }
+                if d.then_sntp {
+                    self.begin_sntp_udp(ip, now_ms, tx);
+                }
             }
             Err(0xFF) => {} // Ignorar paquete ajeno/malformado
             Err(rcode) => {
                 self.dns = None;
                 crate::kernel::runtime::net::finish_dns(None);
                 console::warn!("net", "DNS fallo para '{}' (rcode={})", d.host.as_str(), rcode);
+                if d.then_sntp {
+                    self.fallback_sntp_after_dns(now_ms, tx);
+                }
             }
         }
     }
 
+    // --- SNTPv4 (RFC 4330, UDP:123 -> RTC PCF8563, Fase 31) ---
+
+    fn configured_ntp_host(&self) -> FsStr<48> {
+        if self.ntp_server.is_empty() {
+            FsStr::from_str(DEFAULT_NTP_HOST)
+        } else {
+            self.ntp_server
+        }
+    }
+
+    pub fn set_ntp_tz(&mut self, tz_min: i16, now_ms: u64) {
+        self.ntp_tz_min = tz_min;
+        let mut tz_buf = [0u8; 12];
+        let tz_str = sntp::format_tz(self.ntp_tz_min, &mut tz_buf);
+        console::info!("ntp", "Zona horaria configurada: {}", tz_str);
+        if self.ntp_synced {
+            let elapsed_sec = (now_ms.saturating_sub(self.ntp_last_sync_ms) / 1000) as i64;
+            if let Some(dt) = sntp::unix_to_datetime(self.ntp_last_unix + elapsed_sec, self.ntp_tz_min) {
+                self.pending_rtc_set = Some(dt);
+            }
+        }
+    }
+
+    pub fn set_ntp_server(&mut self, host: FsStr<48>) {
+        self.ntp_server = host;
+        console::info!("ntp", "Servidor NTP configurado: {}", self.configured_ntp_host().as_str());
+    }
+
+    pub fn set_ntp_auto(&mut self, enabled: bool) {
+        self.ntp_auto = enabled;
+        console::info!(
+            "ntp",
+            "Sincronizacion automatica al conectar Wi-Fi: {}",
+            if enabled { "ON" } else { "OFF" }
+        );
+    }
+
+    pub fn log_ntp_status(&self) {
+        let host = self.configured_ntp_host();
+        let mut tz_buf = [0u8; 12];
+        let tz_str = sntp::format_tz(self.ntp_tz_min, &mut tz_buf);
+        let state = if self.sntp.is_some() {
+            "SINCRONIZANDO"
+        } else if self.ntp_synced {
+            "OK"
+        } else {
+            "PENDIENTE"
+        };
+        console::info!(
+            "ntp",
+            "Estado={} | server={} | tz={} | auto={} | stratum={}",
+            state,
+            host.as_str(),
+            tz_str,
+            if self.ntp_auto { "ON" } else { "OFF" },
+            self.ntp_stratum,
+        );
+    }
+
+    pub fn start_sntp(
+        &mut self,
+        host_override: Option<FsStr<48>>,
+        auto: bool,
+        now_ms: u64,
+        tx: &mut TxQueue,
+    ) {
+        if !self.is_bound() {
+            if !auto {
+                console::warn!("ntp", "Sin IP asignada (espera DHCP o ejecuta 'net dhcp')");
+            }
+            return;
+        }
+        let host = match host_override {
+            Some(h) if !h.is_empty() => h,
+            _ => self.configured_ntp_host(),
+        };
+        self.ephemeral_seq = self.ephemeral_seq.wrapping_add(1).max(1);
+        let src_port = 54000 + (self.ephemeral_seq & 0x0FFF);
+
+        if let Some(ip) = parse_ipv4(host.as_str()) {
+            self.sntp = Some(SntpSession {
+                target_ip: Some(ip),
+                src_port,
+                tx_ts: [0; 8],
+                retries: 0,
+                last_tx_ms: now_ms,
+                start_ms: now_ms,
+                sent: false,
+                arp_sent: false,
+                fallback_idx: 0,
+            });
+            console::info!(
+                "ntp",
+                "Sincronizando hora con {}.{}.{}.{}:123...",
+                ip[0], ip[1], ip[2], ip[3]
+            );
+            self.step_sntp(now_ms, tx);
+        } else if self.dns.is_none() {
+            self.sntp = Some(SntpSession {
+                target_ip: None,
+                src_port,
+                tx_ts: [0; 8],
+                retries: 0,
+                last_tx_ms: now_ms,
+                start_ms: now_ms,
+                sent: false,
+                arp_sent: false,
+                fallback_idx: 0,
+            });
+            console::info!("ntp", "Resolviendo '{}' para SNTP...", host.as_str());
+            self.start_dns_internal(host, None, true, now_ms, tx);
+        } else {
+            // DNS ocupado: usar servidor de respaldo directo
+            let ip = FALLBACK_IPS[0];
+            self.sntp = Some(SntpSession {
+                target_ip: Some(ip),
+                src_port,
+                tx_ts: [0; 8],
+                retries: 0,
+                last_tx_ms: now_ms,
+                start_ms: now_ms,
+                sent: false,
+                arp_sent: false,
+                fallback_idx: 1,
+            });
+            self.step_sntp(now_ms, tx);
+        }
+    }
+
+    fn begin_sntp_udp(&mut self, ip: [u8; 4], now_ms: u64, tx: &mut TxQueue) {
+        if let Some(mut s) = self.sntp.take() {
+            s.target_ip = Some(ip);
+            s.retries = 0;
+            s.sent = false;
+            s.arp_sent = false;
+            s.last_tx_ms = now_ms;
+            s.start_ms = now_ms;
+            self.sntp = Some(s);
+            self.step_sntp(now_ms, tx);
+        }
+    }
+
+    fn fallback_sntp_after_dns(&mut self, now_ms: u64, tx: &mut TxQueue) {
+        if let Some(mut s) = self.sntp.take() {
+            let ip = FALLBACK_IPS[0];
+            s.target_ip = Some(ip);
+            s.fallback_idx = 1;
+            s.retries = 0;
+            s.sent = false;
+            s.arp_sent = false;
+            s.last_tx_ms = now_ms;
+            s.start_ms = now_ms;
+            console::info!(
+                "ntp",
+                "DNS no disponible; probando NTP respaldo {}.{}.{}.{}...",
+                ip[0], ip[1], ip[2], ip[3]
+            );
+            self.sntp = Some(s);
+            self.step_sntp(now_ms, tx);
+        }
+    }
+
+    fn step_sntp(&mut self, now_ms: u64, tx: &mut TxQueue) {
+        let Some(mut s) = self.sntp.take() else {
+            return;
+        };
+        let Some(dst_ip) = s.target_ip else {
+            // Esperando resolución DNS
+            if now_ms.saturating_sub(s.start_ms) >= 8000 {
+                self.sntp = Some(s);
+                self.fallback_sntp_after_dns(now_ms, tx);
+            } else {
+                self.sntp = Some(s);
+            }
+            return;
+        };
+
+        let hop = self.next_hop(dst_ip);
+        let Some(dst_mac) = self.arp_lookup(hop) else {
+            if !s.arp_sent || now_ms.saturating_sub(s.last_tx_ms) >= 1000 {
+                if s.arp_sent && now_ms.saturating_sub(s.start_ms) >= 3500 {
+                    console::warn!("ntp", "SNTP: sin respuesta ARP del gateway");
+                    return;
+                }
+                self.send_arp(tx, 1, MAC_BROADCAST, [0; 6], hop);
+                s.arp_sent = true;
+                s.last_tx_ms = now_ms;
+            }
+            self.sntp = Some(s);
+            return;
+        };
+
+        if !s.sent || now_ms.saturating_sub(s.last_tx_ms) >= 1500 {
+            if s.retries >= 3 {
+                let fb_idx = usize::from(s.fallback_idx);
+                if fb_idx < FALLBACK_IPS.len() {
+                    let next_ip = FALLBACK_IPS[fb_idx];
+                    s.target_ip = Some(next_ip);
+                    s.fallback_idx += 1;
+                    s.retries = 0;
+                    s.sent = false;
+                    s.last_tx_ms = now_ms;
+                    console::info!(
+                        "ntp",
+                        "Reintentando con servidor NTP respaldo {}.{}.{}.{}...",
+                        next_ip[0], next_ip[1], next_ip[2], next_ip[3]
+                    );
+                    self.sntp = Some(s);
+                    self.step_sntp(now_ms, tx);
+                    return;
+                }
+                console::warn!("ntp", "SNTP timeout sin respuesta (usa 'ntp sync' para reintentar)");
+                return;
+            }
+
+            let mut pkt = [0u8; SNTP_PACKET_LEN];
+            self.ephemeral_seq = self.ephemeral_seq.wrapping_add(1).max(1);
+            s.tx_ts = sntp::encode_request(now_ms, self.ephemeral_seq, &mut pkt);
+            self.send_udp_packet(tx, dst_mac, dst_ip, s.src_port, SNTP_PORT, &pkt);
+            s.sent = true;
+            s.retries += 1;
+            s.last_tx_ms = now_ms;
+        }
+        self.sntp = Some(s);
+    }
+
+    fn handle_sntp(&mut self, src_ip: [u8; 4], dst_port: u16, pkt: &[u8], now_ms: u64) {
+        let Some(s) = self.sntp else {
+            return;
+        };
+        if dst_port != s.src_port {
+            return;
+        }
+        match sntp::decode_response(pkt, s.tx_ts) {
+            Ok((unix_sec, stratum)) => {
+                self.sntp = None;
+                self.ntp_synced = true;
+                self.ntp_last_unix = unix_sec;
+                self.ntp_last_sync_ms = now_ms;
+                self.ntp_stratum = stratum;
+                if let Some(dt) = sntp::unix_to_datetime(unix_sec, self.ntp_tz_min) {
+                    let mut tz_buf = [0u8; 12];
+                    let tz_str = sntp::format_tz(self.ntp_tz_min, &mut tz_buf);
+                    let rtt = now_ms.saturating_sub(s.last_tx_ms);
+                    console::info!(
+                        "ntp",
+                        "SNTP OK ({}.{}.{}.{}, stratum={}, {} ms): {:04}-{:02}-{:02} {:02}:{:02}:{:02} {}",
+                        src_ip[0], src_ip[1], src_ip[2], src_ip[3],
+                        stratum, rtt,
+                        dt.year, dt.month, dt.day, dt.hour, dt.min, dt.sec,
+                        tz_str,
+                    );
+                    self.pending_rtc_set = Some(dt);
+                } else {
+                    console::warn!("ntp", "SNTP: fecha fuera de rango PCF8563 (2000..=2099)");
+                }
+            }
+            Err(_) => {} // Ignorar paquete ajeno/malformado
+        }
+    }
+
     // --- TCPv4 + HTTP (`wget`) ---
+
+    pub fn abort_wget(&mut self, tx: &mut TxQueue) {
+        if let Some(d) = self.dns.as_mut() {
+            if d.then_wget.take().is_some() {
+                crate::kernel::runtime::net::finish_http(false, 0);
+            }
+        }
+        if let Some(w) = self.wget.take() {
+            let hop = self.next_hop(w.remote_ip);
+            if let Some(dst_mac) = self.arp_lookup(hop) {
+                self.send_tcp(
+                    tx,
+                    dst_mac,
+                    w.remote_ip,
+                    w.local_port,
+                    w.port,
+                    w.snd_nxt,
+                    w.rcv_nxt,
+                    TCP_RST | TCP_ACK,
+                    0,
+                    &[],
+                );
+            }
+            crate::kernel::runtime::net::finish_http(false, 0);
+        }
+    }
 
     pub fn start_wget(
         &mut self,
@@ -1102,6 +1438,7 @@ impl NetStack {
                     url_path,
                     dst_path,
                 }),
+                false,
                 now_ms,
                 tx,
             );

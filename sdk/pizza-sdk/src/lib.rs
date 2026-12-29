@@ -5,7 +5,9 @@
 
 #![no_std]
 
+pub mod fb;
 pub mod ffi;
+pub mod ui;
 
 use core::ffi::c_void;
 use core::fmt::{self, Write as _};
@@ -295,6 +297,10 @@ pub struct Display {
 }
 
 impl Display {
+    pub fn version(&self) -> u32 {
+        self.raw.version
+    }
+
     pub fn acquire(&self) -> Result<AppSurface> {
         let mut surf = AppSurface::empty();
         check((self.raw.acquire)(&mut surf))?;
@@ -346,6 +352,83 @@ impl Display {
     pub fn draw_text(&self, x: i32, y: i32, text: &str, scale: i32, r: u8, g: u8, b: u8) -> Result<()> {
         check((self.raw.draw_text)(x, y, text.as_ptr(), text.len(), scale, r, g, b))
     }
+
+    /// Presenta un rectángulo 2D en coordenadas lógicas (`IFACE_DISPLAY` v2).
+    pub fn present_rect(&self, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
+        if self.raw.version < 2 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        check((self.raw.present_rect)(x, y, w, h))
+    }
+
+    /// Dibuja texto con fondo sólido RGB565 en una sola pasada (`IFACE_DISPLAY` v2).
+    pub fn draw_text_bg(
+        &self,
+        x: i32,
+        y: i32,
+        text: &str,
+        scale: i32,
+        fg_rgb565: u16,
+        bg_rgb565: u16,
+    ) -> Result<()> {
+        if self.raw.version < 2 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        check((self.raw.draw_text_bg)(
+            x,
+            y,
+            text.as_ptr(),
+            text.len(),
+            scale,
+            fg_rgb565,
+            bg_rgb565,
+        ))
+    }
+
+    /// Mide ancho y alto exactos en píxeles de `text` al `scale` dado (`IFACE_DISPLAY` v2).
+    pub fn measure_text(&self, text: &str, scale: i32) -> Result<(i32, i32)> {
+        if self.raw.version < 2 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        let mut w: i32 = 0;
+        let mut h: i32 = 0;
+        let rc = (self.raw.measure_text)(text.as_ptr(), text.len(), scale, &mut w, &mut h);
+        if rc < 0 {
+            Err(PizzaError(rc))
+        } else {
+            Ok((w, h))
+        }
+    }
+
+    /// Copia un bloque/sprite RGB565 al shadow framebuffer respetando rotación y clipping (`IFACE_DISPLAY` v2).
+    pub fn blit_rgb565(
+        &self,
+        dst_x: i32,
+        dst_y: i32,
+        w: i32,
+        h: i32,
+        src: &[u16],
+        src_stride_px: u32,
+    ) -> Result<()> {
+        if self.raw.version < 2 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        if w <= 0 || h <= 0 {
+            return Ok(());
+        }
+        let stride = if src_stride_px == 0 {
+            w as usize
+        } else {
+            src_stride_px as usize
+        };
+        let Some(needed) = stride.checked_mul(h as usize) else {
+            return Err(PizzaError(ffi::PIZZA_ERR_INVALID));
+        };
+        if stride < w as usize || src.len() < needed {
+            return Err(PizzaError(ffi::PIZZA_ERR_INVALID));
+        }
+        check((self.raw.blit_rgb565)(dst_x, dst_y, w, h, src.as_ptr(), src_stride_px))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -378,6 +461,10 @@ pub struct Fs {
 }
 
 impl Fs {
+    pub fn version(&self) -> u32 {
+        self.raw.version
+    }
+
     pub fn open_read(&self, path: &str) -> Result<File> {
         let fd = check_val((self.raw.open)(path.as_ptr(), path.len(), ffi::FS_MODE_READ))?;
         Ok(File { raw: self.raw, fd })
@@ -388,6 +475,15 @@ impl Fs {
             path.as_ptr(),
             path.len(),
             ffi::FS_MODE_WRITE_TRUNCATE,
+        ))?;
+        Ok(File { raw: self.raw, fd })
+    }
+
+    pub fn open_append(&self, path: &str) -> Result<File> {
+        let fd = check_val((self.raw.open)(
+            path.as_ptr(),
+            path.len(),
+            ffi::FS_MODE_APPEND,
         ))?;
         Ok(File { raw: self.raw, fd })
     }
@@ -405,6 +501,27 @@ impl Fs {
 
     pub fn remove(&self, path: &str) -> Result<()> {
         check((self.raw.remove)(path.as_ptr(), path.len()))
+    }
+
+    /// Renombra o mueve un archivo regular de forma segura ante cortes de luz (`IFACE_FS` v2).
+    pub fn rename(&self, src: &str, dst: &str) -> Result<()> {
+        if self.raw.version < 2 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        check((self.raw.rename)(
+            src.as_ptr(),
+            src.len(),
+            dst.as_ptr(),
+            dst.len(),
+        ))
+    }
+
+    /// Crea un subdirectorio 8.3 (idempotente si ya existe como carpeta, `IFACE_FS` v3).
+    pub fn mkdir(&self, path: &str) -> Result<()> {
+        if self.raw.version < 3 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        check((self.raw.mkdir)(path.as_ptr(), path.len()))
     }
 }
 
@@ -469,10 +586,22 @@ pub struct Telemetry {
 }
 
 impl Telemetry {
+    pub fn version(&self) -> u32 {
+        self.raw.version
+    }
+
     pub fn snapshot(&self) -> Result<TelemetrySnapshot> {
         let mut snap = TelemetrySnapshot::empty();
         check((self.raw.snapshot)(&mut snap))?;
         Ok(snap)
+    }
+
+    /// Fija la fecha y hora en el RTC PCF8563 (requiere `IFACE_TELEMETRY` v2 / Fase 31).
+    pub fn rtc_set(&self, year: u16, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> Result<()> {
+        if self.raw.version < 2 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        check((self.raw.rtc_set)(year, month, day, hour, min, sec))
     }
 }
 
@@ -615,6 +744,11 @@ impl Device {
     pub fn open_usb_serial(&self) -> Result<UsbSerial> {
         Ok(UsbSerial(self.open("usb_serial")?))
     }
+
+    /// Abre `"uart1"` / RS-485 (EXPERIMENTAL: desconectado por defecto, devuelve `ERR_NOT_READY` hasta conectar en `main.rs`).
+    pub fn open_uart1(&self) -> Result<Uart1> {
+        Ok(Uart1(self.open("uart1")?))
+    }
 }
 
 impl I2cDev {
@@ -707,12 +841,54 @@ impl UsbSerial {
     }
 }
 
+/// Wrapper RAII para `"uart1"` / RS-485 (EXPERIMENTAL — requiere conectar `drivers::uart1::attach` en `src/main.rs`).
+pub struct Uart1(DevHandle);
+
+impl Uart1 {
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+        self.0.read(out)
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Result<usize> {
+        self.0.write(data)
+    }
+
+    pub fn config(&mut self, baud: u32, data_bits: u8, parity: u8, stop_bits: u8) -> Result<()> {
+        let b = baud.to_le_bytes();
+        let mut arg = [b[0], b[1], b[2], b[3], data_bits, parity, stop_bits];
+        self.0.ioctl(ffi::IOCTL_UART_CONFIG, &mut arg)?;
+        Ok(())
+    }
+
+    pub fn set_de_re(&mut self, pin: Option<u8>) -> Result<()> {
+        let mut arg = [pin.unwrap_or(0xFF)];
+        self.0.ioctl(ffi::IOCTL_UART_SET_DE_RE, &mut arg)?;
+        Ok(())
+    }
+
+    pub fn available(&mut self) -> Result<u32> {
+        let mut arg = [0u8; 4];
+        self.0.ioctl(ffi::IOCTL_UART_AVAILABLE, &mut arg)?;
+        Ok(u32::from_le_bytes(arg))
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        let mut empty = [];
+        self.0.ioctl(ffi::IOCTL_UART_FLUSH, &mut empty)?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Net {
     raw: &'static ffi::PizzaNetApi,
 }
 
 impl Net {
+    pub fn version(&self) -> u32 {
+        self.raw.version
+    }
+
     pub fn status(&self) -> Result<NetInfo> {
         let mut info = NetInfo::empty();
         check((self.raw.status)(&mut info))?;
@@ -771,6 +947,18 @@ impl Net {
             sock,
         })
     }
+
+    /// Abre un servidor TCP en `local_port` (`IFACE_NET` v3).
+    pub fn tcp_listen(&self, local_port: u16) -> Result<TcpListener> {
+        if self.raw.version < 3 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        let sock = check_val((self.raw.tcp_listen)(local_port))?;
+        Ok(TcpListener {
+            raw: self.raw,
+            sock,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -780,6 +968,39 @@ pub enum TcpState {
     Established,
     CloseWait,
     Closing,
+    Listen,
+}
+
+pub struct TcpListener {
+    raw: &'static ffi::PizzaNetApi,
+    sock: i32,
+}
+
+impl TcpListener {
+    /// Acepta una conexión entrante sin bloquear (`Ok(None)` si aún no hay clientes).
+    pub fn accept(&self) -> Result<Option<(TcpStream, [u8; 4], u16)>> {
+        let mut ip = [0u8; 4];
+        let mut port = 0u16;
+        let rc = (self.raw.tcp_accept)(self.sock, ip.as_mut_ptr(), &mut port);
+        if rc == ffi::PIZZA_ERR_NOT_READY {
+            return Ok(None);
+        }
+        let client_sock = check_val(rc)?;
+        Ok(Some((
+            TcpStream {
+                raw: self.raw,
+                sock: client_sock,
+            },
+            ip,
+            port,
+        )))
+    }
+}
+
+impl Drop for TcpListener {
+    fn drop(&mut self) {
+        let _ = (self.raw.tcp_close)(self.sock);
+    }
 }
 
 pub struct TcpStream {
@@ -806,6 +1027,7 @@ impl TcpStream {
             ffi::TCP_STATE_ESTABLISHED => TcpState::Established,
             ffi::TCP_STATE_CLOSE_WAIT => TcpState::CloseWait,
             ffi::TCP_STATE_CLOSING => TcpState::Closing,
+            ffi::TCP_STATE_LISTEN => TcpState::Listen,
             _ => TcpState::Closed,
         })
     }

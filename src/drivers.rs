@@ -13,3 +13,4 @@ pub mod sd;
 pub mod sdhost;
 pub mod sensors;
 pub mod touch;
+pub mod uart1;

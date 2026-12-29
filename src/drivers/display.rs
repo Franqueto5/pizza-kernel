@@ -378,11 +378,15 @@ pub struct Display {
     fb_cache_mask: u8,
     term_last_kbd: [Option<KbdState>; 2],
     app_fb_synced: u8,
-    app_prev_dirty: Option<(usize, usize)>,
+    app_prev_rect: Option<(u16, u16, u16, u16)>,
 }
 
 impl Display {
     pub fn new(dsi: MIPI_DSI<'static>, vdma: VDMA_CH0<'static>) -> Self {
+        crate::kernel::runtime::display::register_ppa_ops(
+            hw_ppa::try_fill_rect_rgb565,
+            hw_ppa::try_blit_rect_rgb565,
+        );
         Self {
             state: DisplayState::Idle { dsi, vdma },
             orientation: Orientation::Portrait0,
@@ -395,7 +399,7 @@ impl Display {
             fb_cache_mask: 0,
             term_last_kbd: [None, None],
             app_fb_synced: 0,
-            app_prev_dirty: None,
+            app_prev_rect: None,
         }
     }
 
@@ -714,17 +718,43 @@ impl Display {
     }
 
     fn app_present(&mut self, dirty_offset: u32, dirty_len: u32) {
+        let has_shadow =
+            unsafe { psram::slice_at(psram::map::APP_SHADOW_FB_OFFSET, FB_BYTES) }.is_some();
+        if !has_shadow {
+            if let DisplayState::Active(dpi) = &mut self.state {
+                let range = if dirty_len == 0 {
+                    None
+                } else {
+                    Some((dirty_offset as usize, dirty_len as usize))
+                };
+                commit_dirty(dpi, range);
+            }
+            self.publish_surface();
+            return;
+        }
+
+        let row_bytes = WIDTH * 2;
+        let (y0, y1) = if dirty_len == 0 || (dirty_offset as usize) >= FB_BYTES {
+            (0u16, HEIGHT as u16)
+        } else {
+            let off = dirty_offset as usize;
+            let end = off.saturating_add(dirty_len as usize).min(FB_BYTES);
+            let ry0 = (off / row_bytes).min(HEIGHT) as u16;
+            let ry1 = ((end + row_bytes - 1) / row_bytes).min(HEIGHT) as u16;
+            (ry0, ry1)
+        };
+        self.app_present_phys_rect(0, y0, WIDTH as u16, y1.saturating_sub(y0));
+    }
+
+    /// Sincroniza un rectángulo físico `(x, y, w, h)` desde `APP_SHADOW_FB` al backbuffer
+    /// hardware activo (`FB0`/`FB1`), manteniendo la unión 2D con el rectángulo del frame previo.
+    fn app_present_phys_rect(&mut self, x: u16, y: u16, w: u16, h: u16) {
         let DisplayState::Active(dpi) = &mut self.state else {
             return;
         };
         let Some(shadow) = (unsafe { psram::slice_at(psram::map::APP_SHADOW_FB_OFFSET, FB_BYTES) })
         else {
-            let range = if dirty_len == 0 {
-                None
-            } else {
-                Some((dirty_offset as usize, dirty_len as usize))
-            };
-            commit_dirty(dpi, range);
+            commit_dirty(dpi, None);
             self.publish_surface();
             return;
         };
@@ -733,44 +763,100 @@ impl Display {
         let fb_len = fb.len().min(FB_BYTES);
         let fb_bit = Self::fb_slot_bit(fb.as_ptr() as usize);
 
-        let cur = if dirty_len == 0 || (dirty_offset as usize) >= fb_len {
-            (0usize, fb_len)
+        let cur = if w == 0 || h == 0 {
+            (0u16, 0u16, WIDTH as u16, HEIGHT as u16)
         } else {
-            let off = dirty_offset as usize;
-            let len = (dirty_len as usize).min(fb_len - off);
-            (off, len)
+            let x0 = x.min(WIDTH as u16);
+            let y0 = y.min(HEIGHT as u16);
+            let x1 = x.saturating_add(w).min(WIDTH as u16);
+            let y1 = y.saturating_add(h).min(HEIGHT as u16);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            (x0, y0, x1, y1)
         };
 
-        // Si este buffer hardware (FB0 o FB1) aún no se sincronizó desde EnterApp,
-        // copiar el shadow completo; luego sincronizar la unión (prev_dirty U cur_dirty)
-        // para que los redibujos parciales jamás parpadeen entre FB0 y FB1.
-        let (copy_off, copy_len) = if (self.app_fb_synced & fb_bit) == 0 {
+        let (ux0, uy0, ux1, uy1) = if (self.app_fb_synced & fb_bit) == 0 {
             self.app_fb_synced |= fb_bit;
-            (0usize, fb_len)
-        } else if let Some((po, pl)) = self.app_prev_dirty {
-            let start = po.min(cur.0);
-            let end = po
-                .saturating_add(pl)
-                .max(cur.0.saturating_add(cur.1))
-                .min(fb_len);
-            (start, end.saturating_sub(start))
+            (0u16, 0u16, WIDTH as u16, HEIGHT as u16)
+        } else if let Some((px0, py0, px1, py1)) = self.app_prev_rect {
+            (
+                px0.min(cur.0),
+                py0.min(cur.1),
+                px1.max(cur.2).min(WIDTH as u16),
+                py1.max(cur.3).min(HEIGHT as u16),
+            )
         } else {
-            (0usize, fb_len)
+            (0u16, 0u16, WIDTH as u16, HEIGHT as u16)
         };
 
-        if copy_len > 0 {
-            fb[copy_off..copy_off + copy_len]
-                .copy_from_slice(&shadow[copy_off..copy_off + copy_len]);
+        // Ruta rápida por hardware PPA / 2D-DMA para bloques >= 4 KiB (cero copia CPU en PSRAM)
+        if ux1 > ux0 && uy1 > uy0 {
+            let uw = (ux1 - ux0) as usize;
+            let uh = (uy1 - uy0) as usize;
+            if uw.saturating_mul(uh).saturating_mul(2) >= hw_ppa::PPA_MIN_BYTES
+                && hw_ppa::srm_copy_rect_rgb565(
+                    shadow,
+                    WIDTH,
+                    HEIGHT,
+                    ux0 as usize,
+                    uy0 as usize,
+                    uw,
+                    uh,
+                    fb,
+                    WIDTH,
+                    HEIGHT,
+                    ux0 as usize,
+                    uy0 as usize,
+                    Orientation::Portrait0,
+                    true,
+                    false,
+                    true,
+                )
+                .is_ok()
+            {
+                self.app_prev_rect = Some(cur);
+                commit_dma(dpi);
+                return;
+            }
         }
-        self.app_prev_dirty = Some(cur);
-        commit_dirty(dpi, Some((copy_off, copy_len)));
+
+        let row_bytes = WIDTH * 2;
+        if ux0 == 0 && ux1 as usize == WIDTH {
+            let copy_off = (uy0 as usize) * row_bytes;
+            let copy_end = ((uy1 as usize) * row_bytes).min(fb_len);
+            if copy_end > copy_off {
+                fb[copy_off..copy_end].copy_from_slice(&shadow[copy_off..copy_end]);
+                self.app_prev_rect = Some(cur);
+                commit_dirty(dpi, Some((copy_off, copy_end - copy_off)));
+                return;
+            }
+        } else if ux1 > ux0 && uy1 > uy0 {
+            let col_off = (ux0 as usize) * 2;
+            let col_bytes = ((ux1 - ux0) as usize) * 2;
+            for py in (uy0 as usize)..(uy1 as usize) {
+                let off = py * row_bytes + col_off;
+                let end = off + col_bytes;
+                if end <= fb_len {
+                    fb[off..end].copy_from_slice(&shadow[off..end]);
+                }
+            }
+            let dirty_off = (uy0 as usize) * row_bytes;
+            let dirty_end = ((uy1 as usize) * row_bytes).min(fb_len);
+            self.app_prev_rect = Some(cur);
+            commit_dirty(dpi, Some((dirty_off, dirty_end.saturating_sub(dirty_off))));
+            return;
+        }
+
+        self.app_prev_rect = Some(cur);
+        commit_dirty(dpi, Some((0, 0)));
     }
 
     fn set_orientation(&mut self, orientation: Orientation) {
         self.video_bg_clean = 0;
         self.invalidate_fb_cache();
         self.app_fb_synced = 0;
-        self.app_prev_dirty = None;
+        self.app_prev_rect = None;
         self.orientation = orientation;
         self.publish_surface();
     }
@@ -1218,7 +1304,7 @@ impl Slice for Display {
                     DisplayCommand::AppSyncSurface => {
                         self.invalidate_fb_cache();
                         self.app_fb_synced = 0;
-                        self.app_prev_dirty = None;
+                        self.app_prev_rect = None;
                         if let Some(shadow) =
                             unsafe { psram::slice_at(psram::map::APP_SHADOW_FB_OFFSET, FB_BYTES) }
                         {
@@ -1237,6 +1323,9 @@ impl Slice for Display {
                         dirty_offset,
                         dirty_len,
                     } => self.app_present(dirty_offset, dirty_len),
+                    DisplayCommand::AppPresentRect { x, y, w, h } => {
+                        self.app_present_phys_rect(x, y, w, h)
+                    }
                 }
             }
             &Event::ExpanderEvent(ev) => match ev {

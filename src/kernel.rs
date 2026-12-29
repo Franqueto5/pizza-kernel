@@ -52,6 +52,19 @@ impl Kernel {
         self.bus.emit(event);
     }
 
+    /// Entrega un evento de forma inmediata a las slices interesadas sin pasar por `BUS_RING`
+    /// (garantiza que llamadas síncronas ABI y eventos de limpieza jamás se pierdan por cola llena).
+    pub fn dispatch_immediate(&mut self, event: Event) {
+        self.dispatch_pending();
+        let ev_mask = event.mask();
+        for (mask, slice) in &mut self.slices {
+            if mask.intersects(ev_mask) {
+                slice.on_event(&event, &mut self.bus);
+            }
+        }
+        self.dispatch_pending();
+    }
+
     /// Vacía la cola entregando cada evento solo a las slices suscritas por `EventMask`.
     pub fn dispatch_pending(&mut self) {
         while let Some(event) = self.bus.pop() {
@@ -81,8 +94,8 @@ impl Kernel {
 
         if usb_rx::take_rescue_pending() {
             timer::clear_usb_rescue_timer();
-            if runtime::display::is_app_active() {
-                self.bus.emit(Event::PowerButtonPressed);
+            if runtime::exec::is_active() {
+                timer::request_app_abort(timer::ABORT_USB);
             }
         }
 

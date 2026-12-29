@@ -218,8 +218,6 @@ pub enum FsCommand {
     StreamBegin { path: FsStr<96> },
     StreamChunk { offset: u32, len: u32, is_final: bool },
     StreamAbort,
-    /// Despacho síncrono de una operación `FdTable` en `kernel::runtime::fs_sync`.
-    FdSync,
 }
 
 #[derive(Clone, Copy)]
@@ -270,6 +268,13 @@ pub enum NetCommand {
     StreamAck { ok: bool },
     /// Despacho síncrono de una operación de socket TCP/UDP en `kernel::runtime::net_sock`.
     SocketSync,
+    /// Aborta de forma limpia cualquier descarga HTTP `wget` en curso (limpieza al salir de `/bin`).
+    AbortWget,
+    NtpSync(FsStr<48>),
+    NtpStatus,
+    NtpSetTz(i16),
+    NtpSetServer(FsStr<48>),
+    NtpSetAuto(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -396,6 +401,13 @@ pub enum DisplayCommand {
     AppPresent {
         dirty_offset: u32,
         dirty_len: u32,
+    },
+    /// Presenta un rectángulo 2D en coordenadas físicas del panel (Fase 25, `IFACE_DISPLAY` v2).
+    AppPresentRect {
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
     },
 }
 
@@ -561,6 +573,10 @@ pub enum Event {
     Core1Done(Core1Result),
     Sd(SdCommand),
     Fs(Box<FsCommand>),
+    /// Despacho síncrono de `FdTable` sin asignación en heap (`kernel::runtime::fs_sync`).
+    FsSync,
+    /// Aborta una escritura en streaming (`StreamAbort`) sin asignación en heap.
+    FsStreamAbort,
     Arbiter(ArbiterCommand),
     C6(C6Command),
     Wifi(WifiCommand),
@@ -666,7 +682,7 @@ impl Event {
             Event::Smp(_) => EventMask::SMP,
             Event::Core1Done(_) => EventMask::CORE1_DONE,
             Event::Sd(_) => EventMask::SD,
-            Event::Fs(_) => EventMask::FS,
+            Event::Fs(_) | Event::FsSync | Event::FsStreamAbort => EventMask::FS,
             Event::Arbiter(_) => EventMask::ARBITER,
             Event::C6(_) => EventMask::C6,
             Event::Wifi(_) => EventMask::WIFI,

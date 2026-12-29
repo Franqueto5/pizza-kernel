@@ -11,7 +11,7 @@ use crate::drivers::sdhost::{
     self, CMD_CHECK_CRC, CMD_RESP_EXPECT, CMD_SEND_INIT, CMD_WAIT_PRVDATA, SdHostError,
 };
 use crate::kernel::{
-    C6Command, Event, EventBus, EventMask, FsCommand, FsStr, NetCommand, Slice, WifiCommand,
+    C6Command, Event, EventBus, EventMask, FsCommand, FsStr, NetCommand, RtcCommand, Slice, WifiCommand,
     WifiConnectRequest,
 };
 use crate::net::{NetStack, TxQueue, WgetFsAction};
@@ -735,6 +735,9 @@ impl EspC6 {
                     bus.emit(Event::Fs(Box::new(FsCommand::StreamAbort)));
                 }
             }
+        }
+        if let Some(dt) = self.net.take_pending_rtc_set() {
+            bus.emit(Event::Rtc(RtcCommand::Set(dt)));
         }
     }
 
@@ -1643,6 +1646,25 @@ impl Slice for EspC6 {
                         crate::kernel::runtime::net_sock::set_result(rc);
                     }
                 }
+                NetCommand::AbortWget => {
+                    self.pending_wget = None;
+                    let mut tx = TxQueue::new();
+                    self.net.abort_wget(&mut tx);
+                    self.flush_tx(&tx);
+                }
+                &NetCommand::NtpSync(host) => {
+                    let mut tx = TxQueue::new();
+                    let ov = if host.is_empty() { None } else { Some(host) };
+                    self.net.start_sntp(ov, false, system::uptime_ms(), &mut tx);
+                    self.flush_tx(&tx);
+                }
+                NetCommand::NtpStatus => self.net.log_ntp_status(),
+                &NetCommand::NtpSetTz(tz_min) => {
+                    self.net.set_ntp_tz(tz_min, system::uptime_ms());
+                    self.emit_wget_fs_action(bus);
+                }
+                &NetCommand::NtpSetServer(host) => self.net.set_ntp_server(host),
+                &NetCommand::NtpSetAuto(enabled) => self.net.set_ntp_auto(enabled),
             },
             _ => {}
         }

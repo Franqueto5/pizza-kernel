@@ -13,7 +13,8 @@ use crate::abi::{
     PIZZA_ABI_VERSION, PIZZA_ERR_BUSY, PIZZA_ERR_INVALID, PIZZA_ERR_IO, PIZZA_ERR_NO_MEM,
     PIZZA_ERR_NO_PERM, PIZZA_ERR_NOT_FOUND, PIZZA_ERR_NOT_READY, PIZZA_ERR_TOO_MANY,
     PIZZA_ERR_UNSUPPORTED, PIZZA_OK, PIZZA_TCP_CLOSED, PIZZA_TCP_CLOSE_WAIT, PIZZA_TCP_CLOSING,
-    PIZZA_TCP_CONNECTING, PIZZA_TCP_ESTABLISHED, PizzaApi, PizzaAudioApi, PizzaDeviceApi,
+    PIZZA_TCP_CONNECTING, PIZZA_TCP_ESTABLISHED, PIZZA_TCP_LISTEN, PizzaApi, PizzaAudioApi,
+    PizzaDeviceApi,
     PizzaDirEntry, PizzaDisplayApi, PizzaFileStat, PizzaFsApi, PizzaInputApi, PizzaNetApi,
     PizzaSmpApi, PizzaTelemetryApi,
 };
@@ -50,6 +51,7 @@ const _: () = {
     assert!(PIZZA_TCP_ESTABLISHED == 2);
     assert!(PIZZA_TCP_CLOSE_WAIT == 3);
     assert!(PIZZA_TCP_CLOSING == 4);
+    assert!(PIZZA_TCP_LISTEN == 5);
 
     assert!(MAX_GPIOS == 55);
     assert!(PIN_FREE == 0);
@@ -129,24 +131,31 @@ const _: () = {
     assert!(offset_of!(PizzaApi, backlight_set) == 56);
 
     // --- Sub-interfaces versionadas ---
-    assert!(size_of::<PizzaDisplayApi>() == 40);
+    assert!(size_of::<PizzaDisplayApi>() == 56);
     assert!(align_of::<PizzaDisplayApi>() == 4);
     assert!(offset_of!(PizzaDisplayApi, acquire) == 8);
     assert!(offset_of!(PizzaDisplayApi, draw_text) == 36);
+    assert!(offset_of!(PizzaDisplayApi, present_rect) == 40);
+    assert!(offset_of!(PizzaDisplayApi, draw_text_bg) == 44);
+    assert!(offset_of!(PizzaDisplayApi, measure_text) == 48);
+    assert!(offset_of!(PizzaDisplayApi, blit_rgb565) == 52);
 
     assert!(size_of::<PizzaInputApi>() == 20);
     assert!(align_of::<PizzaInputApi>() == 4);
     assert!(offset_of!(PizzaInputApi, poll) == 8);
     assert!(offset_of!(PizzaInputApi, pending) == 16);
 
-    assert!(size_of::<PizzaFsApi>() == 44);
+    assert!(size_of::<PizzaFsApi>() == 52);
     assert!(align_of::<PizzaFsApi>() == 4);
     assert!(offset_of!(PizzaFsApi, open) == 8);
     assert!(offset_of!(PizzaFsApi, close) == 40);
+    assert!(offset_of!(PizzaFsApi, rename) == 44);
+    assert!(offset_of!(PizzaFsApi, mkdir) == 48);
 
-    assert!(size_of::<PizzaTelemetryApi>() == 12);
+    assert!(size_of::<PizzaTelemetryApi>() == 16);
     assert!(align_of::<PizzaTelemetryApi>() == 4);
     assert!(offset_of!(PizzaTelemetryApi, snapshot) == 8);
+    assert!(offset_of!(PizzaTelemetryApi, rtc_set) == 12);
 
     assert!(size_of::<PizzaAudioApi>() == 28);
     assert!(align_of::<PizzaAudioApi>() == 4);
@@ -171,10 +180,12 @@ const _: () = {
     assert!(offset_of!(NetInfo, ip) == 4);
     assert!(offset_of!(NetInfo, dns) == 16);
 
-    assert!(size_of::<PizzaNetApi>() == 60);
+    assert!(size_of::<PizzaNetApi>() == 68);
     assert!(align_of::<PizzaNetApi>() == 4);
     assert!(offset_of!(PizzaNetApi, status) == 8);
     assert!(offset_of!(PizzaNetApi, http_get_to_file) == 20);
     assert!(offset_of!(PizzaNetApi, tcp_connect) == 24);
     assert!(offset_of!(PizzaNetApi, udp_close) == 56);
+    assert!(offset_of!(PizzaNetApi, tcp_listen) == 60);
+    assert!(offset_of!(PizzaNetApi, tcp_accept) == 64);
 };

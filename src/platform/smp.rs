@@ -8,7 +8,7 @@ use esp_hal::{
     system::{AppCoreGuard, CpuControl, Stack},
 };
 
-use crate::platform::{console, system};
+use crate::platform::{app_guard, console, system};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -35,7 +35,10 @@ pub struct Core1Result {
     pub elapsed_us: u32,
 }
 
-const CORE1_STACK_BYTES: usize = 16 * 1024;
+/// Stack de kernel de HP Core 1 (`8 KiB`): los trabajos `/bin` ahora corren sobre su propio
+/// `CORE1_APP_STACK` aislado de 8 KiB en U-mode, por lo que `CORE1_STACK` solo corre el bucle
+/// de kernel, trampolines e ISRs (< 1.5 KiB pico) y preserva 32+ KiB de stack principal en Core 0.
+const CORE1_STACK_BYTES: usize = 8 * 1024;
 static mut CORE1_STACK: Stack<CORE1_STACK_BYTES> = Stack::new();
 
 /// Capacidad de las colas lock-free SPSC (debe ser potencia de 2).
@@ -79,6 +82,8 @@ static CORE1_HART: AtomicU32 = AtomicU32::new(0);
 static CORE1_SP: AtomicUsize = AtomicUsize::new(0);
 static CORE1_JOBS: AtomicU32 = AtomicU32::new(0);
 static CORE1_BUSY: AtomicBool = AtomicBool::new(false);
+static CORE1_NEED_FENCE_I: AtomicBool = AtomicBool::new(false);
+static CORE1_CANCEL_APP_JOBS: AtomicBool = AtomicBool::new(false);
 
 // Cola SPSC Core 0 (productor) -> Core 1 (consumidor) en HP SRAM interna
 static mut TASK_RING: [TaskSlot; QUEUE_CAP] = [TaskSlot::empty(); QUEUE_CAP];
@@ -139,6 +144,11 @@ fn on_swi_to_core0() {
     CORE0_SWI_WAKES.fetch_add(1, Ordering::Relaxed);
 }
 
+#[inline]
+pub fn notify_core1() {
+    raise_core1();
+}
+
 #[handler]
 fn on_swi_to_core1() {
     if SW_TO_CORE1_READY.load(Ordering::Acquire) {
@@ -147,6 +157,7 @@ fn on_swi_to_core1() {
         }
     }
     CORE1_SWI_WAKES.fetch_add(1, Ordering::Relaxed);
+    app_guard::on_core1_swi_from_isr();
 }
 
 /// Lee el CSR RISC-V `mhartid` (0 = HP Core 0, 1 = HP Core 1).
@@ -216,10 +227,22 @@ fn core1_entry(mut sw_to_core1: SoftwareInterrupt<'static, 1>) -> ! {
         let slot = unsafe { (*(&raw const TASK_RING))[head & QUEUE_MASK] };
         TASK_HEAD.store(head.wrapping_add(1), Ordering::Release);
 
-        CORE1_BUSY.store(true, Ordering::Relaxed);
-        let value = (slot.func)(slot.args);
+        let value = if CORE1_CANCEL_APP_JOBS.load(Ordering::Acquire)
+            && matches!(slot.job, Core1Job::Custom)
+        {
+            0
+        } else {
+            if CORE1_NEED_FENCE_I.swap(false, Ordering::AcqRel) {
+                unsafe {
+                    core::arch::asm!("fence.i", options(nostack));
+                }
+            }
+            CORE1_BUSY.store(true, Ordering::Release);
+            let v = (slot.func)(slot.args);
+            CORE1_BUSY.store(false, Ordering::Release);
+            v
+        };
         let elapsed_us = (system::uptime_us() as u32).wrapping_sub(slot.enqueued_us);
-        CORE1_BUSY.store(false, Ordering::Relaxed);
 
         RESULTS[(slot.seq as usize) & QUEUE_MASK].store(value, Ordering::Relaxed);
         CORE1_JOBS.fetch_add(1, Ordering::Relaxed);
@@ -327,6 +350,45 @@ pub fn wait_seq(seq: u32, timeout_ms: u64) -> Option<u32> {
         core::hint::spin_loop();
     }
     Some(RESULTS[(seq as usize) & QUEUE_MASK].load(Ordering::Acquire))
+}
+
+/// Solicita que Core 1 ejecute `fence.i` antes del próximo trabajo (tras cargar un ELF en `APP_CODE`).
+pub fn request_icache_invalidate() {
+    CORE1_NEED_FENCE_I.store(true, Ordering::Release);
+}
+
+/// Drena trabajos `Core1Job::Custom` pendientes o en vuelo al finalizar una app `/bin`.
+/// Cancela los aún no iniciados, preempciona en U-mode cualquier bucle infinito vía `SW_TO_CORE1` (PMP-NX)
+/// y espera hasta `timeout_ms` a que Core 1 quede inactivo y seguro para desmontar `APP_CODE`/`APP_HEAP`.
+pub fn drain_app_jobs(timeout_ms: u64) -> bool {
+    if !CORE1_ONLINE.load(Ordering::Acquire) {
+        return true;
+    }
+    CORE1_CANCEL_APP_JOBS.store(true, Ordering::Release);
+    app_guard::request_core1_preempt();
+    raise_core1();
+    let t0 = system::uptime_ms();
+    let mut last_kick = t0;
+    let idle = loop {
+        let q = queued_count();
+        let busy = CORE1_BUSY.load(Ordering::Acquire);
+        if q == 0 && !busy {
+            break true;
+        }
+        let now = system::uptime_ms();
+        if now.saturating_sub(t0) >= timeout_ms {
+            break false;
+        }
+        // Re-disparar SWI cada 10 ms por si Core 1 estaba entrando a U-mode en la primera patada
+        if now.saturating_sub(last_kick) >= 10 {
+            raise_core1();
+            last_kick = now;
+        }
+        core::hint::spin_loop();
+    };
+    app_guard::clear_core1_preempt();
+    CORE1_CANCEL_APP_JOBS.store(false, Ordering::Release);
+    idle
 }
 
 /// Cantidad de tareas actualmente en cola (pendientes de tomar por Core 1).

@@ -102,7 +102,14 @@ impl Slice for ScreenManager {
 
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
-            Event::PowerButtonPressed => self.on_power_button(bus),
+            Event::PowerButtonPressed => {
+                if crate::kernel::runtime::exec::is_active()
+                    || crate::kernel::runtime::display::is_app_active()
+                {
+                    return;
+                }
+                self.on_power_button(bus);
+            }
             &Event::TouchFrame(frame) if self.state == ScreenState::Awake => {
                 if crate::kernel::runtime::display::is_app_active() {
                     self.gesture_latched = false;

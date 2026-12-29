@@ -5,7 +5,7 @@ use crate::kernel::{
     ImuCommand, LedAction, LedColor, NetCommand, Orientation, PowerCommand, PsramCommand, RtcCommand, SdCommand, SmpCommand,
     TerminalCommand, TouchCommand, VideoCommand, VideoPlayRequest, WgetRequest, WifiCommand, WifiConnectRequest,
 };
-use crate::platform::{boot, console, system, timer};
+use crate::platform::{app_guard, boot, console, system, timer};
 
 pub(super) fn execute(line: &str, bus: &mut EventBus) {
     let mut parts = line.split_whitespace();
@@ -17,8 +17,11 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "help" => {
             console::info!(
                 "shell",
-                "Comandos: help | info | mem | uptime | led <color|on|off|toggle|status> | i2c scan [0|1] | exp status | bl <on|off> | reboot | psram | rtc | imu | power | touch | disp | dash | term | smp | sd | wifi | net | ping | dns | wget | audio | aud | sleep | initrc"
+                "Comandos: help | info | mem | uptime | pmp | led <color|on|off|toggle|status> | i2c scan [0|1] | exp status | bl <on|off> | reboot | psram | rtc | ntp | imu | power | touch | disp | dash | term | smp | sd | wifi | net | ping | dns | wget | audio | aud | sleep | initrc"
             );
+        }
+        "pmp" => {
+            app_guard::log_hw_security_probe();
         }
         "info" => {
             console::info!(
@@ -353,6 +356,36 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
                 bus.emit(Event::Net(NetCommand::Dns(FsStr::from_str(host))));
             }
             _ => console::warn!("shell", "Uso: dns <host> (ej: dns example.com)"),
+        },
+        "ntp" => match parts.next() {
+            None | Some("status") => bus.emit(Event::Net(NetCommand::NtpStatus)),
+            Some("sync") => {
+                let host = parts.next().unwrap_or("");
+                if host.len() > 48 {
+                    console::warn!("shell", "ntp: nombre de servidor demasiado largo (max 48)");
+                } else {
+                    bus.emit(Event::Net(NetCommand::NtpSync(FsStr::from_str(host))));
+                }
+            }
+            Some("tz") => match parts.next().and_then(crate::net::parse_tz_offset_min) {
+                Some(min) => bus.emit(Event::Net(NetCommand::NtpSetTz(min))),
+                None => console::warn!("shell", "Uso: ntp tz <-12..+14 | H:MM> (ej: ntp tz -3)"),
+            },
+            Some("server") => match parts.next() {
+                Some(host) if !host.is_empty() && host.len() <= 48 => {
+                    bus.emit(Event::Net(NetCommand::NtpSetServer(FsStr::from_str(host))));
+                }
+                _ => console::warn!("shell", "Uso: ntp server <host|ip> (ej: ntp server pool.ntp.org)"),
+            },
+            Some("auto") => match parts.next() {
+                Some("on") => bus.emit(Event::Net(NetCommand::NtpSetAuto(true))),
+                Some("off") => bus.emit(Event::Net(NetCommand::NtpSetAuto(false))),
+                _ => console::warn!("shell", "Uso: ntp auto <on|off>"),
+            },
+            _ => console::warn!(
+                "shell",
+                "Uso: ntp [status | sync [host|ip] | tz <-3|+2|UTC-3:30> | server <host|ip> | auto <on|off>]"
+            ),
         },
         "wget" => match (parts.next(), parts.next()) {
             (Some(url), Some(dst)) => match crate::net::parse_wget_args(url, dst) {

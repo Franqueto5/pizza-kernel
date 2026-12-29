@@ -42,7 +42,7 @@ impl Slice for Shell {
                 );
             }
             &Event::SerialByte(byte) => {
-                if crate::kernel::runtime::display::is_app_active() {
+                if runtime::exec::is_active() || runtime::display::is_app_active() {
                     return;
                 }
                 if byte == b'\n' && self.last_was_cr {
@@ -75,12 +75,18 @@ impl Slice for Shell {
                 }
             }
             &Event::RunCommand(cmd) => {
+                if runtime::exec::is_active() {
+                    return;
+                }
                 let line = cmd.as_str();
                 console::info!("shell", "> {}", line);
                 commands::execute(line, bus);
             }
             Event::FastTick => {
-                if !runtime::display::is_app_active() && runtime::init_rc::is_active() {
+                if !runtime::exec::is_active()
+                    && !runtime::display::is_app_active()
+                    && runtime::init_rc::is_active()
+                {
                     let now = system::uptime_ms();
                     let mut buf = [0u8; runtime::init_rc::MAX_CMD_LEN];
                     if let Some(len) = runtime::init_rc::next_line(now, &mut buf) {

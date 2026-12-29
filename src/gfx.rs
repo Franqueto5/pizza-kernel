@@ -47,6 +47,18 @@ impl Color {
             | ((self.b as u16) >> 3);
         px.to_le_bytes()
     }
+
+    #[inline]
+    pub const fn from_rgb565(px: u16) -> Self {
+        let r5 = ((px >> 11) & 0x1F) as u8;
+        let g6 = ((px >> 5) & 0x3F) as u8;
+        let b5 = (px & 0x1F) as u8;
+        Self {
+            r: (r5 << 3) | (r5 >> 2),
+            g: (g6 << 2) | (g6 >> 4),
+            b: (b5 << 3) | (b5 >> 2),
+        }
+    }
 }
 
 pub use crate::kernel::Orientation;
@@ -324,6 +336,75 @@ impl<'a> Canvas<'a> {
 
     pub fn orientation(&self) -> Orientation {
         self.orientation
+    }
+
+    /// Copia un sprite/bloque RGB565 (`w × h`, con `src_stride_px >= w`) en coordenadas lógicas
+    /// `(dst_x, dst_y)`, respetando clipping y la rotación activa del lienzo.
+    pub fn blit_rgb565(
+        &mut self,
+        dst_x: i32,
+        dst_y: i32,
+        w: i32,
+        h: i32,
+        src: &[u16],
+        src_stride_px: usize,
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let stride = if src_stride_px == 0 {
+            w as usize
+        } else {
+            src_stride_px
+        };
+        if stride < w as usize {
+            return;
+        }
+        let lw = self.width() as i32;
+        let lh = self.height() as i32;
+        let x0 = dst_x.max(0);
+        let y0 = dst_y.max(0);
+        let x1 = (dst_x + w).min(lw);
+        let y1 = (dst_y + h).min(lh);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let sx0 = (x0 - dst_x) as usize;
+        let sy0 = (y0 - dst_y) as usize;
+        let copy_w = (x1 - x0) as usize;
+        let copy_h = (y1 - y0) as usize;
+        let needed = (sy0 + copy_h - 1)
+            .saturating_mul(stride)
+            .saturating_add(sx0 + copy_w);
+        if src.len() < needed {
+            return;
+        }
+
+        if matches!(self.orientation, Orientation::Portrait0) {
+            let py0 = y0 as usize;
+            let py1 = y1 as usize;
+            self.mark_dirty_rows(py0, py1);
+            let px0 = x0 as usize;
+            for row in 0..copy_h {
+                let src_row = &src[(sy0 + row) * stride + sx0..(sy0 + row) * stride + sx0 + copy_w];
+                let dst_off = ((py0 + row) * self.phys_w + px0) * 2;
+                let dst_slice = &mut self.fb[dst_off..dst_off + copy_w * 2];
+                for (i, &px) in src_row.iter().enumerate() {
+                    let b = px.to_le_bytes();
+                    dst_slice[i * 2] = b[0];
+                    dst_slice[i * 2 + 1] = b[1];
+                }
+            }
+            return;
+        }
+
+        for row in 0..copy_h {
+            let src_row = &src[(sy0 + row) * stride + sx0..(sy0 + row) * stride + sx0 + copy_w];
+            let ly = y0 + row as i32;
+            for (col, &px) in src_row.iter().enumerate() {
+                self.put_pixel(x0 + col as i32, ly, Color::from_rgb565(px));
+            }
+        }
     }
 
     /// Dibuja una imagen BGR888 escalada con aspect-fit y centrada (letterbox negro si sobra),

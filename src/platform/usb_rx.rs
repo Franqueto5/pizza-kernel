@@ -49,7 +49,7 @@ impl RxRing {
 static USB_SERIAL: Mutex<RefCell<Option<UsbSerialJtag<'static, Blocking>>>> =
     Mutex::new(RefCell::new(None));
 
-const RESCUE_CTRL_C_COUNT: u8 = 5;
+const RESCUE_CTRL_C_COUNT: u8 = 3;
 
 static RX_RING: Mutex<RefCell<RxRing>> = Mutex::new(RefCell::new(RxRing::new()));
 static RX_PENDING: AtomicBool = AtomicBool::new(false);

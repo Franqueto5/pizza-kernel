@@ -150,7 +150,10 @@ fn silence_audio_dma() {
 fn panic(info: &PanicInfo) -> ! {
     silence_audio_dma();
     esp_println::println!("\n[PANIC] {}", info);
-    loop {
-        system::wait_for_interrupt();
+    esp_println::println!("[PANIC] Reiniciando automaticamente en 1.5 s...");
+    let t0 = system::uptime_ms();
+    while system::uptime_ms().wrapping_sub(t0) < 1500 {
+        core::hint::spin_loop();
     }
+    system::reboot();
 }

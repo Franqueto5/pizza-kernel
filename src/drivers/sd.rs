@@ -518,6 +518,10 @@ impl SdCard {
                         Ok(fd) => fd as i32,
                         Err(e) => fs_err_to_abi(e),
                     },
+                    (Some(p), 2) => match fds.open(&mut vol, self, p, OpenMode::Append) {
+                        Ok(fd) => fd as i32,
+                        Err(e) => fs_err_to_abi(e),
+                    },
                     _ => -1,
                 }
             }
@@ -632,6 +636,41 @@ impl SdCard {
                 };
                 match path {
                     Some(p) => match fds.remove(&mut vol, self, p) {
+                        Ok(()) => 0,
+                        Err(e) => fs_err_to_abi(e),
+                    },
+                    None => -1,
+                }
+            }
+            FdOp::Rename {
+                src_ptr,
+                src_len,
+                dst_ptr,
+                dst_len,
+            } => {
+                let src = unsafe {
+                    let bytes = core::slice::from_raw_parts(src_ptr as *const u8, src_len);
+                    core::str::from_utf8(bytes).ok()
+                };
+                let dst = unsafe {
+                    let bytes = core::slice::from_raw_parts(dst_ptr as *const u8, dst_len);
+                    core::str::from_utf8(bytes).ok()
+                };
+                match (src, dst) {
+                    (Some(s), Some(d)) => match fds.rename(&mut vol, self, s, d) {
+                        Ok(()) => 0,
+                        Err(e) => fs_err_to_abi(e),
+                    },
+                    _ => -1,
+                }
+            }
+            FdOp::Mkdir { path_ptr, path_len } => {
+                let path = unsafe {
+                    let bytes = core::slice::from_raw_parts(path_ptr as *const u8, path_len);
+                    core::str::from_utf8(bytes).ok()
+                };
+                match path {
+                    Some(p) => match fds.mkdir(&mut vol, self, p) {
                         Ok(()) => 0,
                         Err(e) => fs_err_to_abi(e),
                     },
@@ -861,10 +900,43 @@ impl Slice for SdCard {
                 SdCommand::RunInitRc => self.load_init_rc(true),
                 SdCommand::SaveInitRc { append } => self.save_init_rc(append),
             },
+            Event::FsSync => {
+                self.handle_fd_sync();
+            }
+            Event::FsStreamAbort => {
+                let mut vol = self.vol.take();
+                let mut stream = self.stream_write.take();
+                crate::fs::vfs::handle_command(
+                    &mut vol,
+                    &mut stream,
+                    self,
+                    &FsCommand::StreamAbort,
+                    bus,
+                );
+                self.vol = vol;
+                self.stream_write = stream;
+            }
             Event::Fs(cmd) => {
-                if matches!(cmd.as_ref(), FsCommand::FdSync) {
-                    self.handle_fd_sync();
-                    return;
+                if matches!(
+                    cmd.as_ref(),
+                    FsCommand::Open {
+                        kind: crate::kernel::FsDirKind::Bin,
+                        ..
+                    }
+                ) && self.video.is_some()
+                {
+                    // Detener video inmediatamente ANTES de leer el ELF sobre MEDIA_RAW
+                    let vol = self.vol.take();
+                    let mut video = self.video.take();
+                    crate::fs::video_stream::handle_command(
+                        &vol,
+                        &mut video,
+                        self,
+                        &crate::kernel::VideoCommand::Stop,
+                        bus,
+                    );
+                    self.vol = vol;
+                    self.video = video;
                 }
                 let mut vol = self.vol.take();
                 let mut stream = self.stream_write.take();

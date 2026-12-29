@@ -151,8 +151,17 @@ fn dev_write(_data: &[u8]) -> i32 {
     PIZZA_ERR_UNSUPPORTED
 }
 
-/// Registra el dispositivo `"gpio"` en `PizzaDeviceApi`.
+/// Devuelve un pin GPIO liberado por una app `/bin` a estado seguro (entrada hi-Z sin pull).
+fn reset_pin_safe_input(pin: usize) {
+    if pin >= MAX_GPIOS {
+        return;
+    }
+    gpio_config(pin, false, 0);
+}
+
+/// Registra el dispositivo `"gpio"` y el hook de reset seguro de pines en `PizzaDeviceApi`.
 pub fn register_abi_device() {
+    abi::register_pin_reset_hook(reset_pin_safe_input);
     let _ = abi::register_device(
         "gpio",
         DeviceOps {

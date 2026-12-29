@@ -64,6 +64,7 @@ pub const INPUT_POWER_BTN: u32 = 5;
 // Modos y seek VFS
 pub const FS_MODE_READ: u32 = 0;
 pub const FS_MODE_WRITE_TRUNCATE: u32 = 1;
+pub const FS_MODE_APPEND: u32 = 2;
 pub const FS_SEEK_START: u32 = 0;
 pub const FS_SEEK_CURRENT: u32 = 1;
 pub const FS_SEEK_END: u32 = 2;
@@ -283,6 +284,32 @@ pub struct PizzaDisplayApi {
         g: u8,
         b: u8,
     ) -> i32,
+    // Extensión append-only v2 (Fase 25)
+    pub present_rect: extern "C" fn(x: i32, y: i32, w: i32, h: i32) -> i32,
+    pub draw_text_bg: extern "C" fn(
+        x: i32,
+        y: i32,
+        text_ptr: *const u8,
+        text_len: usize,
+        scale: i32,
+        fg_rgb565: u16,
+        bg_rgb565: u16,
+    ) -> i32,
+    pub measure_text: extern "C" fn(
+        text_ptr: *const u8,
+        text_len: usize,
+        scale: i32,
+        out_w: *mut i32,
+        out_h: *mut i32,
+    ) -> i32,
+    pub blit_rgb565: extern "C" fn(
+        dst_x: i32,
+        dst_y: i32,
+        w: i32,
+        h: i32,
+        src_ptr: *const u16,
+        src_stride_px: u32,
+    ) -> i32,
 }
 
 #[repr(C)]
@@ -307,6 +334,13 @@ pub struct PizzaFsApi {
     pub stat: extern "C" fn(path_ptr: *const u8, path_len: usize, out_stat: *mut PizzaFileStat) -> i32,
     pub remove: extern "C" fn(path_ptr: *const u8, path_len: usize) -> i32,
     pub close: extern "C" fn(fd: i32) -> i32,
+    pub rename: extern "C" fn(
+        src_ptr: *const u8,
+        src_len: usize,
+        dst_ptr: *const u8,
+        dst_len: usize,
+    ) -> i32,
+    pub mkdir: extern "C" fn(path_ptr: *const u8, path_len: usize) -> i32,
 }
 
 #[repr(C)]
@@ -314,6 +348,7 @@ pub struct PizzaTelemetryApi {
     pub version: u32,
     pub struct_size: u32,
     pub snapshot: extern "C" fn(out_snap: *mut TelemetrySnapshot) -> i32,
+    pub rtc_set: extern "C" fn(year: u16, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> i32,
 }
 
 #[repr(C)]
@@ -379,6 +414,7 @@ pub const TCP_STATE_CONNECTING: i32 = 1;
 pub const TCP_STATE_ESTABLISHED: i32 = 2;
 pub const TCP_STATE_CLOSE_WAIT: i32 = 3;
 pub const TCP_STATE_CLOSING: i32 = 4;
+pub const TCP_STATE_LISTEN: i32 = 5;
 
 #[repr(C)]
 pub struct PizzaNetApi {
@@ -420,6 +456,8 @@ pub struct PizzaNetApi {
         out_port: *mut u16,
     ) -> i32,
     pub udp_close: extern "C" fn(sock: i32) -> i32,
+    pub tcp_listen: extern "C" fn(local_port: u16) -> i32,
+    pub tcp_accept: extern "C" fn(listener: i32, out_ip: *mut u8, out_port: *mut u16) -> i32,
 }
 
 // Verificación en compilación de layout congelado RV32 (espejo de src/abi/contract.rs)
@@ -436,16 +474,34 @@ const _: () = {
     assert!(size_of::<PizzaApi>() == 60 && align_of::<PizzaApi>() == 4);
     assert!(offset_of!(PizzaApi, query_interface) == 16);
     assert!(offset_of!(PizzaApi, backlight_set) == 56);
-    assert!(size_of::<PizzaDisplayApi>() == 40);
+    assert!(size_of::<PizzaDisplayApi>() == 56);
+    assert!(offset_of!(PizzaDisplayApi, present_rect) == 40);
+    assert!(offset_of!(PizzaDisplayApi, blit_rgb565) == 52);
     assert!(size_of::<PizzaInputApi>() == 20);
-    assert!(size_of::<PizzaFsApi>() == 44);
-    assert!(size_of::<PizzaTelemetryApi>() == 12);
+    assert!(size_of::<PizzaFsApi>() == 52);
+    assert!(offset_of!(PizzaFsApi, rename) == 44);
+    assert!(offset_of!(PizzaFsApi, mkdir) == 48);
+    assert!(size_of::<PizzaTelemetryApi>() == 16);
+    assert!(offset_of!(PizzaTelemetryApi, rtc_set) == 12);
     assert!(size_of::<PizzaAudioApi>() == 28);
     assert!(size_of::<PizzaSmpApi>() == 20);
     assert!(size_of::<PizzaDeviceApi>() == 40);
     assert!(size_of::<NetInfo>() == 20 && align_of::<NetInfo>() == 1);
-    assert!(size_of::<PizzaNetApi>() == 60);
+    assert!(size_of::<PizzaNetApi>() == 68);
+    assert!(offset_of!(PizzaNetApi, tcp_listen) == 60);
+    assert!(offset_of!(PizzaNetApi, tcp_accept) == 64);
 };
 
 pub const IOCTL_USB_SERIAL_AVAILABLE: u32 = 0x01;
 pub const IOCTL_USB_SERIAL_FLUSH: u32 = 0x02;
+
+pub const IOCTL_UART_AVAILABLE: u32 = 0x01;
+pub const IOCTL_UART_FLUSH: u32 = 0x02;
+pub const IOCTL_UART_CONFIG: u32 = 0x03;
+pub const IOCTL_UART_SET_DE_RE: u32 = 0x04;
+pub const UART_PARITY_NONE: u8 = 0;
+pub const UART_PARITY_EVEN: u8 = 1;
+pub const UART_PARITY_ODD: u8 = 2;
+pub const UART_STOP_1: u8 = 1;
+pub const UART_STOP_2: u8 = 2;
+pub const UART_STOP_1P5: u8 = 3;

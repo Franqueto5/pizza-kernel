@@ -247,6 +247,13 @@ impl Audio {
         let frames_per_slot = (i2s0::SLOT_BYTES / 4) as u32;
 
         while frame < total_frames {
+            // Cooperar con el supervisor de `/bin`: evita falsos resets en beeps largos (hasta 5 s)
+            // y detiene inmediatamente el tono si se solicitó aborto (3x Ctrl+C / POWER / WDT).
+            crate::platform::timer::app_heartbeat();
+            if crate::platform::timer::app_abort_reason() != crate::platform::timer::ABORT_NONE {
+                i2s0::clear_ring_now();
+                return;
+            }
             let ok = i2s0::write_slot_blocking(&mut write_idx, |buf| {
                 for i in 0..frames_per_slot {
                     let s = if frame < total_frames {

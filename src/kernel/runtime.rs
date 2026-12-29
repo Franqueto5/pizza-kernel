@@ -294,9 +294,106 @@ pub mod display {
         }
     }
 
+    pub type PpaFillRectFn = fn(
+        dst: &mut [u8],
+        dst_w: usize,
+        dst_h: usize,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        rgb565: u16,
+    ) -> bool;
+
+    pub type PpaBlitRectFn = fn(
+        src: &[u16],
+        src_stride_px: usize,
+        src_x: usize,
+        src_y: usize,
+        w: usize,
+        h: usize,
+        dst: &mut [u8],
+        dst_w: usize,
+        dst_h: usize,
+        dst_x: usize,
+        dst_y: usize,
+        orientation: Orientation,
+    ) -> bool;
+
+    #[derive(Clone, Copy)]
+    struct PpaOps {
+        fill_rect: Option<PpaFillRectFn>,
+        blit_rect: Option<PpaBlitRectFn>,
+    }
+
     static SURFACE: Mutex<RefCell<SurfaceState>> =
         Mutex::new(RefCell::new(SurfaceState::empty()));
     static APP_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static PPA_OPS: Mutex<RefCell<PpaOps>> = Mutex::new(RefCell::new(PpaOps {
+        fill_rect: None,
+        blit_rect: None,
+    }));
+
+    pub fn register_ppa_ops(fill_rect: PpaFillRectFn, blit_rect: PpaBlitRectFn) {
+        critical_section::with(|cs| {
+            let mut ops = PPA_OPS.borrow_ref_mut(cs);
+            ops.fill_rect = Some(fill_rect);
+            ops.blit_rect = Some(blit_rect);
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ppa_fill_rect(
+        dst: &mut [u8],
+        dst_w: usize,
+        dst_h: usize,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        rgb565: u16,
+    ) -> bool {
+        let f = critical_section::with(|cs| PPA_OPS.borrow_ref(cs).fill_rect);
+        match f {
+            Some(func) => func(dst, dst_w, dst_h, x, y, w, h, rgb565),
+            None => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ppa_blit_rect(
+        src: &[u16],
+        src_stride_px: usize,
+        src_x: usize,
+        src_y: usize,
+        w: usize,
+        h: usize,
+        dst: &mut [u8],
+        dst_w: usize,
+        dst_h: usize,
+        dst_x: usize,
+        dst_y: usize,
+        orientation: Orientation,
+    ) -> bool {
+        let f = critical_section::with(|cs| PPA_OPS.borrow_ref(cs).blit_rect);
+        match f {
+            Some(func) => func(
+                src,
+                src_stride_px,
+                src_x,
+                src_y,
+                w,
+                h,
+                dst,
+                dst_w,
+                dst_h,
+                dst_x,
+                dst_y,
+                orientation,
+            ),
+            None => false,
+        }
+    }
 
     #[inline]
     fn orient_code(o: Orientation) -> u8 {
@@ -375,6 +472,17 @@ pub mod exec {
     static PENDING: Mutex<RefCell<Option<ExecRequest>>> = Mutex::new(RefCell::new(None));
     static PENDING_ARGS: Mutex<RefCell<([u8; 256], u16)>> =
         Mutex::new(RefCell::new(([0u8; 256], 0)));
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    #[inline]
+    pub fn set_active(active: bool) {
+        ACTIVE.store(active, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_active() -> bool {
+        ACTIVE.load(Ordering::Acquire)
+    }
 
     pub fn set_pending_args(args: &str) {
         let bytes = args.as_bytes();
@@ -415,6 +523,9 @@ pub mod exec {
             args_len: an as u16,
         };
         critical_section::with(|cs| {
+            if ACTIVE.load(Ordering::Acquire) {
+                return false;
+            }
             let mut slot = PENDING.borrow_ref_mut(cs);
             if slot.is_some() {
                 return false;
@@ -453,7 +564,7 @@ pub struct FdDirOut {
     pub size: u32,
 }
 
-/// Operación VFS síncrona puenteada de `abi` hacia `drivers/sd` vía `FsCommand::FdSync`
+/// Operación VFS síncrona puenteada de `abi` hacia `drivers/sd` vía `Event::FsSync`
 /// (cero punteros crudos a `SdCard` y cero acoplamiento `abi -> drivers`).
 #[derive(Clone, Copy)]
 pub enum FdOp {
@@ -491,6 +602,16 @@ pub enum FdOp {
         out_stat_ptr: usize,
     },
     Remove {
+        path_ptr: usize,
+        path_len: usize,
+    },
+    Rename {
+        src_ptr: usize,
+        src_len: usize,
+        dst_ptr: usize,
+        dst_len: usize,
+    },
+    Mkdir {
         path_ptr: usize,
         path_len: usize,
     },
@@ -658,6 +779,14 @@ pub enum SockOp {
     },
     UdpClose {
         sock: i32,
+    },
+    TcpListen {
+        local_port: u16,
+    },
+    TcpAccept {
+        listener: i32,
+        out_ip_ptr: usize,
+        out_port_ptr: usize,
     },
     CloseAll,
 }

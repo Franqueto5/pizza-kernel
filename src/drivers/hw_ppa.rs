@@ -14,6 +14,10 @@ use crate::platform::{boot, cache, mmio, smp, system};
 const DMA2D_MAX_14BIT: usize = 0x3FFF;
 const PPA_TIMEOUT_MS: u64 = 100;
 
+/// Umbral mínimo (en bytes RGB565 = 2048 px) a partir del cual conviene delegar a PPA/2D-DMA.
+/// Rectángulos más chicos se resuelven más rápido en CPU/L1 sin costo de mantenimiento de caché.
+pub const PPA_MIN_BYTES: usize = 4096;
+
 // Direcciones base verificadas para ESP32-P4 v1.3
 const PPA_BASE: usize = 0x5008_7000;
 const DMA2D_BASE: usize = 0x5008_8000;
@@ -82,6 +86,7 @@ const PBYTE_RGB565: u32 = 3; // DMA2D_DESCRIPTOR_PBYTE_2B0_PER_PIXEL
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub enum HwPpaError {
+    Busy,
     UnsupportedGeometry,
     Timeout {
         in_raw: u32,
@@ -120,9 +125,229 @@ impl Dma2dDesc {
     }
 }
 
+#[repr(C, align(64))]
+struct FillTile([u16; 256]);
+
 static mut TX_DESC: Dma2dDesc = Dma2dDesc::zeroed();
 static mut RX_DESC: Dma2dDesc = Dma2dDesc::zeroed();
+static mut FILL_TILE: FillTile = FillTile([0; 256]);
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
+static PPA_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct PpaGuard;
+
+impl PpaGuard {
+    #[inline]
+    fn try_lock() -> Result<Self, HwPpaError> {
+        if PPA_BUSY
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Ok(Self)
+        } else {
+            Err(HwPpaError::Busy)
+        }
+    }
+}
+
+impl Drop for PpaGuard {
+    fn drop(&mut self) {
+        PPA_BUSY.store(false, Ordering::Release);
+    }
+}
+
+#[inline]
+const fn orient_to_ppa_rot(orientation: Orientation) -> (u32, bool) {
+    match orientation {
+        Orientation::Portrait0 => (0, false),
+        Orientation::Landscape90 => (3, true),
+        Orientation::Portrait180 => (2, false),
+        Orientation::Landscape270 => (1, true),
+    }
+}
+
+unsafe fn run_srm_dma2d(
+    src_ptr: u32,
+    src_stride_px: usize,
+    src_total_h: usize,
+    src_x: usize,
+    src_y: usize,
+    src_blk_w: usize,
+    src_blk_h: usize,
+    src_rgb565: bool,
+    dst_ptr: u32,
+    dst_stride_px: usize,
+    dst_total_h: usize,
+    dst_x: usize,
+    dst_y: usize,
+    out_phys_w: usize,
+    scale_x_int: u32,
+    scale_x_frag: u32,
+    scale_y_int: u32,
+    scale_y_frag: u32,
+    rot_bits: u32,
+    swap_wh: bool,
+) -> Result<(), HwPpaError> {
+    unsafe {
+        // 1) Reset del motor SRM y de 2D-DMA CH1
+        wr(PPA_SR_SCAL_ROTATE, 1 << 26); // SCAL_ROTATE_RST = 1
+        wr(PPA_SR_SCAL_ROTATE, 0);
+        wr(PPA_INT_CLR, 0x7);
+
+        reset_dma2d_ch1();
+
+        // 2) Descriptores 2D-DMA (TX = bloque origen, RX = ventana destino en framebuffer)
+        let tx = &raw mut TX_DESC;
+        (*tx).w0 = ((src_blk_h as u32) & 0x3FFF)
+            | (((src_blk_w as u32) & 0x3FFF) << 14)
+            | (1 << 29) // dma2d_en
+            | (1 << 30) // suc_eof
+            | (1 << 31); // owner = DMA
+        let src_pbyte = if src_rgb565 { PBYTE_RGB565 } else { PBYTE_RGB888 };
+        (*tx).w1 = ((src_total_h as u32) & 0x3FFF)
+            | (((src_stride_px as u32) & 0x3FFF) << 14)
+            | (src_pbyte << 28);
+        (*tx).w2 = ((src_y as u32) & 0x3FFF) | (((src_x as u32) & 0x3FFF) << 14);
+        (*tx).buf = src_ptr;
+        (*tx).next = 0;
+
+        let rx = &raw mut RX_DESC;
+        (*rx).w0 = 2 // vb_size=2 (placeholder no-cero, auto-writeback)
+            | (2 << 14) // hb_length=2
+            | (1 << 29) // dma2d_en
+            | (1 << 30) // suc_eof
+            | (1 << 31); // owner = DMA
+        (*rx).w1 = ((dst_total_h as u32) & 0x3FFF)
+            | (((dst_stride_px as u32) & 0x3FFF) << 14)
+            | (PBYTE_RGB565 << 28);
+        (*rx).w2 = ((dst_y as u32) & 0x3FFF) | (((dst_x as u32) & 0x3FFF) << 14);
+        (*rx).buf = dst_ptr;
+        (*rx).next = 0;
+
+        cache::writeback(tx as usize, 64);
+        cache::writeback(rx as usize, 64);
+
+        // 3) Configurar 2D-DMA CH1
+        wr(DMA2D_OUT_PERI_SEL_CH1, PERI_PPA_SRM);
+        wr(DMA2D_IN_PERI_SEL_CH1, PERI_PPA_SRM);
+
+        // Burst 64 B (3<<6) en vez de 128 B para no saturar el bus PSRAM frente al VDMA MIPI-DSI
+        wr(
+            DMA2D_OUT_CONF0_CH1,
+            (1 << 1) | (1 << 2) | (3 << 6) | (3 << 9) | (1 << 11),
+        );
+        wr(DMA2D_OUT_DSCR_PORT_BLK_CH1, 18 | (18 << 14));
+
+        wr(
+            DMA2D_IN_CONF0_CH1,
+            (1 << 2) | (3 << 6) | (3 << 9) | (1 << 11),
+        );
+
+        wr(DMA2D_OUT_LINK_ADDR_CH1, tx as u32);
+        wr(DMA2D_IN_LINK_ADDR_CH1, rx as u32);
+        wr(DMA2D_OUT_LINK_CONF_CH1, 1 << 21); // OUTLINK_START
+        wr(DMA2D_IN_LINK_CONF_CH1, (1 << 20) | (1 << 22)); // INLINK_AUTO_RET | INLINK_START
+
+        // 4) Configurar motor PPA SRM (RGB888/RGB565 -> RGB565)
+        let rx_cm: u32 = if src_rgb565 { 2 } else { 1 };
+        wr(PPA_SR_COLOR_MODE, rx_cm | (2 << 4));
+        wr(PPA_SR_FIX_ALPHA, 0);
+
+        // Workaround hardware DIG-734 (ESP32-P4 v1.3)
+        let in_bh = if swap_wh { src_blk_w } else { src_blk_h };
+        let w_left = match out_phys_w % 32 {
+            0 => 32,
+            rem => rem,
+        };
+        let h_in_left = match in_bh % 16 {
+            0 => 16,
+            rem => rem,
+        };
+        let h_left = h_in_left * scale_y_int as usize + (h_in_left * scale_y_frag as usize) / 16;
+        let bypass_mb_order =
+            ((out_phys_w > 32) || (in_bh > 16)) && (w_left * h_left * 16 < 12 * 128);
+        wr(PPA_SR_BYTE_ORDER, if bypass_mb_order { 1 << 2 } else { 0 });
+
+        let sr_cfg = scale_x_int
+            | (scale_x_frag << 8)
+            | (scale_y_int << 12)
+            | (scale_y_frag << 20)
+            | (rot_bits << 24);
+        let use_irq = ensure_ppa_irq_on_core1();
+        if use_irq {
+            PPA_IRQ_FIRED.store(false, Ordering::Release);
+            wr(PPA_INT_CLR, 0x7);
+            wr(PPA_INT_ENA, PPA_IRQ_MASK);
+        }
+
+        wr(PPA_SR_SCAL_ROTATE, sr_cfg);
+        wr(PPA_SR_SCAL_ROTATE, sr_cfg | (1 << 27)); // SCAL_ROTATE_START
+
+        // 5) Esperar fin de transferencia en PPA + 2D-DMA RX CH1
+        let t0 = system::uptime_ms();
+        loop {
+            let dma_raw = rd(DMA2D_IN_INT_RAW_CH1);
+            if (dma_raw & ((1 << 2) | (1 << 3))) != 0 {
+                if use_irq {
+                    wr(PPA_INT_ENA, 0);
+                }
+                wr(DMA2D_IN_INT_CLR_CH1, 0x3FFF);
+                wr(DMA2D_OUT_INT_CLR_CH1, 0x1FFF);
+                wr(PPA_INT_CLR, 0x7);
+                return Err(HwPpaError::DmaError(dma_raw));
+            }
+            if (dma_raw & (1 << 1)) != 0 {
+                if use_irq {
+                    wr(PPA_INT_ENA, 0);
+                }
+                break; // IN_SUC_EOF
+            }
+            let ppa_raw = rd(PPA_INT_RAW);
+            if (ppa_raw & (1 << 2)) != 0 {
+                let err_st = rd(PPA_SR_PARAM_ERR_ST);
+                if use_irq {
+                    wr(PPA_INT_ENA, 0);
+                }
+                wr(DMA2D_IN_INT_CLR_CH1, 0x3FFF);
+                wr(DMA2D_OUT_INT_CLR_CH1, 0x1FFF);
+                wr(PPA_INT_CLR, 0x7);
+                return Err(HwPpaError::ParamError(err_st));
+            }
+            if system::uptime_ms().wrapping_sub(t0) > PPA_TIMEOUT_MS {
+                if use_irq {
+                    wr(PPA_INT_ENA, 0);
+                }
+                let err = HwPpaError::Timeout {
+                    in_raw: rd(DMA2D_IN_INT_RAW_CH1),
+                    out_raw: rd(DMA2D_OUT_INT_RAW_CH1),
+                    in_st: rd(DMA2D_IN_STATE_CH1),
+                    out_st: rd(DMA2D_OUT_STATE_CH1),
+                    ppa_raw: rd(PPA_INT_RAW),
+                    ppa_err: rd(PPA_SR_PARAM_ERR_ST),
+                    ppa_st: rd(PPA_SR_STATUS),
+                    ppa_date: rd(PPA_DATE),
+                };
+                reset_dma2d_ch1();
+                wr(PPA_INT_CLR, 0x7);
+                return Err(err);
+            }
+            if use_irq {
+                let saved = system::local_irq_disable();
+                if !PPA_IRQ_FIRED.load(Ordering::Acquire) {
+                    system::wait_for_interrupt();
+                }
+                system::local_irq_restore(saved);
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+
+        wr(DMA2D_IN_INT_CLR_CH1, 0x3FFF);
+        wr(DMA2D_OUT_INT_CLR_CH1, 0x1FFF);
+        wr(PPA_INT_CLR, 0x7);
+    }
+    Ok(())
+}
 
 #[inline(always)]
 unsafe fn rd(addr: usize) -> u32 {
@@ -223,12 +448,7 @@ pub fn srm_blit_fit_ex(
     }
 
     // Mapeo de orientación lógica -> ángulo CCW del PPA (0=0°, 1=90° CCW, 2=180°, 3=270° CCW)
-    let (rot_bits, swap_wh): (u32, bool) = match orientation {
-        Orientation::Portrait0 => (0, false),
-        Orientation::Landscape90 => (3, true),
-        Orientation::Portrait180 => (2, false),
-        Orientation::Landscape270 => (1, true),
-    };
+    let (rot_bits, swap_wh) = orient_to_ppa_rot(orientation);
 
     // Factor de escala uniforme en punto fijo 8.4 (unidades de 1/16)
     let scale16 = if swap_wh {
@@ -262,173 +482,281 @@ pub fn srm_blit_fit_ex(
     let out_x = (dst_w - out_phys_w) / 2;
     let out_y = (dst_h - out_phys_h) / 2;
 
+    let _guard = PpaGuard::try_lock()?;
     ensure_init();
 
     unsafe {
         if src_needs_wb {
             cache::writeback(src.as_ptr() as usize, src_bytes);
         }
+        run_srm_dma2d(
+            src.as_ptr() as u32,
+            src_w,
+            src_h,
+            0,
+            0,
+            src_w,
+            src_h,
+            src_rgb565,
+            dst_fb.as_mut_ptr() as u32,
+            dst_w,
+            dst_h,
+            out_x,
+            out_y,
+            out_phys_w,
+            scale_int,
+            scale_frag,
+            scale_int,
+            scale_frag,
+            rot_bits,
+            swap_wh,
+        )
+    }
+}
 
-        // 1) Reset del motor SRM y de 2D-DMA CH1
-        wr(PPA_SR_SCAL_ROTATE, 1 << 26); // SCAL_ROTATE_RST = 1
-        wr(PPA_SR_SCAL_ROTATE, 0);
-        wr(PPA_INT_CLR, 0x7);
-
-        reset_dma2d_ch1();
-
-        // 2) Descriptores 2D-DMA (TX = imagen fuente, RX = ventana centrada en framebuffer)
-        let tx = &raw mut TX_DESC;
-        (*tx).w0 = ((src_h as u32) & 0x3FFF)
-            | (((src_w as u32) & 0x3FFF) << 14)
-            | (1 << 29) // dma2d_en
-            | (1 << 30) // suc_eof
-            | (1 << 31); // owner = DMA
-        let src_pbyte = if src_rgb565 { PBYTE_RGB565 } else { PBYTE_RGB888 };
-        (*tx).w1 = ((src_h as u32) & 0x3FFF)
-            | (((src_w as u32) & 0x3FFF) << 14)
-            | (src_pbyte << 28);
-        (*tx).w2 = 0; // x=0, y=0, mode=SINGLE
-        (*tx).buf = src.as_ptr() as u32;
-        (*tx).next = 0;
-
-        let rx = &raw mut RX_DESC;
-        (*rx).w0 = 2 // vb_size=2 (placeholder no-cero, auto-writeback)
-            | (2 << 14) // hb_length=2
-            | (1 << 29) // dma2d_en
-            | (1 << 30) // suc_eof
-            | (1 << 31); // owner = DMA
-        (*rx).w1 = ((dst_h as u32) & 0x3FFF)
-            | (((dst_w as u32) & 0x3FFF) << 14)
-            | (PBYTE_RGB565 << 28);
-        (*rx).w2 = ((out_y as u32) & 0x3FFF) | (((out_x as u32) & 0x3FFF) << 14);
-        (*rx).buf = dst_fb.as_mut_ptr() as u32;
-        (*rx).next = 0;
-        
-
-        cache::writeback(tx as usize, 64);
-        cache::writeback(rx as usize, 64);
-
-        // 3) Configurar 2D-DMA CH1 (TX en modo dscr-port 18x18 para RGB888 + MB 16x16 en P4 v1.3)
-        wr(DMA2D_OUT_PERI_SEL_CH1, PERI_PPA_SRM);
-        wr(DMA2D_IN_PERI_SEL_CH1, PERI_PPA_SRM);
-
-        // TX: EOF_MODE=1 | OUTDSCR_BURST=1 | BURST=128B (4<<6) | MB=NONE (3<<9) | DSCR_PORT_EN=1 (1<<11)
-        wr(
-            DMA2D_OUT_CONF0_CH1,
-            (1 << 1) | (1 << 2) | (4 << 6) | (3 << 9) | (1 << 11),
-        );
-        wr(DMA2D_OUT_DSCR_PORT_BLK_CH1, 18 | (18 << 14));
-
-        // RX: INDSCR_BURST=1 | BURST=128B (4<<6) | MB=NONE (3<<9) | IN_DSCR_PORT_EN=1 (1<<11)
-        wr(
-            DMA2D_IN_CONF0_CH1,
-            (1 << 2) | (4 << 6) | (3 << 9) | (1 << 11),
-        );
-
-        wr(DMA2D_OUT_LINK_ADDR_CH1, tx as u32);
-        wr(DMA2D_IN_LINK_ADDR_CH1, rx as u32);
-        wr(DMA2D_OUT_LINK_CONF_CH1, 1 << 21); // OUTLINK_START
-        wr(DMA2D_IN_LINK_CONF_CH1, (1 << 20) | (1 << 22)); // INLINK_AUTO_RET | INLINK_START
-
-        // 4) Configurar motor PPA SRM (RGB888/RGB565 -> RGB565)
-        // RX: 2=RGB565 o 1=RGB888 | TX: 2=RGB565
-        let rx_cm: u32 = if src_rgb565 { 2 } else { 1 };
-        wr(PPA_SR_COLOR_MODE, rx_cm | (2 << 4));
-        wr(PPA_SR_FIX_ALPHA, 0);
-
-        // Workaround hardware DIG-734 (ESP32-P4 v1.3, MB 16x16, RGB888 = 24 bpp)
-        let in_bh = if swap_wh { src_w } else { src_h };
-        let w_left = match out_phys_w % 32 {
-            0 => 32,
-            rem => rem,
-        };
-        let h_in_left = match in_bh % 16 {
-            0 => 16,
-            rem => rem,
-        };
-        let h_left = h_in_left * scale_int as usize + (h_in_left * scale_frag as usize) / 16;
-        let bypass_mb_order =
-            ((out_phys_w > 32) || (in_bh > 16)) && (w_left * h_left * 16 < 12 * 128);
-        wr(PPA_SR_BYTE_ORDER, if bypass_mb_order { 1 << 2 } else { 0 });
-
-        let sr_cfg = scale_int
-            | (scale_frag << 8)
-            | (scale_int << 12)
-            | (scale_frag << 20)
-            | (rot_bits << 24);
-        let use_irq = ensure_ppa_irq_on_core1();
-        if use_irq {
-            PPA_IRQ_FIRED.store(false, Ordering::Release);
-            wr(PPA_INT_CLR, 0x7);
-            wr(PPA_INT_ENA, PPA_IRQ_MASK);
-        }
-
-        wr(PPA_SR_SCAL_ROTATE, sr_cfg);
-        wr(PPA_SR_SCAL_ROTATE, sr_cfg | (1 << 27)); // SCAL_ROTATE_START
-
-        // 5) Esperar fin de transferencia en PPA + 2D-DMA RX CH1 (IRQ + wfi() en Core 1)
-        let t0 = system::uptime_ms();
-        loop {
-            let dma_raw = rd(DMA2D_IN_INT_RAW_CH1);
-            if (dma_raw & ((1 << 2) | (1 << 3))) != 0 {
-                if use_irq {
-                    wr(PPA_INT_ENA, 0);
-                }
-                wr(DMA2D_IN_INT_CLR_CH1, 0x3FFF);
-                wr(DMA2D_OUT_INT_CLR_CH1, 0x1FFF);
-                wr(PPA_INT_CLR, 0x7);
-                return Err(HwPpaError::DmaError(dma_raw));
-            }
-            if (dma_raw & (1 << 1)) != 0 {
-                if use_irq {
-                    wr(PPA_INT_ENA, 0);
-                }
-                break; // IN_SUC_EOF
-            }
-            let ppa_raw = rd(PPA_INT_RAW);
-            if (ppa_raw & (1 << 2)) != 0 {
-                let err_st = rd(PPA_SR_PARAM_ERR_ST);
-                if use_irq {
-                    wr(PPA_INT_ENA, 0);
-                }
-                wr(DMA2D_IN_INT_CLR_CH1, 0x3FFF);
-                wr(DMA2D_OUT_INT_CLR_CH1, 0x1FFF);
-                wr(PPA_INT_CLR, 0x7);
-                return Err(HwPpaError::ParamError(err_st));
-            }
-            if system::uptime_ms().wrapping_sub(t0) > PPA_TIMEOUT_MS {
-                if use_irq {
-                    wr(PPA_INT_ENA, 0);
-                }
-                let err = HwPpaError::Timeout {
-                    in_raw: rd(DMA2D_IN_INT_RAW_CH1),
-                    out_raw: rd(DMA2D_OUT_INT_RAW_CH1),
-                    in_st: rd(DMA2D_IN_STATE_CH1),
-                    out_st: rd(DMA2D_OUT_STATE_CH1),
-                    ppa_raw: rd(PPA_INT_RAW),
-                    ppa_err: rd(PPA_SR_PARAM_ERR_ST),
-                    ppa_st: rd(PPA_SR_STATUS),
-                    ppa_date: rd(PPA_DATE),
-                };
-                reset_dma2d_ch1();
-                wr(PPA_INT_CLR, 0x7);
-                return Err(err);
-            }
-            if use_irq {
-                let saved = system::local_irq_disable();
-                if !PPA_IRQ_FIRED.load(Ordering::Acquire) {
-                    system::wait_for_interrupt();
-                }
-                system::local_irq_restore(saved);
-            } else {
-                core::hint::spin_loop();
-            }
-        }
-
-        wr(DMA2D_IN_INT_CLR_CH1, 0x3FFF);
-        wr(DMA2D_OUT_INT_CLR_CH1, 0x1FFF);
-        wr(PPA_INT_CLR, 0x7);
+/// Copia un sub-rectángulo 2D `RGB565` `(src_x, src_y, w, h)` hacia `(dst_x, dst_y)`
+/// aplicando rotación por hardware (`orientation`) y escala 1:1 mediante PPA SRM + 2D-DMA CH1.
+#[allow(clippy::too_many_arguments)]
+pub fn srm_copy_rect_rgb565(
+    src: &[u8],
+    src_stride_px: usize,
+    src_total_h: usize,
+    src_x: usize,
+    src_y: usize,
+    w: usize,
+    h: usize,
+    dst: &mut [u8],
+    dst_stride_px: usize,
+    dst_total_h: usize,
+    dst_x: usize,
+    dst_y: usize,
+    orientation: Orientation,
+    src_needs_wb: bool,
+    dst_needs_wb_before: bool,
+    dst_invalidate_after: bool,
+) -> Result<(), HwPpaError> {
+    if w == 0
+        || h == 0
+        || w.saturating_mul(h).saturating_mul(2) < PPA_MIN_BYTES
+        || src_stride_px == 0
+        || src_total_h == 0
+        || dst_stride_px == 0
+        || dst_total_h == 0
+        || src_stride_px > DMA2D_MAX_14BIT
+        || src_total_h > DMA2D_MAX_14BIT
+        || dst_stride_px > DMA2D_MAX_14BIT
+        || dst_total_h > DMA2D_MAX_14BIT
+    {
+        return Err(HwPpaError::UnsupportedGeometry);
+    }
+    if (src.as_ptr() as usize & 3) != 0 || (dst.as_ptr() as usize & 3) != 0 {
+        return Err(HwPpaError::UnsupportedGeometry);
     }
 
-    Ok(())
+    let (rot_bits, swap_wh) = orient_to_ppa_rot(orientation);
+    let (out_phys_w, out_phys_h) = if swap_wh { (h, w) } else { (w, h) };
+
+    if src_x.saturating_add(w) > src_stride_px
+        || src_y.saturating_add(h) > src_total_h
+        || dst_x.saturating_add(out_phys_w) > dst_stride_px
+        || dst_y.saturating_add(out_phys_h) > dst_total_h
+    {
+        return Err(HwPpaError::UnsupportedGeometry);
+    }
+    let src_need = src_stride_px.saturating_mul(src_total_h).saturating_mul(2);
+    let dst_need = dst_stride_px.saturating_mul(dst_total_h).saturating_mul(2);
+    if src.len() < src_need || dst.len() < dst_need {
+        return Err(HwPpaError::UnsupportedGeometry);
+    }
+
+    let _guard = PpaGuard::try_lock()?;
+    ensure_init();
+
+    let src_row_bytes = src_stride_px * 2;
+    let dst_row_bytes = dst_stride_px * 2;
+    let src_wb_addr = src.as_ptr() as usize + src_y * src_row_bytes;
+    let src_wb_len = h * src_row_bytes;
+    let dst_sync_addr = dst.as_mut_ptr() as usize + dst_y * dst_row_bytes;
+    let dst_sync_len = out_phys_h * dst_row_bytes;
+
+    unsafe {
+        if src_needs_wb {
+            cache::writeback(src_wb_addr, src_wb_len);
+        }
+        if dst_needs_wb_before {
+            cache::writeback(dst_sync_addr, dst_sync_len);
+        }
+
+        let res = run_srm_dma2d(
+            src.as_ptr() as u32,
+            src_stride_px,
+            src_total_h,
+            src_x,
+            src_y,
+            w,
+            h,
+            true,
+            dst.as_mut_ptr() as u32,
+            dst_stride_px,
+            dst_total_h,
+            dst_x,
+            dst_y,
+            out_phys_w,
+            1,
+            0,
+            1,
+            0,
+            rot_bits,
+            swap_wh,
+        );
+
+        if res.is_ok() && dst_invalidate_after {
+            cache::invalidate(dst_sync_addr, dst_sync_len);
+        }
+        res
+    }
+}
+
+/// Rellena un rectángulo físico `RGB565` `(dst_x, dst_y, w, h)` por hardware escalando un
+/// mosaico sólido 16×16 en L2MEM con PPA SRM (`out = 16 * (n >> 4) + (n & 15) == n` exacto).
+#[allow(clippy::too_many_arguments)]
+pub fn srm_fill_rect_rgb565(
+    dst: &mut [u8],
+    dst_stride_px: usize,
+    dst_total_h: usize,
+    dst_x: usize,
+    dst_y: usize,
+    w: usize,
+    h: usize,
+    rgb565: u16,
+    dst_needs_wb_before: bool,
+    dst_invalidate_after: bool,
+) -> Result<(), HwPpaError> {
+    if w < 16
+        || h < 16
+        || w > 4095
+        || h > 4095
+        || w.saturating_mul(h).saturating_mul(2) < PPA_MIN_BYTES
+        || dst_stride_px == 0
+        || dst_total_h == 0
+        || dst_stride_px > DMA2D_MAX_14BIT
+        || dst_total_h > DMA2D_MAX_14BIT
+    {
+        return Err(HwPpaError::UnsupportedGeometry);
+    }
+    if (dst.as_ptr() as usize & 3) != 0 {
+        return Err(HwPpaError::UnsupportedGeometry);
+    }
+    if dst_x.saturating_add(w) > dst_stride_px || dst_y.saturating_add(h) > dst_total_h {
+        return Err(HwPpaError::UnsupportedGeometry);
+    }
+    if dst.len() < dst_stride_px.saturating_mul(dst_total_h).saturating_mul(2) {
+        return Err(HwPpaError::UnsupportedGeometry);
+    }
+
+    let _guard = PpaGuard::try_lock()?;
+    ensure_init();
+
+    let dst_row_bytes = dst_stride_px * 2;
+    let dst_sync_addr = dst.as_mut_ptr() as usize + dst_y * dst_row_bytes;
+    let dst_sync_len = h * dst_row_bytes;
+
+    unsafe {
+        let tile = &raw mut FILL_TILE;
+        (*tile).0.fill(rgb565);
+        cache::writeback(tile as usize, core::mem::size_of::<FillTile>());
+
+        if dst_needs_wb_before {
+            cache::writeback(dst_sync_addr, dst_sync_len);
+        }
+
+        let res = run_srm_dma2d(
+            tile as u32,
+            16,
+            16,
+            0,
+            0,
+            16,
+            16,
+            true,
+            dst.as_mut_ptr() as u32,
+            dst_stride_px,
+            dst_total_h,
+            dst_x,
+            dst_y,
+            w,
+            (w >> 4) as u32,
+            (w & 0xF) as u32,
+            (h >> 4) as u32,
+            (h & 0xF) as u32,
+            0,
+            false,
+        );
+
+        if res.is_ok() && dst_invalidate_after {
+            cache::invalidate(dst_sync_addr, dst_sync_len);
+        }
+        res
+    }
+}
+
+/// Hook registrado en `kernel::runtime::display` para acelerar `fill_rect`/`clear` desde la ABI.
+pub fn try_fill_rect_rgb565(
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    rgb565: u16,
+) -> bool {
+    srm_fill_rect_rgb565(dst, dst_w, dst_h, x, y, w, h, rgb565, true, true).is_ok()
+}
+
+/// Hook registrado en `kernel::runtime::display` para acelerar `blit_rgb565` desde la ABI.
+#[allow(clippy::too_many_arguments)]
+pub fn try_blit_rect_rgb565(
+    src: &[u16],
+    src_stride_px: usize,
+    src_x: usize,
+    src_y: usize,
+    w: usize,
+    h: usize,
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    dst_x: usize,
+    dst_y: usize,
+    orientation: Orientation,
+) -> bool {
+    if src_stride_px == 0 || h == 0 {
+        return false;
+    }
+    let src_total_h = src.len() / src_stride_px;
+    if src_y.saturating_add(h) > src_total_h {
+        return false;
+    }
+    let src_bytes = unsafe {
+        core::slice::from_raw_parts(src.as_ptr() as *const u8, src.len().saturating_mul(2))
+    };
+    srm_copy_rect_rgb565(
+        src_bytes,
+        src_stride_px,
+        src_total_h,
+        src_x,
+        src_y,
+        w,
+        h,
+        dst,
+        dst_w,
+        dst_h,
+        dst_x,
+        dst_y,
+        orientation,
+        true,
+        true,
+        true,
+    )
+    .is_ok()
 }

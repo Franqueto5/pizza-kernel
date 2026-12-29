@@ -22,6 +22,7 @@ pub struct DnsSession {
     pub sent: bool,
     pub arp_sent: bool,
     pub then_wget: Option<DnsPendingWget>,
+    pub then_sntp: bool,
 }
 
 /// Construye una consulta DNS estándar (A / IN, Recursion Desired) en `out`.

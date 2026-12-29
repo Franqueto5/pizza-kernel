@@ -11,8 +11,8 @@ use esp_hal::{
 };
 
 use crate::abi::{
-    self, DeviceOps, PIZZA_ERR_BUSY, PIZZA_ERR_INVALID, PIZZA_ERR_IO, PIZZA_ERR_NOT_READY,
-    PIZZA_ERR_UNSUPPORTED, PIZZA_OK,
+    self, DeviceOps, PIZZA_ERR_BUSY, PIZZA_ERR_INVALID, PIZZA_ERR_IO, PIZZA_ERR_NO_PERM,
+    PIZZA_ERR_NOT_READY, PIZZA_ERR_UNSUPPORTED, PIZZA_OK,
 };
 use crate::kernel::{Event, EventBus, EventMask, I2cCommand, Slice};
 use crate::platform::console;
@@ -143,6 +143,18 @@ fn i2c_open(bus: Bus) -> i32 {
     }
 }
 
+/// Direcciones I2C críticas del hardware integrado de la reTerminal D1001 bloqueadas para `/bin`:
+/// - `0x20`: PCA9535 GPIO Expander (backlight, LCD power/reset, amplificador audio)
+/// - `0x18`: ES8311 Audio Codec
+/// - `0x40`: GSL3670 Touch Controller (I2C0) / ES7210 Audio ADC (I2C1)
+/// - `0x51`: PCF8563 RTC
+fn is_protected_i2c_addr(bus: Bus, addr: u8) -> bool {
+    match bus {
+        Bus::I2c0 => addr == 0x40,
+        Bus::I2c1 => matches!(addr, 0x18 | 0x20 | 0x40 | 0x51),
+    }
+}
+
 fn i2c_ioctl(bus: Bus, cmd: u32, arg: &mut [u8]) -> i32 {
     match cmd {
         IOCTL_I2C_WRITE => {
@@ -150,6 +162,12 @@ fn i2c_ioctl(bus: Bus, cmd: u32, arg: &mut [u8]) -> i32 {
                 return PIZZA_ERR_INVALID;
             }
             let addr = arg[0];
+            if !(0x08..=0x77).contains(&addr) {
+                return PIZZA_ERR_INVALID;
+            }
+            if is_protected_i2c_addr(bus, addr) {
+                return PIZZA_ERR_NO_PERM;
+            }
             match write_bus(bus, addr, &arg[1..]) {
                 Ok(()) => PIZZA_OK,
                 Err(e) => map_i2c_err(e),
@@ -160,6 +178,12 @@ fn i2c_ioctl(bus: Bus, cmd: u32, arg: &mut [u8]) -> i32 {
                 return PIZZA_ERR_INVALID;
             }
             let addr = arg[0];
+            if !(0x08..=0x77).contains(&addr) {
+                return PIZZA_ERR_INVALID;
+            }
+            if is_protected_i2c_addr(bus, addr) {
+                return PIZZA_ERR_NO_PERM;
+            }
             let tx_len = arg[1] as usize;
             let rx_len = arg[2] as usize;
             if tx_len == 0 || tx_len > 30 || rx_len == 0 || rx_len > 32 {

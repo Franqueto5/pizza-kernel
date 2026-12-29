@@ -84,13 +84,19 @@ impl Slice for Rtc {
 
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
-            Event::BootComplete => self.log_current(),
+            Event::BootComplete => {
+                self.log_current();
+                if let Ok((dt, valid)) = read_datetime() {
+                    bus.emit(Event::Telemetry(Telemetry::Rtc(dt, valid)));
+                }
+            }
             &Event::Rtc(cmd) => match cmd {
                 RtcCommand::Get => self.log_current(),
                 RtcCommand::Set(dt) => match write_datetime(dt) {
                     Ok(()) => {
                         console::info!("rtc", "Hora actualizada:");
                         self.log_current();
+                        bus.emit(Event::Telemetry(Telemetry::Rtc(dt, true)));
                     }
                     Err(e) => console::warn!("rtc", "Error escribiendo PCF8563: {:?}", e),
                 },

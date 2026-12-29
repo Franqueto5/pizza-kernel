@@ -7,19 +7,33 @@ use esp_hal::{
     handler,
     peripherals::TIMG0,
     time::Duration,
-    timer::{PeriodicTimer, timg::TimerGroup},
+    timer::{
+        PeriodicTimer,
+        timg::{MwdtStage, TimerGroup, Wdt},
+    },
 };
 
-use crate::platform::{gpio_irq, system, usb_rx};
+use crate::platform::{app_guard, gpio_irq, system, usb_rx};
 
 const MEDIA_PERIOD_MS: u64 = 5;
 const IDLE_PERIOD_MS: u64 = 25;
+const POWER_SOFT_ABORT_MS: u32 = 1500;
 const POWER_HARD_REBOOT_MS: u32 = 3000;
-const USB_RESCUE_HARD_REBOOT_MS: u32 = 500;
+const USB_RESCUE_HARD_REBOOT_MS: u32 = 1000;
+const APP_SOFT_STALL_MS: u32 = 4500;
+const APP_HARD_REBOOT_MS: u32 = 5500;
+const APP_HW_WDT_MS: u64 = 8000;
+
+pub const ABORT_NONE: u8 = 0;
+pub const ABORT_WATCHDOG: u8 = 1;
+pub const ABORT_USB: u8 = 2;
+pub const ABORT_POWER: u8 = 3;
 
 pub const MEDIA_SRC_VIDEO: u8 = 1 << 1;
 
 static TICK_TIMER: Mutex<RefCell<Option<PeriodicTimer<'static, Blocking>>>> =
+    Mutex::new(RefCell::new(None));
+static APP_WDT: Mutex<RefCell<Option<Wdt<TIMG0<'static>>>>> =
     Mutex::new(RefCell::new(None));
 
 static TICKS: AtomicU32 = AtomicU32::new(0);
@@ -36,6 +50,9 @@ static SUB_TICKS: AtomicU32 = AtomicU32::new(0);
 static SUB_DIV: AtomicU32 = AtomicU32::new(40);
 static PWR_HOLD_MS: AtomicU32 = AtomicU32::new(0);
 static USB_RESCUE_MS: AtomicU32 = AtomicU32::new(0);
+static APP_WDT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static APP_STALL_MS: AtomicU32 = AtomicU32::new(0);
+static APP_ABORT_REASON: AtomicU8 = AtomicU8::new(ABORT_NONE);
 
 pub fn init(timg0: TIMG0<'static>, fast_period_ms: u64) {
     let fast_ms = fast_period_ms.max(IDLE_PERIOD_MS);
@@ -48,6 +65,8 @@ pub fn init(timg0: TIMG0<'static>, fast_period_ms: u64) {
 
     let timg0 = TimerGroup::new(timg0);
     let mut timer = PeriodicTimer::new(timg0.timer0);
+    let mut wdt = timg0.wdt;
+    wdt.disable();
 
     critical_section::with(|cs| {
         timer.set_interrupt_handler(on_tick);
@@ -58,6 +77,7 @@ pub fn init(timg0: TIMG0<'static>, fast_period_ms: u64) {
         timer.listen();
 
         TICK_TIMER.borrow_ref_mut(cs).replace(timer);
+        APP_WDT.borrow_ref_mut(cs).replace(wdt);
     });
 }
 
@@ -127,6 +147,53 @@ pub fn clear_usb_rescue_timer() {
     USB_RESCUE_MS.store(0, Ordering::Release);
 }
 
+/// Activa el supervisor de binarios `/bin` y el Hardware Watchdog `MWDT0` (8 s).
+pub fn app_wdt_arm() {
+    APP_STALL_MS.store(0, Ordering::Release);
+    APP_ABORT_REASON.store(ABORT_NONE, Ordering::Release);
+    APP_WDT_ACTIVE.store(true, Ordering::Release);
+    critical_section::with(|cs| {
+        if let Some(wdt) = APP_WDT.borrow_ref_mut(cs).as_mut() {
+            wdt.set_timeout(MwdtStage::Stage0, Duration::from_millis(APP_HW_WDT_MS));
+            wdt.enable();
+            wdt.feed();
+        }
+    });
+}
+
+/// Desactiva el supervisor de binarios `/bin` y el Hardware Watchdog `MWDT0` al salir al shell.
+pub fn app_wdt_disarm() {
+    APP_WDT_ACTIVE.store(false, Ordering::Release);
+    APP_STALL_MS.store(0, Ordering::Release);
+    APP_ABORT_REASON.store(ABORT_NONE, Ordering::Release);
+    critical_section::with(|cs| {
+        if let Some(wdt) = APP_WDT.borrow_ref_mut(cs).as_mut() {
+            wdt.disable();
+        }
+    });
+}
+
+/// Señal de vida cooperativa del binario `/bin` (resetea el contador de congelamiento).
+#[inline]
+pub fn app_heartbeat() {
+    APP_STALL_MS.store(0, Ordering::Release);
+}
+
+#[inline]
+pub fn app_abort_reason() -> u8 {
+    APP_ABORT_REASON.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn request_app_abort(reason: u8) {
+    let _ = APP_ABORT_REASON.compare_exchange(
+        ABORT_NONE,
+        reason,
+        Ordering::AcqRel,
+        Ordering::Relaxed,
+    );
+}
+
 #[inline]
 pub fn has_pending() -> bool {
     MEDIA_TICK_PENDING.load(Ordering::Acquire)
@@ -149,19 +216,46 @@ fn on_tick() {
         IDLE_PERIOD_MS as u32
     };
 
-    // Escape físico irrompible: POWER mantenido >= 3 s reinicia incluso con Core 0 trabado
+    // Supervisor de binarios `/bin`: aborto limpio a 4.5 s, reinicio a 5.5 s, MWDT0 HW a 8 s
+    if APP_WDT_ACTIVE.load(Ordering::Acquire) {
+        let stall = APP_STALL_MS.load(Ordering::Relaxed).saturating_add(step_ms);
+        APP_STALL_MS.store(stall, Ordering::Relaxed);
+        if stall < APP_SOFT_STALL_MS {
+            critical_section::with(|cs| {
+                if let Some(wdt) = APP_WDT.borrow_ref_mut(cs).as_mut() {
+                    wdt.feed();
+                }
+            });
+        } else if stall >= APP_HARD_REBOOT_MS {
+            // Nunca imprimir desde ISR: reinicio silencioso como último recurso si la app deshabilitó IRQs o salió de APP_CODE.
+            system::reboot();
+        } else {
+            request_app_abort(ABORT_WATCHDOG);
+            app_guard::arm_preempt_from_isr();
+        }
+    }
+
+    // Escape físico: POWER >= 1.5 s aborta la app sin reiniciar; >= 3 s reinicia el SoC
     if gpio_irq::is_power_button_held() {
         let held = PWR_HOLD_MS.load(Ordering::Relaxed).saturating_add(step_ms);
         if held >= POWER_HARD_REBOOT_MS {
             system::reboot();
+        }
+        if held >= POWER_SOFT_ABORT_MS && APP_WDT_ACTIVE.load(Ordering::Acquire) {
+            request_app_abort(ABORT_POWER);
+            app_guard::arm_preempt_from_isr();
         }
         PWR_HOLD_MS.store(held, Ordering::Relaxed);
     } else if PWR_HOLD_MS.load(Ordering::Relaxed) != 0 {
         PWR_HOLD_MS.store(0, Ordering::Relaxed);
     }
 
-    // Escape por COM4 (5x Ctrl+C): si Core 0 no bombea poll_once en 500 ms, reinicio seguro
+    // Escape por COM4 (3x Ctrl+C): primero intenta aborto limpio; si no responde en 1 s, reinicia
     if usb_rx::is_rescue_pending() {
+        if APP_WDT_ACTIVE.load(Ordering::Acquire) {
+            request_app_abort(ABORT_USB);
+            app_guard::arm_preempt_from_isr();
+        }
         let elapsed = USB_RESCUE_MS.load(Ordering::Relaxed).saturating_add(step_ms);
         if elapsed >= USB_RESCUE_HARD_REBOOT_MS {
             system::reboot();

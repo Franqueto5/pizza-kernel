@@ -20,6 +20,7 @@ pub type Fd = u32;
 pub enum OpenMode {
     Read,
     WriteTruncate,
+    Append,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +62,9 @@ enum FdSlot {
         name_len: u8,
         writer: Fat32FileWriter,
     },
+    Append {
+        writer: Fat32FileWriter,
+    },
     Dir {
         dir_cluster: u32,
         next_index: u32,
@@ -85,7 +89,7 @@ impl FdTable {
     fn has_active_writer(&self) -> bool {
         self.slots
             .iter()
-            .any(|s| matches!(s, Some(FdSlot::Write { .. })))
+            .any(|s| matches!(s, Some(FdSlot::Write { .. } | FdSlot::Append { .. })))
     }
 
     fn alloc_slot(&self) -> Result<usize, FsError> {
@@ -151,6 +155,34 @@ impl FdTable {
                 });
                 Ok((idx as u32) + 1)
             }
+            OpenMode::Append => {
+                if self.has_active_writer() {
+                    return Err(FsError::Busy);
+                }
+                let bytes = leaf.as_bytes();
+                if bytes.len() > 64 || leaf.eq_ignore_ascii_case("~PIZZADL.PRT") {
+                    return Err(FsError::InvalidName);
+                }
+                if let Some(existing) = find_in_dir(vol, dev, dir_cluster, leaf)? {
+                    if existing.is_dir() {
+                        return Err(FsError::NotAFile);
+                    }
+                    let writer = Fat32FileWriter::open_append(vol, dev, dir_cluster, &existing)?;
+                    self.slots[idx] = Some(FdSlot::Append { writer });
+                    Ok((idx as u32) + 1)
+                } else {
+                    let mut name = [0u8; 64];
+                    name[..bytes.len()].copy_from_slice(bytes);
+                    let writer = Fat32FileWriter::begin(dir_cluster);
+                    self.slots[idx] = Some(FdSlot::Write {
+                        dir_cluster,
+                        name,
+                        name_len: bytes.len() as u8,
+                        writer,
+                    });
+                    Ok((idx as u32) + 1)
+                }
+            }
         }
     }
 
@@ -196,7 +228,7 @@ impl FdTable {
     ) -> Result<usize, FsError> {
         let idx = Self::slot_index(fd)?;
         match self.slots[idx].as_mut() {
-            Some(FdSlot::Write { writer, .. }) => {
+            Some(FdSlot::Write { writer, .. } | FdSlot::Append { writer }) => {
                 writer.write_chunk(vol, dev, data)?;
                 Ok(data.len())
             }
@@ -329,6 +361,57 @@ impl FdTable {
         vol.delete_entry(dev, &entry)
     }
 
+    /// Renombra o mueve un archivo regular (sobrescribiendo atómicamente si el destino existe).
+    pub fn rename<D: BlockDevice>(
+        &mut self,
+        vol: &mut Fat32Volume,
+        dev: &mut D,
+        src_path: &str,
+        dst_path: &str,
+    ) -> Result<(), FsError> {
+        let (src_dir, src_leaf) = resolve_parent(vol, dev, src_path)?;
+        let (dst_dir, dst_leaf) = resolve_parent(vol, dev, dst_path)?;
+        if self.has_active_writer()
+            && (src_leaf.eq_ignore_ascii_case("~PIZZADL.PRT")
+                || dst_leaf.eq_ignore_ascii_case("~PIZZADL.PRT"))
+        {
+            return Err(FsError::Busy);
+        }
+        let src_entry = find_in_dir(vol, dev, src_dir, src_leaf)?.ok_or(FsError::NotFound)?;
+        if src_entry.is_dir() {
+            return Err(FsError::NotAFile);
+        }
+        let existing_dst = find_in_dir(vol, dev, dst_dir, dst_leaf)?;
+        if let Some(d) = existing_dst {
+            if d.is_dir() {
+                return Err(FsError::NotAFile);
+            }
+        }
+        vol.rename_entry(dev, &src_entry, dst_dir, dst_leaf, existing_dst.as_ref())
+    }
+
+    /// Crea un subdirectorio 8.3 (idempotente: retorna `Ok(())` si ya existe como directorio).
+    pub fn mkdir<D: BlockDevice>(
+        &mut self,
+        vol: &mut Fat32Volume,
+        dev: &mut D,
+        path: &str,
+    ) -> Result<(), FsError> {
+        let (parent_cluster, leaf) = resolve_parent(vol, dev, path)?;
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            return Err(FsError::InvalidName);
+        }
+        if let Some(existing) = find_in_dir(vol, dev, parent_cluster, leaf)? {
+            return if existing.is_dir() {
+                Ok(())
+            } else {
+                Err(FsError::NotADir)
+            };
+        }
+        let _ = vol.create_dir_named(dev, parent_cluster, leaf)?;
+        Ok(())
+    }
+
     /// Cierra un descriptor. Si estaba en modo escritura, hace commit atómico del archivo.
     pub fn close<D: BlockDevice>(
         &mut self,
@@ -357,14 +440,21 @@ impl FdTable {
                 }
                 writer.commit(vol, dev, final_name)
             }
+            FdSlot::Append { writer } => writer.finish_append(vol, dev),
         }
     }
 
-    /// Cierra todos los descriptores abiertos (aborta escrituras sin cerrar para evitar archivos corruptos).
+    /// Cierra todos los descriptores abiertos (aborta escrituras sin cerrar y sincroniza appends).
     pub fn close_all<D: BlockDevice>(&mut self, vol: &mut Fat32Volume, dev: &mut D) {
         for slot in &mut self.slots {
-            if let Some(FdSlot::Write { writer, .. }) = slot.take() {
-                let _ = writer.abort(vol, dev);
+            match slot.take() {
+                Some(FdSlot::Write { writer, .. }) => {
+                    let _ = writer.abort(vol, dev);
+                }
+                Some(FdSlot::Append { writer }) => {
+                    let _ = writer.finish_append(vol, dev);
+                }
+                _ => {}
             }
         }
     }
