@@ -1,6 +1,6 @@
 # Contexto técnico y reglas de desarrollo — `pizza-kernel`
 
-**Objetivo:** Microkernel *bare-metal* modular en Rust (`#![no_std]`, `#![no_main]`, edición 2024) para la **Seeed Studio reTerminal D1001** (**ESP32-P4 v1.3 / eco2**), priorizando arquitectura limpia, comprensión de *internals* de SO/hardware, ABI C estable para binarios `/bin` y cero dependencias externas de protocolos o códecs.
+**Objetivo:** Kernel monolítico modular *bare-metal* en Rust (`#![no_std]`, `#![no_main]`, edición 2024) con bus de eventos cooperativo y *sandbox* por hardware RISC-V U-mode/PMP para binarios `/bin`, construido desde cero para la **Seeed Studio reTerminal D1001** (**ESP32-P4 v1.3 / eco2**). Prioriza arquitectura modular (DAG acíclico), comprensión de *internals* de SO/hardware, ABI C estable para `/bin` y cero dependencias externas de protocolos o códecs. (Los drivers, FAT32, display y el stack TCP/IP mínimo corren en M-mode dentro del mismo espacio de direcciones del kernel; el aislamiento hardware U-mode + PMP se aplica a los ejecutables `/bin` en Core 0 y Core 1.)
 
 ---
 
@@ -33,7 +33,7 @@
 4. **Dual-core y `wfi`:** Nunca sostener `critical_section` global cruzando `wfi()` ni a través de I/O bloqueante.
 5. **Rust 2024:** En patrones sobre `&Event` usar `&Event::...`; evitar paréntesis redundantes en `if let` (solo usarlos cuando `let ... else` los requiera).
 6. **Heap de 64 KiB:** Buffers grandes (>1 KiB) de red, audio o video deben vivir en `.bss` (L2MEM) o en su partición dedicada de PSRAM, nunca dentro de structs en el heap de 64 KiB.
-7. **Sincronización de documentación:** En **cada actualización o fase nueva**, actualizar en el mismo parche todos los archivos `.md` del repositorio (`Readme.md`, `Agents.md`, `docs/ABI_V1.md` y `docs/BIN_DEV_GUIDE.md`) manteniendo una única numeración lineal de fases.
+7. **Sincronización de documentación:** En **cada actualización o fase nueva**, actualizar en el mismo parche todos los archivos `.md` del repositorio (`Readme.md`, `Agents.md`, `docs/ABI_V1.md`, `docs/BIN_DEV_GUIDE.md` y, cuando cambie la evidencia de silicio o tests, `docs/HARDWARE_VERIFICATION.md`) manteniendo una única numeración lineal de fases.
 
 ---
 
@@ -87,14 +87,20 @@
   - **Teclado táctil profesional y entrada de texto (`sdk/ui/pizza_keyboard.h`):** `PizzaUiTextInput` (etiqueta, placeholder, modo contraseña `*`, filtro numérico/IP/libre, scroll de cola UTF-8) + `PizzaUiKeyboard` corrigiendo todos los defectos del teclado de consola: hit-test sin zonas muertas, redibujado parcial por tecla (dirty rect acotado), slide-to-correct en `TOUCH_MOVE`, commit al soltar (`TOUCH_UP`), `DEL` UTF-8 con auto-repetición, Shift de 3 estados (`OFF -> ONCE -> CAPS`), 3 layouts (`ALPHA` QWERTY español con `ñ`, `SYMBOLS`, `NUMPAD` 4×4), barra de previsualización integrada con `len/max`/`CLR`/`ESC` (revierte), teclado físico por COM4 y capa Z modal.
   - **Herramientas visuales (`sdk/ui/pizza_extras.h`):** `PizzaUiChart` (1–4 canales en ring buffers `.bss`, grilla punteada, rango fijo o auto-escala, clipping estricto), `PizzaUiToast` (notificación flotante no bloqueante con TTL automático) y `PizzaUiDialog` (modal declarativo en capa Z).
   - **Demo interactiva de 4 pestañas:** `sdk/examples/ui_demo` (`/bin/ui_demo`, 78.8 KB ELF32 W^X, 0 `*UND*`) ejercitando Eventos/Lista, Sliders/Switch/Stepper (con LED real), Teclado/TextInput y Gráfico IMU en vivo + Rotación 0°/90° + 4 paletas + Padding + Modal + Toast.
-- **Fase 37 (actual — Espejo 1-a-1 del SDK UI modular en Rust `sdk/pizza-sdk` + correcciones FFI/Display v2):** Portado completo a Rust 2024 `#![no_std]` (0 heap, 0 crates externos, 0 cambios de ABI, constructores `const fn` para alojar widgets en `.data`/`.bss` sin presionar `APP_STACK`):
+- **Fase 37 (Espejo 1-a-1 del SDK UI modular en Rust `sdk/pizza-sdk` + correcciones FFI/Display v2):** Portado completo a Rust 2024 `#![no_std]` (0 heap, 0 crates externos, 0 cambios de ABI, constructores `const fn` para alojar widgets en `.data`/`.bss` sin presionar `APP_STACK`):
   - **Correcciones base en `sdk/pizza-sdk`:** `ffi.rs` corrige `size_of::<PizzaFsApi>() == 52` + añade `offset_of!` para v2/v3; `lib.rs` corrige `Display` v2 (`PizzaError(ffi::PIZZA_ERR_*)`) y expone `.version()` en `Display`/`Fs`/`Telemetry`/`Net`; nuevo `src/fb.rs` con primitivas 2D RGB565 rotadas (`put_pixel`, `fill_rect`, `draw_rect`, `draw_line`, `draw_hline_dashed`, `fill_circle`, `draw_circle`, `draw_line_thick`, `fill_round_rect`, `draw_round_rect` + variantes clipped), `ClipRect`, `DirtyRect`, `StrBuf<N>` y `crc32`.
   - **Módulo `pizza_sdk::ui` (9 submódulos acíclicos + paraguas `ui/mod.rs`):** `board.rs`, `theme.rs` (4 paletas + `Role`), `layout.rs` (`Rect`, `Insets`, `Grid` con presupuesto estricto, `LayerStack` Z modal), `signal.rs` (`SignalQueue` tipado sin raw pointers + `Timer` sin deriva), `widgets.rs` (`DrawCtx`, Panel/Badge/Header/Label/Progress, `Button`, `List<const N>`), `controls.rs` (`Slider` H/V, `Switch`, `Stepper`, `Segmented`), `keyboard.rs` (`TextInput<const CAP>` + `Keyboard` 3 layouts sin zonas muertas con redibujo parcial por tecla), `extras.rs` (`Chart<const CAP, const MAX_CH>`, `Toast`, `Dialog`) y `app.rs` (`UiApp` con liberación RAII vía `Drop`).
   - **Demo interactiva Rust de 4 pestañas:** `sdk/examples/ui_demo_rs` (`/bin/ui_demo_rs`, `64.9 KiB` ELF32 W^X, 0 `*UND*`, 0 warnings) + `hello_rs` validados en `riscv32imafc-unknown-none-elf`.
+- **Consolidación post-Fase 37 (actual — Hardening, modularización ABI, tests de host 19/19 y evidencia en silicio):**
+  - **Hardening de kernel y red:** contador atómico `DROPPED_EVENTS` en `src/kernel/bus.rs` (expuesto en `info`), guardia de reentrada `dispatching` en `Kernel::dispatch_pending`/`dispatch_immediate`, backoff exponencial RTO (`tcp_rto_ms`, tope `8 s`) en `src/net/sockets.rs`, y corrección de idempotencia/colisión en `Fat32Volume::create_dir` (`src/fs/fat32.rs`).
+  - **Modularización de `src/abi.rs` (92 KB → fachada de 1.5 KB + 7 submódulos acíclicos):** `src/abi/{types,registry,guard,sys_display,sys_fs,sys_net,sys_misc}.rs`, además de `contract.rs`, `elf.rs` (con `validate_elf32_riscv` pura) y `vdso.rs`.
+  - **Suite de 19 tests de host (`x86_64`, sin hardware):** `sdk/pizza-sdk` (`8/8 PASS` en `src/tests.rs`) + `tests/host-tests` (`11/11 PASS` compilando directamente `src/abi/elf.rs`, `src/fs/fat32.rs`, `src/net.rs` y `src/kernel/bus.rs`).
+  - **Precisión documental y evidencia:** alineación de terminología (kernel monolítico modular + sandbox U-mode/PMP; stack TCP/IP embebido mínimo en `.bss`) y registro de logs/métricas reales de ESP32-P4 v1.3 en `docs/HARDWARE_VERIFICATION.md`.
 
 ---
 
 ## Próximos pasos planificados (Fase 38+)
 
-1. **Verificación en hardware de `"uart1"` / RS-485:** Queda en el usuario confirmar pines `PIN_FREE` expuestos, descomentar `drivers::uart1::attach(...)` en `src/main.rs` y validar TX/RX + DE/RE con el periférico real.
-2. **Evaluación futura:** Audio PCM personalizado (`"audio_pcm"` / `IFACE_AUDIO` v2), `"pwm"`/`"spi"`/`"adc"` en `PIN_FREE` y HTTPS/TLS.
+1. **Prueba en placa de `/bin/ui_demo_rs`:** Ejecutar el binario Rust ya compilado (`64.9 KiB`) en el reTerminal D1001 para equiparar su verificación física con `/bin/ui_demo`.
+2. **Verificación en hardware de `"uart1"` / RS-485:** Queda en el usuario confirmar pines `PIN_FREE` expuestos, descomentar `drivers::uart1::attach(...)` en `src/main.rs` y validar TX/RX + DE/RE con el periférico real.
+3. **Evaluación futura:** Audio PCM personalizado (`"audio_pcm"` / `IFACE_AUDIO` v2), `"pwm"`/`"spi"`/`"adc"` en `PIN_FREE` y HTTPS/TLS.

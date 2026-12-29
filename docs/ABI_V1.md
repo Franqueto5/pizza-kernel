@@ -4,9 +4,10 @@ Este documento congela el contrato binario **ABI C v1** entre `pizza-kernel` (ES
 
 - **Estado:** Congelada (`PIZZA_ABI_MAGIC = 0x505A4131`, `PIZZA_ABI_VERSION = 1`).
 - **Archivos normativos:**
-  - `src/abi.rs` — implementación y tablas estáticas del kernel.
+  - `src/abi.rs` — fachada pública de la capa ABI v1.
+  - `src/abi/{types,registry,guard,sys_display,sys_fs,sys_net,sys_misc}.rs` — tipos C ABI, registro de interfaces/dispositivos/pines, `AppExecGuard` y handlers por subsistema.
   - `src/abi/contract.rs` — aserciones en tiempo de compilación (`size_of`, `align_of`, `offset_of!`).
-  - `src/abi/elf.rs` — loader ELF32 RISC-V (`PT_LOAD`, W^X).
+  - `src/abi/elf.rs` — loader ELF32 RISC-V (`PT_LOAD`, W^X) + función pura `validate_elf32_riscv` verificada en host (`tests/host-tests`).
   - `src/abi/vdso.rs` — página vDSO 4 KiB en Flash (`-R-X`) con 70 stubs `ecall` y las 9 vtables C v1.
   - `sdk/pizza_api.h` — cabecera C99/C11 con `_Static_assert` para RV32.
   - `sdk/pizza_app.ld` — *linker script* oficial para binarios `/bin`.
@@ -192,7 +193,7 @@ Todos los structs usan `#[repr(C)]` y alineación de 4 bytes en `riscv32imafc-un
 
 ### 6.9 `IFACE_NET` (`0x0008`, `PizzaNetApi` v3 — retrocompatible con v1 y v2)
 - Los offsets `0..24` (v1) y `24..60` (v2) permanecen congelados (`query_interface(IFACE_NET, 1)` y `query_interface(IFACE_NET, 2)` siguen funcionando sin recompilar).
-- **Extensión append-only v2 (Fase 21 — `query_interface(IFACE_NET, 2)`):** pool estático en `.bss` con **4 sockets TCP** (`2 KiB` RX / **`4 KiB` TX** desde Fase 30, `TCP_TX_CAP = 4096` / MSS TX `440 B` c/u) y **4 sockets UDP** (cola de 4 datagramas × `512 B`, payload TX máximo `458 B`, soporta broadcast `255.255.255.255`). Todos los sockets abiertos se cierran automáticamente en `AppExecGuard::drop`.
+- **Extensión append-only v2 (Fase 21 — `query_interface(IFACE_NET, 2)`):** stack TCP/IP embebido mínimo en `.bss` con **4 sockets TCP** (`2 KiB` RX / **`4 KiB` TX** desde Fase 30, `TCP_TX_CAP = 4096`, MSS TX `440 B`, ventana fija y retransmisión con backoff exponencial RTO hasta `8 s`, sin control de congestión completo) y **4 sockets UDP** (cola de 4 datagramas × `512 B`, payload TX máximo `458 B`, soporta broadcast `255.255.255.255`). Todos los sockets abiertos se cierran automáticamente en `AppExecGuard::drop`.
   - `tcp_connect(ip, port, timeout_ms) -> sock (0..3) | < 0`: si `timeout_ms > 0`, espera cooperativamente hasta `PIZZA_TCP_ESTABLISHED`; si `timeout_ms == 0`, retorna de inmediato en estado `PIZZA_TCP_CONNECTING`.
   - `tcp_send(sock, data, len) -> bytes_queued (>= 0) | < 0`: encola sin bloquear y despacha segmentos de hasta `440 B` con retransmisión automática.
   - `tcp_recv(sock, out, len) -> bytes_read (> 0) | 0 (sin datos aún) | PIZZA_ERR_NOT_READY (EOF) | PIZZA_ERR_IO (RST/abortado)`.

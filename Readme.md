@@ -1,6 +1,8 @@
 # pizza-kernel
 
-Microkernel *bare-metal* modular en Rust (`#![no_std]`, `#![no_main]`, edición 2024) construido desde cero para la **Seeed Studio reTerminal D1001** (**ESP32-P4** revisión de silicio `v1.3`), priorizando arquitectura limpia, comprensión de *internals* de SO/hardware, ABI binaria C estable para apps nativas `/bin` y drivers reutilizables sin crates externos de protocolo o códec.
+Kernel monolítico modular *bare-metal* en Rust (`#![no_std]`, `#![no_main]`, edición 2024) con bus de eventos cooperativo y *sandbox* por hardware RISC-V U-mode/PMP para ejecutables nativos `/bin`, construido desde cero para la **Seeed Studio reTerminal D1001** (**ESP32-P4** revisión de silicio `v1.3`).
+
+> **Alcance arquitectónico real:** Los drivers, FAT32, display/compositor y el stack TCP/IP embebido corren en M-mode dentro del mismo binario del kernel en Core 0, desacoplados por un DAG estricto de módulos (`Slice` + `EventBus`). El aislamiento por hardware (**RISC-V U-mode + 16 entradas PMP + vDSO `ecall`**) aplica a los binarios `/bin` tanto en Core 0 como en trabajos `IFACE_SMP` de Core 1.
 
 ---
 
@@ -28,9 +30,29 @@ Microkernel *bare-metal* modular en Rust (`#![no_std]`, `#![no_main]`, edición 
 
 ---
 
+## Qué corre hoy en la placa (evidencia medida en ESP32-P4 v1.3)
+
+Resumen verificado en hardware real sobre la **reTerminal D1001** (capturas completas de consola `COM4` y pasos reproducibles en [`docs/HARDWARE_VERIFICATION.md`](docs/HARDWARE_VERIFICATION.md)):
+
+| Capacidad | Estado real | Medida / Resultado |
+| :--- | :--- | :--- |
+| Arranque + SMP Core 1 + 21 slices | **Verificado en silicio** | Kernel arriba en `264 ms`, Core 1 en `267 ms` (`stack=8 KiB`), heap inicial `13.5 / 64 KiB` |
+| microSD 4-bit + FAT32 + `/cfg/init.rc` | **Verificado en silicio** | SDXC `64 GB` (`58.2 GiB`) montada automáticamente en `622 ms` |
+| ESP32-C6 Wi-Fi + DHCP + DNS + SNTP → RTC | **Verificado en silicio** | SDIO 4-bit @ 10 MHz (`v2.3.2`), DHCP, DNS `52 ms`, SNTP `12 ms` → RTC PCF8563 actualizado |
+| Display MIPI-DSI 800×1280 + Touch GSL3670 | **Verificado en silicio** | JD9365 `1200 Mbps / 40 MHz` RGB565, FW táctil `22.9 KB` en `963 ms`, Dashboard `1 Hz` |
+| HTTP OTA `wget` → FAT32 | **Verificado en silicio** | `13,720 B` en `89 ms` (~154 KB/s) hacia `/bin` |
+| Video `/vid` AVI MJPEG + Audio ES8311 | **Verificado en silicio** | **`26 fps` a `1280×720` con audio** (commits `c606cdc` → `7bc9341`) |
+| Sandbox HW RISC-V U-mode + 16 PMP (Core 0 + Core 1) | **Verificado en silicio** | **`bin pmp_test` 23/23 PASS** (14/14 Core 0 + 9/9 Core 1 `smp_all`/`smp_loop`) sin reiniciar + `smp ping 134 µs` |
+| Apps `/bin` reales (`/bin/elev_wifi`, `/bin/ui_demo`) | **Verificado en silicio** | `elev_wifi` (`43.9 KB`, UDP+HTTP+SD+PPA) y `ui_demo` (`78.8 KB`, SDK UI C 4 pestañas) probados en placa |
+| Tests unitarios de host (sin hardware) | **Verificado en host (`x86_64`)** | **19/19 PASS** sobre código real (`src/abi/elf.rs`, `src/fs/fat32.rs`, `src/net.rs`, `src/kernel/bus.rs`, `sdk/pizza-sdk`) |
+| `/bin/ui_demo_rs` (demo Rust 4 pestañas) | **Compilado + validado en host** | `64.9 KiB` ELF32 W^X (`0` warnings, validado por `tests_elf`); pendiente ejecución interactiva en placa |
+| `"uart1"` / RS-485 (`src/drivers/uart1.rs`) | **Experimental — NO probado** | Desconectado por defecto (`PIZZA_ERR_NOT_READY`) hasta asignar 2 pines `PIN_FREE` en `src/main.rs` |
+
+---
+
 ## Arquitectura
 
-* **Patrón *Slices + EventBus* con DAG acíclico (0 ciclos):** Cada subsistema implementa `Slice` (`name()`, `on_event(&mut self, event: &Event, bus: &mut EventBus)`). `services/` y `abi/` nunca importan `drivers/` ni `esp_hal`; toda coordinación viaja por `Event` (`<= 72 B`) en `src/kernel/`.
+* **Patrón *Slices + EventBus* con DAG acíclico (0 ciclos):** Cada subsistema implementa `Slice` (`name()`, `on_event(&mut self, event: &Event, bus: &mut EventBus)`). `services/` y `abi/` nunca importan `drivers/` ni `esp_hal`; toda coordinación viaja por `Event` (`<= 72 B`) en `src/kernel/`. `EventBus` (64 slots) lleva contador atómico de eventos descartados (`bus_dropped` en `info`) y `Kernel` protege `dispatch_pending`/`dispatch_immediate` contra reentrada.
 * **ISRs deterministas:** Ninguna interrupción toca el heap ni imprime por consola; solo limpian flags de hardware y actualizan atómicos o *ring buffers* estáticos protegidos con `critical_section::Mutex`.
 * **Mapa fijo de 32 MiB PSRAM (alineado a 64 B, verificado por `const _` en `src/platform/psram.rs`):**
   * `0..4 MiB`: Doble framebuffer MIPI-DSI RGB565 (`FB0` @ `0 MiB`, `FB1` @ `2 MiB`, `2_048_000 B` c/u).
@@ -38,9 +60,9 @@ Microkernel *bare-metal* modular en Rust (`#![no_std]`, `#![no_main]`, edición 
   * `8..16 MiB`: `NET_DL` (staging HTTP `wget`).
   * `16..24 MiB`: `MEDIA_RAW` (imagen/audio crudo o sub-particiones de video + `VIDEO_PCM_RING` de 1 MiB).
   * `24..32 MiB`: `MEDIA_RGB` (2 slots de 4 MiB en video; primeros 2 MiB reutilizados como `APP_SHADOW_FB_OFFSET` estable para apps `/bin`).
-* **Runtime `/bin` y ABI C v1 (`src/abi.rs`, `src/abi/contract.rs`, `docs/ABI_V1.md`):** Loader ELF32 RISC-V estricto (`PT_LOAD`), `argc`/`argv` reales (hasta 16 args), `FdTable` (8 FDs), `PizzaDeviceApi` (`"i2c0"`, `"i2c1"`, `"gpio"`, `"usb_serial"`), `IFACE_NET` v3 (cliente/servidor TCP y UDP no bloqueantes) y SDK en Rust (`sdk/pizza-sdk`) + C/C++ (`sdk/pizza_api.h`, `sdk/pizza_helpers.h` con kit freestanding).
+* **Runtime `/bin` y ABI C v1 (`src/abi.rs`, `src/abi/`, `docs/ABI_V1.md`):** Loader ELF32 RISC-V estricto (`PT_LOAD` W^X), aislamiento hardware RISC-V U-mode + 16 PMP + vDSO `ecall` en Core 0 y Core 1, `argc`/`argv` reales (hasta 16 args), `FdTable` (8 FDs), `PizzaDeviceApi` (`"i2c0"`, `"i2c1"`, `"gpio"`, `"usb_serial"`), `IFACE_NET` v3 y SDK en Rust (`sdk/pizza-sdk`) + C/C++ (`sdk/pizza_api.h`, `sdk/pizza_helpers.h`, `sdk/pizza_ui.h`).
 * **VFS tipado sobre FAT32 (`PIZZAOS`):** 6 carpetas raíz (`/bin`, `/img`, `/aud`, `/vid`, `/cfg`, `/logs`), auto-montaje al arranque y script de inicio `/cfg/init.rc`.
-* **Red y Multimedia sin crates externos:** Stack TCP/IP *bare-metal* (`Eth`, `ARP`, `IPv4`, `UDP`, `DHCP`, `ICMP`, `DNS`, `TCP` cliente + servidor `listen`/`accept`, `HTTP/1.0 wget` + pool de 4 sockets TCP y 4 UDP en `.bss`), auto-reintento Wi-Fi (hasta 4 intentos) y decoders en `src/media/` (`bmp`, `jpeg`, `wav`, `avi` + aceleradores HW JPEG/PPA).
+* **Red y Multimedia sin crates externos:** Stack TCP/IP embebido mínimo en `.bss` (`Eth`, `ARP`, `IPv4`, `UDP`, `DHCP`, `ICMP`, `DNS`, `SNTPv4`, `HTTP/1.0 wget` y pool estático de **4 sockets TCP + 4 UDP**, MSS TX `440 B`, ventana fija y retransmisión con backoff exponencial RTO hasta `8 s`, sin control de congestión completo — dimensionado para OTA, telemetría y servidores/clientes locales), auto-reintento Wi-Fi (hasta 4 intentos) y decoders en `src/media/` (`bmp`, `jpeg`, `wav`, `avi` + aceleradores HW JPEG/PPA).
 
 ---
 
@@ -109,8 +131,13 @@ Microkernel *bare-metal* modular en Rust (`#![no_std]`, `#![no_main]`, edición 
   - **Correcciones FFI/Display v2 + primitivas 2D (`src/ffi.rs`, `src/lib.rs`, `src/fb.rs`):** Aserción RV32 `PizzaFsApi` actualizada a `52 B` con offsets v2/v3, corrección de errores `PizzaError` en `Display` v2, `.version()` en sub-interfaces y módulo `pizza_sdk::fb` (primitivas RGB565 rotadas/clipped, `ClipRect`, `DirtyRect`, `StrBuf<N>`, `crc32`).
   - **Paridad completa en `pizza_sdk::ui` (9 módulos `const`-construibles, 0 heap, 0 raw pointers):** `board`, `theme` (4 paletas), `layout` (`Grid` acotado + `LayerStack` Z), `signal` (`SignalQueue` + `Timer`), `widgets` (`DrawCtx`, `Button`, `List<N>`), `controls` (`Slider` H/V, `Switch`, `Stepper`, `Segmented`), `keyboard` (`TextInput<CAP>` + `Keyboard` 3 layouts sin zonas muertas), `extras` (`Chart<CAP, MAX_CH>`, `Toast`, `Dialog`) y `app` (`UiApp` RAII).
   - **Demo Rust de 4 pestañas:** `sdk/examples/ui_demo_rs` (`/bin/ui_demo_rs`, `64.9 KiB` ELF32 W^X, 0 `*UND*`, 0 warnings) + `hello_rs` validados en `riscv32imafc-unknown-none-elf`.
+- [x] **Consolidación post-Fase 37 — Hardening, modularización ABI, tests de host (19/19) y evidencia en silicio:**
+  - **Hardening y modularización:** contador atómico `bus_dropped` en `EventBus` (visible en `info`), guardia de reentrada en `Kernel::dispatch_pending`/`dispatch_immediate`, backoff exponencial RTO (`1s -> 2s -> 4s -> 8s`) en `src/net/sockets.rs`, corrección de idempotencia/colisión en `Fat32Volume::create_dir` y división de `src/abi.rs` (92 KB) en fachada + 7 submódulos acíclicos (`types`, `registry`, `guard`, `sys_display`, `sys_fs`, `sys_net`, `sys_misc`).
+  - **Tests unitarios de host (sin hardware):** 8/8 PASS en `sdk/pizza-sdk` + 11/11 PASS en `tests/host-tests` compilando directamente `src/abi/elf.rs`, `src/fs/fat32.rs`, `src/net.rs` y `src/kernel/bus.rs`.
+  - **Evidencia y documentación:** registro de logs reales y matriz de estado en `docs/HARDWARE_VERIFICATION.md`.
 
 ### Próximos hitos propuestos
+- [ ] **Prueba interactiva en placa de `/bin/ui_demo_rs`:** Validar en silicio el binario Rust ya compilado (`64.9 KiB`) y verificado por host tests.
 - [ ] **Validación física de `"uart1"` / RS-485:** Confirmar pines `PIN_FREE` expuestos en la placa, conectar `drivers::uart1::attach(...)` en `src/main.rs` y verificar en hardware.
 - [ ] **Evaluación futura:** Audio PCM personalizado (`"audio_pcm"` / `IFACE_AUDIO` v2), `"pwm"`/`"spi"`/`"adc"` en pines `PIN_FREE` y HTTPS/TLS.
 
@@ -144,7 +171,8 @@ Disponibles tanto por **USB-Serial-JTAG** como desde la **terminal táctil** (ge
 ├── Agents.md                # Contexto técnico vivo y reglas de arquitectura para desarrollo
 ├── docs/
 │   ├── ABI_V1.md            # Contrato binario congelado PizzaOS ABI v1 + IFACE_NET v3
-│   └── BIN_DEV_GUIDE.md     # Guía completa de desarrollo de apps /bin en Rust, C y C++17
+│   ├── BIN_DEV_GUIDE.md     # Guía completa de desarrollo de apps /bin en Rust, C y C++17
+│   └── HARDWARE_VERIFICATION.md # Logs reales de ESP32-P4 v1.3, matriz de estado y tests de host
 ├── sdk/
 │   ├── pizza_api.h          # Cabecera C ABI v1 (+ IFACE_NET v3, FS v3, DISPLAY v2, TELEMETRY v2)
 │   ├── pizza_helpers.h      # Helpers header-only C99/C11/C++17 + kit freestanding (0 libc)
@@ -153,19 +181,21 @@ Disponibles tanto por **USB-Serial-JTAG** como desde la **terminal táctil** (ge
 │   ├── pizza_ui.h           # Paraguas del SDK modular de UI (incluye los 9 módulos de sdk/ui/)
 │   ├── ui/                  # board, theme, layout, signal, widgets, controls, keyboard, extras, app
 │   ├── pizza_app.ld         # Linker script W^X para binarios /bin en PSRAM (0x48400000)
-│   ├── pizza-sdk/           # Crate Rust 2024 #![no_std] (ABI v1 + fb 2D + ui modular 1-a-1)
+│   ├── pizza-sdk/           # Crate Rust 2024 #![no_std] (ABI v1 + fb 2D + ui modular + 8 tests host)
 │   └── examples/            # Ejemplos hello_c, hello_rs, pmp_test, ui_demo (C) y ui_demo_rs (Rust)
+├── tests/
+│   └── host-tests/          # Suite de 11 tests de host sobre elf.rs, fat32.rs, net.rs y bus.rs reales
 └── src/
     ├── main.rs              # Bring-up del hardware, arranque de Core 1 y registro de slices
-    ├── abi/                 # contract.rs (guardias RV32), elf.rs (loader W^X) y vdso.rs (página 4 KiB ecall)
-    ├── abi.rs               # Capa ABI C v1, PizzaDeviceApi, IFACE_NET v3 y AppExecGuard
-    ├── kernel/              # EventBus, trait Slice, enum Event, Arbiter y runtime compartido
+    ├── abi/                 # types, registry, guard, sys_{display,fs,net,misc}, contract, elf, vdso
+    ├── abi.rs               # Fachada del módulo ABI v1 y re-exportaciones hacia drivers/main
+    ├── kernel/              # EventBus (con contador de drops), Slice, Event, Arbiter y runtime
     ├── platform/            # app_guard, boot, console, system, timer, memory, psram, smp, usb_rx, cache, irqs
     ├── drivers/             # gpio, i2c, expander, sensors, touch, display, hw_jpeg, hw_ppa,
-    │                        # sdhost, sd, c6/c6_proto, es8311, i2s0, audio
+    │                        # sdhost, sd, c6/c6_proto, es8311, i2s0, audio, uart1 (experimental)
     ├── fs/                  # fat32, vfs, fd (FdTable), video_stream
     ├── gfx/                 # Canvas 2D RGB565, font, layout, dashboard, terminal + teclado
-    ├── net/                 # dns, tcp_http (wget) y sockets (pool TCP cliente/servidor + UDP)
+    ├── net/                 # dns, sntp, tcp_http (wget) y sockets (pool 4 TCP + 4 UDP con RTO backoff)
     ├── media/               # Decoders modulares sin heap (bmp, jpeg, wav, avi)
     └── services/            # shell, compositor, sysmon, dashboard, screen, terminal
 ```
@@ -191,6 +221,20 @@ Disponibles tanto por **USB-Serial-JTAG** como desde la **terminal táctil** (ge
    ```bash
    espflash monitor --port COM4 --no-reset
    ```
+
+---
+
+## Tests de host (sin hardware, 19/19 PASS)
+
+Se pueden ejecutar en la PC sin conectar la placa (sobreescribiendo el target RISC-V por defecto de `.cargo/config.toml` con el triple del host, por ejemplo `x86_64-pc-windows-msvc` en Windows o `x86_64-unknown-linux-gnu` en Linux):
+
+```bash
+# SDK Rust (8 tests): StrBuf, UTF-8, Grid, LayerStack, SignalQueue, Timer, widgets, controls, keyboard
+cargo test --manifest-path sdk/pizza-sdk/Cargo.toml --target x86_64-pc-windows-msvc
+
+# Módulos reales del kernel (11 tests): src/abi/elf.rs, src/fs/fat32.rs, src/net.rs (TCP/UDP/SNTP) y src/kernel/bus.rs
+cargo test --manifest-path tests/host-tests/Cargo.toml --target x86_64-pc-windows-msvc
+```
 
 ---
 

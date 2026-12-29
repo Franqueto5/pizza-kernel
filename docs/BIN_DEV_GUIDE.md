@@ -2,7 +2,7 @@
 
 > **Documento autocontenido para desarrolladores y agentes de IA.**
 >
-> Contiene todo lo necesario para diseñar, compilar y desplegar ejecutables nativos RISC-V (`ELF32`) en **Rust**, **C99/C11** o **C++17** que corren en la PSRAM de **Seeed Studio reTerminal D1001 (ESP32-P4 v1.3)** sobre `pizza-kernel` (actualizado hasta **Fase 37**, numeración unificada).
+> Contiene todo lo necesario para diseñar, compilar y desplegar ejecutables nativos RISC-V (`ELF32`) en **Rust**, **C99/C11** o **C++17** que corren en la PSRAM de **Seeed Studio reTerminal D1001 (ESP32-P4 v1.3)** sobre `pizza-kernel` (actualizado hasta **Fase 37 + consolidación post-Fase 37**, numeración unificada; ver [`docs/HARDWARE_VERIFICATION.md`](HARDWARE_VERIFICATION.md) para la matriz de estado real y tests de host).
 
 ---
 
@@ -281,7 +281,7 @@ if let Some(dev) = app.device() {
     let mut uart = dev.open_uart1()?;
     uart.config(115_200, 8, ffi::UART_PARITY_NONE, ffi::UART_STOP_1)?;
     uart.set_de_re(Some(26))?; // opcional: pin DE/RE RS-485 (None deshabilita)
-    let _ = uart.write(b"   Ä")?;
+    let _ = uart.write(b"\x01\x03\x00\x00\x00\x02\xC4\x0B")?;
     let mut rx = [0u8; 64];
     let n = uart.read(&mut rx)?; // no bloqueante
 }
@@ -535,6 +535,16 @@ Comandos disponibles: `initrc show`, `initrc run`, `initrc stop`, `initrc clear`
 
 ---
 
+### 5.3 Verificación rápida en host (sin hardware)
+
+Antes de subir un binario a la placa, podés ejecutar los tests unitarios de host de `pizza-sdk` (layout/grillas/capas/widgets/teclado/StrBuf) y del loader ELF/FAT32/TCP/EventBus del kernel:
+
+```bash
+cargo test --manifest-path sdk/pizza-sdk/Cargo.toml --target x86_64-pc-windows-msvc
+cargo test --manifest-path tests/host-tests/Cargo.toml --target x86_64-pc-windows-msvc
+```
+
+---
 ## 6. Checklist Rápido Anti-Errores (para otra IA)
 
 - [ ] No usar `std`, `libc` ni crates externos; enlazar siempre con `sdk/pizza_app.ld` (`-fno-pic` en C/C++, `relocation-model=static` en Rust) y `pizza_main` en `.text.pizza_main`.
