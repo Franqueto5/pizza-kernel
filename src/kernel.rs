@@ -26,6 +26,7 @@ pub struct Kernel {
     slices: Vec<(EventMask, Box<dyn Slice>)>,
     exec_hook: Option<ExecHook>,
     dispatching: bool,
+    last_reported_drops: u32,
 }
 
 impl Kernel {
@@ -35,6 +36,7 @@ impl Kernel {
             slices: Vec::new(),
             exec_hook: None,
             dispatching: false,
+            last_reported_drops: 0,
         }
     }
 
@@ -144,12 +146,26 @@ impl Kernel {
             self.bus.emit(Event::ConsoleLogUpdated);
         }
 
-        if !self.bus.is_empty() {
+        let worked = if !self.bus.is_empty() {
             self.dispatch_pending();
             true
         } else {
             false
+        };
+
+        let drops = bus::dropped_events();
+        if drops != self.last_reported_drops {
+            let delta = drops.wrapping_sub(self.last_reported_drops);
+            self.last_reported_drops = drops;
+            console::warn!(
+                "bus",
+                "EventBus lleno: +{} eventos descartados (total={})",
+                delta,
+                drops
+            );
         }
+
+        worked
     }
 
     pub fn run(&mut self) -> ! {

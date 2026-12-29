@@ -1,8 +1,21 @@
+//! Cola cooperativa de eventos (`EventBus`) y trait `Slice`.
+//!
+//! # Contrato de concurrencia (invariante obligatoria)
+//! - **Solo Core 0, fuera de ISR:** `EventBus` (`head`, `tail`, `len` y `BUS_RING`) NO es una
+//!   estructura concurrente ni `Sync`. Únicamente el loop principal de Core 0 (a través de
+//!   `&mut Kernel` / `&mut EventBus`) puede invocar `emit()` y `pop()`.
+//! - **ISRs y Core 1 jamás deben llamar a `emit()`:** las interrupciones y Core 1 empujan a sus
+//!   atómicos o ring buffers dedicados en `crate::platform`, y `Kernel::poll_once()` los drena en
+//!   Core 0 hacia `EventBus`.
+//! - **Cero I/O y cero locks en `emit()`:** si la cola está llena, `emit()` solo incrementa el
+//!   contador atómico `DROPPED_EVENTS` (nunca imprime por consola ni toma locks, evitando
+//!   reentrancia con `console::log` / `Event::ConsoleLogUpdated`).
+
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::kernel::{Event, EventMask};
-use crate::platform::console;
+use crate::platform::smp;
 
 const MAX_QUEUE_LEN: usize = 64;
 
@@ -24,6 +37,7 @@ pub trait Slice {
     fn on_event(&mut self, event: &Event, bus: &mut EventBus);
 }
 
+/// Bus de eventos FIFO de 64 slots, **exclusivo de Core 0 y fuera de ISR**.
 pub struct EventBus {
     head: usize,
     tail: usize,
@@ -43,15 +57,19 @@ impl EventBus {
         }
     }
 
+    /// Encola un evento en el ring buffer de Core 0 (solo Core 0, fuera de ISR).
+    ///
+    /// Si la cola está llena descarta el evento e incrementa `DROPPED_EVENTS` de forma
+    /// lock-free sin imprimir ni disparar callbacks reentrantes; `Kernel::poll_once()`
+    /// reporta el acumulado una vez drenada la cola.
     pub fn emit(&mut self, event: Event) {
+        debug_assert_eq!(
+            smp::hart_id(),
+            0,
+            "EventBus::emit() solo puede llamarse desde Core 0 fuera de ISR"
+        );
         if self.len >= MAX_QUEUE_LEN {
-            let dropped = DROPPED_EVENTS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            console::warn!(
-                "bus",
-                "Cola llena ({}), descartando evento (total={})",
-                MAX_QUEUE_LEN,
-                dropped
-            );
+            DROPPED_EVENTS.fetch_add(1, Ordering::Relaxed);
             return;
         }
         unsafe {

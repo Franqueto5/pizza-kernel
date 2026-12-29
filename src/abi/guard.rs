@@ -17,6 +17,7 @@ use crate::platform::{
     smp, system, timer, usb_rx,
 };
 
+use super::bounds::{self, AppMemMap};
 use super::elf;
 use super::registry::{FS_BACKEND, close_all_devices, release_all_app_pins};
 use super::sys_net::dispatch_sock_op;
@@ -56,39 +57,6 @@ static mut APP_STACK: AppStack = AppStack {
 };
 static APP_JMP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Mapa de rangos de memoria válidos para la app `/bin` en ejecución (validación estricta ABI
-/// y base directa de las regiones PMP para Etapa 2 en U-mode).
-#[derive(Clone, Copy)]
-pub(super) struct AppMemMap {
-    pub(super) active: bool,
-    pub(super) load_min: usize,
-    pub(super) load_max: usize,
-    pub(super) exec_min: usize,
-    pub(super) exec_max: usize,
-    pub(super) rw_min: usize,
-    pub(super) rw_max: usize,
-    pub(super) stack_guard_end: usize,
-    pub(super) stack_usable_top: usize,
-    pub(super) stack_end: usize,
-}
-
-impl AppMemMap {
-    const fn empty() -> Self {
-        Self {
-            active: false,
-            load_min: 0,
-            load_max: 0,
-            exec_min: 0,
-            exec_max: 0,
-            rw_min: 0,
-            rw_max: 0,
-            stack_guard_end: 0,
-            stack_usable_top: 0,
-            stack_end: 0,
-        }
-    }
-}
-
 static APP_MEM_MAP: Mutex<RefCell<AppMemMap>> = Mutex::new(RefCell::new(AppMemMap::empty()));
 
 fn set_app_mem_map(map: AppMemMap) {
@@ -101,106 +69,37 @@ pub(super) fn current_app_mem_map() -> AppMemMap {
     critical_section::with(|cs| *APP_MEM_MAP.borrow_ref(cs))
 }
 
-#[inline]
-fn range_inside(start: usize, end: usize, r_start: usize, r_end: usize) -> bool {
-    r_start < r_end && start >= r_start && end <= r_end
-}
-
 /// Valida que `[addr .. addr + len)` esté alineado a `align`, no desborde aritmética y pertenezca
 /// íntegramente a una región legítima de la app (`APP_CODE`, `APP_HEAP`, `APP_STACK` o `APP_SHADOW_FB`).
 pub(super) fn validate_app_range(addr: usize, len: usize, align: usize, writable: bool) -> bool {
-    if len == 0 {
-        return true;
-    }
-    if addr == 0 || len > (isize::MAX as usize) {
-        return false;
-    }
-    if align > 1 && (addr & (align - 1)) != 0 {
-        return false;
-    }
-    let Some(end) = addr.checked_add(len) else {
-        return false;
-    };
-
     let m = current_app_mem_map();
-    if !m.active {
-        return false;
-    }
-
-    // 1) Stack aislado de la app (zona de lectura incluye argv; escritura excluye argv y zona roja)
-    let stack_top = if writable {
-        m.stack_usable_top
-    } else {
-        m.stack_end
-    };
-    if range_inside(addr, end, m.stack_guard_end, stack_top) {
-        return true;
-    }
-
-    // 2) Imagen ELF cargada en APP_CODE (W^X respetado cuando el ELF separa RX y RW)
-    if writable {
-        if range_inside(addr, end, m.rw_min, m.rw_max) {
-            return true;
-        }
-    } else if range_inside(addr, end, m.load_min, m.load_max) {
-        return true;
-    }
-
-    // 3) Arena heap asignada de la app en PSRAM (`6..8 MiB`)
-    let heap_base = app_arena::heap_base();
-    let heap_used = app_arena::used();
-    if heap_base != 0 && heap_used > 0 {
-        if let Some(heap_end) = heap_base.checked_add(heap_used) {
-            if range_inside(addr, end, heap_base, heap_end) {
-                return true;
-            }
-        }
-    }
-
-    // 4) Shadow framebuffer RGB565 (`APP_SHADOW_FB_OFFSET`), solo si la app adquirió pantalla
-    if runtime::display::is_app_active() {
+    let shadow_fb = if runtime::display::is_app_active() {
         let pbase = psram::base();
         if pbase != 0 {
             let fb_start = pbase + psram::map::APP_SHADOW_FB_OFFSET;
-            let fb_end = fb_start + psram::map::FB_BYTES;
-            if range_inside(addr, end, fb_start, fb_end) {
-                return true;
-            }
+            Some((fb_start, fb_start + psram::map::FB_BYTES))
+        } else {
+            None
         }
-    }
-
-    false
+    } else {
+        None
+    };
+    bounds::validate_app_range_with(
+        &m,
+        app_arena::heap_base(),
+        app_arena::used(),
+        shadow_fb,
+        addr,
+        len,
+        align,
+        writable,
+    )
 }
 
 /// Bloquea por política de seguridad escrituras/borrados/renombrados desde apps `/bin`
 /// sobre `/bin/*` y `/cfg/init.rc` (los comandos del shell del kernel siguen sin restricción).
 pub(super) fn is_protected_app_fs_write_path(path: &str) -> bool {
-    let trimmed = path.trim().trim_matches('/');
-    if trimmed.is_empty() {
-        return true;
-    }
-    let mut segs = trimmed.split('/').filter(|s| !s.is_empty());
-    let Some(first) = segs.next() else {
-        return true;
-    };
-    if first.eq_ignore_ascii_case("bin") {
-        return true;
-    }
-    let second = segs.next();
-    let third = segs.next();
-    if first.eq_ignore_ascii_case("cfg")
-        && second.is_some_and(|s| s.eq_ignore_ascii_case("init.rc"))
-        && third.is_none()
-    {
-        return true;
-    }
-    // Bloquear nombres especiales o traversal
-    for seg in trimmed.split('/') {
-        if seg == ".." || seg.eq_ignore_ascii_case("~PIZZADL.PRT") {
-            return true;
-        }
-    }
-    false
+    bounds::is_protected_app_fs_write_path(path)
 }
 
 /// Punto seguro de control cooperativo (llamar fuera de critical_section/RefCell):

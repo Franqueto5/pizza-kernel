@@ -5,8 +5,9 @@ use crate::kernel::{
     CompositorCommand, DisplayCommand, Event, Orientation,
     runtime::{self, AppSurface},
 };
-use crate::platform::app_guard;
+use crate::platform::{app_guard, psram};
 
+use super::bounds;
 use super::guard::*;
 use super::types::*;
 // --- Display / GFX ---
@@ -309,31 +310,28 @@ pub(crate) extern "C" fn abi_gfx_blit_rgb565(
                 PIZZA_ERR_NO_PERM
             };
         }
-        let stride = if src_stride_px == 0 {
-            w as usize
-        } else {
-            src_stride_px as usize
-        };
-        if stride < w as usize {
-            return PIZZA_ERR_INVALID;
-        }
-        let Some(total_px) = stride.checked_mul(h as usize) else {
+        let Some((stride, total_px)) = bounds::check_blit_bounds(w, h, src_stride_px) else {
             return PIZZA_ERR_INVALID;
         };
         if !runtime::display::is_app_active() {
             return PIZZA_ERR_NO_PERM;
         }
-        // Validación estricta de rango y alineación (u16) ANTES de entregar puntero a PPA 2D-DMA CH1
-        let Some(src) = (unsafe { typed_slice_from_c(src_ptr, total_px) }) else {
+        let total_bytes = total_px * 2;
+        // Validación estricta de rango y alineación (u16) ANTES de leer memoria del usuario
+        if !validate_app_range(
+            src_ptr as usize,
+            total_bytes,
+            core::mem::align_of::<u16>(),
+            false,
+        ) {
             return PIZZA_ERR_INVALID;
-        };
+        }
         let surf = runtime::display::surface();
         if surf.ready == 0 || surf.fb_ptr.is_null() {
             return PIZZA_ERR_NOT_READY;
         }
         let orient = code_to_orient(surf.orientation).unwrap_or(Orientation::Portrait0);
         let fb_bytes = PANEL_W * PANEL_H * 2;
-        let fb = unsafe { core::slice::from_raw_parts_mut(surf.fb_ptr as *mut u8, fb_bytes) };
 
         let (lw, lh) = match orient {
             Orientation::Landscape90 | Orientation::Landscape270 => (PANEL_H as i32, PANEL_W as i32),
@@ -350,21 +348,57 @@ pub(crate) extern "C" fn abi_gfx_blit_rgb565(
         let sy0 = (y0 - dst_y) as usize;
         let copy_w = (x1 - x0) as usize;
         let copy_h = (y1 - y0) as usize;
+        let copy_px = copy_w * copy_h;
+        let copy_bytes = copy_px * 2;
 
-        if copy_w.saturating_mul(copy_h).saturating_mul(2) >= 4096
-            && (src_ptr as usize & 3) == 0
-        {
-            if let Some((px, py, _, _)) =
-                logical_rect_to_phys(orient, x0, y0, copy_w as i32, copy_h as i32)
+        // Todo acceso PPA 2D-DMA CH1 (y cualquier blit que solape `APP_SHADOW_FB`) pasa por el
+        // bounce buffer `APP_DMA_BOUNCE` del kernel (26..28 MiB PSRAM, fuera de `pmp11` / U-mode):
+        // así ningún puntero de usuario llega jamás a un descriptor DMA ni genera aliasing UB.
+        let overlaps_fb =
+            bounds::ranges_overlap(src_ptr as usize, total_bytes, surf.fb_ptr as usize, fb_bytes);
+        let want_ppa = copy_bytes >= 4096;
+
+        if want_ppa || overlaps_fb {
+            if let Some(bounce) =
+                unsafe { psram::slice_at(psram::map::APP_DMA_BOUNCE_OFFSET, copy_bytes) }
             {
-                if runtime::display::ppa_blit_rect(
-                    src, stride, sx0, sy0, copy_w, copy_h, fb, PANEL_W, PANEL_H, px, py, orient,
-                ) {
-                    return PIZZA_OK;
+                unsafe {
+                    let dst_u16 = bounce.as_mut_ptr() as *mut u16;
+                    for row in 0..copy_h {
+                        let src_row = src_ptr.add((sy0 + row) * stride + sx0);
+                        let dst_row = dst_u16.add(row * copy_w);
+                        core::ptr::copy_nonoverlapping(src_row, dst_row, copy_w);
+                    }
                 }
+                let bounce_u16 =
+                    unsafe { core::slice::from_raw_parts(bounce.as_ptr() as *const u16, copy_px) };
+                let fb = unsafe { core::slice::from_raw_parts_mut(surf.fb_ptr as *mut u8, fb_bytes) };
+
+                if want_ppa {
+                    if let Some((px, py, _, _)) =
+                        logical_rect_to_phys(orient, x0, y0, copy_w as i32, copy_h as i32)
+                    {
+                        if runtime::display::ppa_blit_rect(
+                            bounce_u16, copy_w, 0, 0, copy_w, copy_h, fb, PANEL_W, PANEL_H, px, py,
+                            orient,
+                        ) {
+                            return PIZZA_OK;
+                        }
+                    }
+                }
+
+                let mut canvas = Canvas::new(fb, PANEL_W, PANEL_H, orient);
+                canvas.blit_rgb565(x0, y0, copy_w as i32, copy_h as i32, bounce_u16, copy_w);
+                return PIZZA_OK;
+            }
+            if overlaps_fb {
+                return PIZZA_ERR_NOT_READY;
             }
         }
 
+        // Fallback CPU para sprites pequeños (< 4 KiB) disjuntos de `APP_SHADOW_FB` (sin DMA)
+        let src = unsafe { core::slice::from_raw_parts(src_ptr, total_px) };
+        let fb = unsafe { core::slice::from_raw_parts_mut(surf.fb_ptr as *mut u8, fb_bytes) };
         let mut canvas = Canvas::new(fb, PANEL_W, PANEL_H, orient);
         canvas.blit_rgb565(dst_x, dst_y, w, h, src, stride);
         PIZZA_OK

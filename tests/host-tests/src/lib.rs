@@ -55,6 +55,9 @@ pub mod platform {
     }
 
     pub mod smp {
+        pub fn hart_id() -> u32 {
+            0
+        }
         pub fn request_icache_invalidate() {}
     }
 }
@@ -163,6 +166,9 @@ pub mod kernel {
 pub mod abi {
     pub type PizzaEntryFn = extern "C" fn(usize, i32, *const *const u8) -> i32;
 
+    #[path = "../../../../src/abi/bounds.rs"]
+    pub mod bounds;
+
     #[path = "../../../../src/abi/elf.rs"]
     pub mod elf;
 }
@@ -246,6 +252,8 @@ pub mod fs {
 #[path = "../../../src/net.rs"]
 pub mod net;
 
+#[cfg(test)]
+mod tests_abi;
 #[cfg(test)]
 mod tests_bus;
 #[cfg(test)]

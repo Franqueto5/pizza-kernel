@@ -49,12 +49,15 @@ pub mod map {
     pub const VIDEO_PCM_RING_CAP: usize = 1024 * 1024;
 
     // 24..32 MiB: Superficie decodificada para Display (2 slots de 4 MiB en video)
-    // Mientras corre una app `/bin` (sin video activo), los primeros 2 MiB actúan como
-    // shadow framebuffer estable (`APP_SHADOW_FB_OFFSET`) para abstraer el ping-pong FB0/FB1.
+    // Mientras corre una app `/bin` (sin video activo):
+    // - 24..26 MiB: shadow framebuffer estable (`APP_SHADOW_FB_OFFSET`, mapeado en `pmp11`)
+    // - 26..28 MiB: bounce buffer DMA exclusivo del kernel (`APP_DMA_BOUNCE_OFFSET`, fuera de PMP U-mode)
     pub const MEDIA_RGB_OFFSET: usize = 24 * 1024 * 1024;
     pub const MEDIA_RGB_MAX: usize = 8 * 1024 * 1024;
     pub const MEDIA_RGB_SLOT_BYTES: usize = 4 * 1024 * 1024;
     pub const APP_SHADOW_FB_OFFSET: usize = MEDIA_RGB_OFFSET;
+    pub const APP_DMA_BOUNCE_OFFSET: usize = MEDIA_RGB_OFFSET + 2 * 1024 * 1024;
+    pub const APP_DMA_BOUNCE_MAX: usize = 2 * 1024 * 1024;
 
     // Invariantes verificadas en tiempo de compilación (C1-03)
     const _: () = {
@@ -84,6 +87,10 @@ pub mod map {
         assert!(MEDIA_RGB_SLOT_BYTES * 2 <= MEDIA_RGB_MAX);
         assert!(APP_SHADOW_FB_OFFSET % 64 == 0);
         assert!(APP_SHADOW_FB_OFFSET + FB_BYTES <= MEDIA_RGB_OFFSET + MEDIA_RGB_MAX);
+        assert!(APP_DMA_BOUNCE_OFFSET % 64 == 0);
+        assert!(APP_SHADOW_FB_OFFSET + 2 * 1024 * 1024 <= APP_DMA_BOUNCE_OFFSET);
+        assert!(APP_DMA_BOUNCE_MAX >= FB_BYTES);
+        assert!(APP_DMA_BOUNCE_OFFSET + APP_DMA_BOUNCE_MAX <= MEDIA_RGB_OFFSET + MEDIA_RGB_MAX);
         assert!(MEDIA_RGB_OFFSET + MEDIA_RGB_MAX <= TOTAL_BYTES);
     };
 }
