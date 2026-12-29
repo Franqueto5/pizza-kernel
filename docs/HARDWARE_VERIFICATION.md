@@ -19,7 +19,7 @@ Este documento registra con precisión **qué corre hoy en silicio real** (con s
 | Display MIPI-DSI 800×1280 RGB565 + Touch GSL3670 + Dashboard | **Verificado en silicio** | JD9365 ID `93 65 04` (1200 Mbps / 40 MHz), FW GSL3670 `22,935 B` en `963 ms` (`0xB0 = 5A 5A 5A 5A OK`), Dashboard `1 Hz` |
 | Audio ES8311 + I2S0 + Video `/vid` AVI MJPEG (HW JPEG + PPA) | **Verificado en silicio** | `12 fps` inicial (commit `c606cdc`) → **`26 fps` a `1280×720` con audio** (commit `7bc9341`) |
 | Sandbox HW RISC-V U-mode + 16 PMP + vDSO `ecall` (Core 0 + Core 1) | **Verificado en silicio** | `pmp` audita ambos cores (`gran=128 B`); **`bin pmp_test` 23/23 PASS** (14/14 Core 0 + 9/9 Core 1 `smp_all`/`smp_loop`) sin reiniciar + `smp ping 134 µs` |
-| Frontera DMA (`APP_DMA_BOUNCE` en PPA + `bin pmp_test dma`) | **Compilado y validado en host** *(pendiente de ejecución en placa)* | 0 punteros de usuario en los 5 motores DMA; `tests_abi` PASS en host y ELF `pmp_test` (`17.9 KB` W^X) validado por `tests_elf` |
+| Frontera DMA (`APP_DMA_BOUNCE` en PPA + `bin pmp_test dma`) | **Verificado en silicio** | **`bin pmp_test dma` 21/21 PASS** en `182 ms` (`stack=192/24544 B`, 0 fallos): 19 rechazos `rc=-1` (PPA/FS/Net/Device) + blit 8 KiB align 2 B y auto-blit vía `APP_DMA_BOUNCE`; `tests_abi` PASS en host |
 | Binario existente `/bin/elev_wifi` bajo U-mode + PMP | **Verificado en silicio** | `43,940 B` ELF32 W^X corriendo sin recompilar (UDP:5005 + HTTP:80 + SD CRC32 + PPA) |
 | SDK UI modular C/C++ (`/bin/ui_demo`, 4 pestañas) | **Verificado en silicio** | `78.8 KB` ELF32 W^X probado en pantalla táctil (lista, sliders/LED, teclado 3 layouts, gráfico IMU, rotación 0°/90°, 4 temas) |
 | SDK UI modular Rust (`/bin/ui_demo_rs`, 4 pestañas) | **Compilado y validado en host** *(pendiente de ejecución en placa)* | `64.9 KiB` ELF32 W^X (`0` warnings, `0 *UND*`), ELF validado por `tests_elf` y lógica UI por `pizza-sdk` (8/8 PASS) |
@@ -41,7 +41,7 @@ El PMP de RISC-V solo protege accesos originados por los cores CPU, no los maest
 | **MIPI-DSI VDMA** + `present`/`present_rect` | `src/drivers/display.rs` | **No** | Recibe offsets/rectángulos enteros acotados; copia únicamente entre particiones fijas (`APP_SHADOW_FB` → `FB0`/`FB1`). |
 | **PPA SRM** (`2D-DMA CH1`) en `disp->blit_rgb565` | `src/abi/sys_display.rs` + `src/drivers/hw_ppa.rs` | **No** | `abi_gfx_blit_rgb565` valida `src_ptr` vía `src/abi/bounds.rs` y copia el rectángulo recortado a `APP_DMA_BOUNCE` (`26..28 MiB` PSRAM, **fuera de `pmp11`**, inaccesible en U-mode en Core 0 y Core 1) antes de lanzar 2D-DMA CH1. También elimina el aliasing UB si `src_ptr` solapa `APP_SHADOW_FB`. |
 
-Para verificar la frontera DMA en silicio tras flashear el kernel actualizado y subir el nuevo `sdk/examples/pmp_test/pmp_test` (`17,876 B`), ejecutar en `COM4`:
+Para reproducir la verificación de frontera DMA en placa tras `disp init`:
 
 ```text
 disp init
@@ -142,6 +142,38 @@ bin pmp_test smp_loop
 
 smp ping
 [ 1136416 ms][INFO][smp] IPC ping #1 -> OK (RTT=134 us, reply=0xA5A55A5B)
+```
+
+### 3.4 Suite de frontera DMA / ABI (`bin pmp_test dma` — 21/21 PASS en silicio)
+
+```text
+bin pmp_test dma
+[  109445 ms][INFO][fs] [EXEC] /bin/PMP_TEST (17876 B, firma=ELF) cargado a PSRAM en 2 ms -> Loader
+[  109448 ms][INFO][exec] Ejecutando '/bin/PMP_TEST' en U-mode + PMP (argc=2, entry=0x48400000, segs=2, 0x48400000..0x48403014, 12308 B, W^X=SI, wp=HW)
+[  109449 ms][INFO][pmp_test] === Suite frontera DMA / ABI (PPA + FS + Net + Device) ===
+[  109514 ms][INFO][pmp_test] [PASS] PPA blit rechaza L2MEM kernel (0x4FF40000) (rc=-1)
+[  109515 ms][INFO][pmp_test] [PASS] PPA blit rechaza Flash kernel (0x40000000) (rc=-1)
+[  109515 ms][INFO][pmp_test] [PASS] PPA blit rechaza FB0 HW (0x48000000) (rc=-1)
+[  109516 ms][INFO][pmp_test] [PASS] PPA blit rechaza APP_DMA_BOUNCE (0x49A00000) (rc=-1)
+[  109516 ms][INFO][pmp_test] [PASS] PPA blit rechaza MMIO (0x50000000) (rc=-1)
+[  109517 ms][INFO][pmp_test] [PASS] PPA blit rechaza stride < w (rc=-1)
+[  109518 ms][INFO][pmp_test] [PASS] PPA blit rechaza overflow stride*h*2 (rc=-1)
+[  109520 ms][INFO][pmp_test] [PASS] PPA blit 8 KiB por APP_DMA_BOUNCE (align 2 B) (rc=0)
+[  109521 ms][INFO][pmp_test] [PASS] PPA auto-blit solapado en APP_SHADOW_FB via bounce (rc=0)
+[  109621 ms][INFO][pmp_test] [PASS] FS/IDMAC read rechaza L2MEM kernel (rc=-1)
+[  109622 ms][INFO][pmp_test] [PASS] FS/IDMAC read rechaza FB0 HW (rc=-1)
+[  109623 ms][INFO][pmp_test] [PASS] FS/IDMAC read rechaza APP_DMA_BOUNCE (rc=-1)
+[  109623 ms][INFO][pmp_test] [PASS] FS/IDMAC read rechaza .text W^X (rc=-1)
+[  109624 ms][INFO][pmp_test] [PASS] FS/IDMAC write rechaza L2MEM kernel (rc=-1)
+[  109625 ms][INFO][pmp_test] [PASS] Net/C6 tcp_send rechaza L2MEM kernel (rc=-1)
+[  109625 ms][INFO][pmp_test] [PASS] Net/C6 tcp_recv rechaza L2MEM kernel (rc=-1)
+[  109626 ms][INFO][pmp_test] [PASS] Net/C6 udp_send_to rechaza L2MEM kernel (rc=-1)
+[  109627 ms][INFO][pmp_test] [PASS] Net/C6 udp_recv_from rechaza L2MEM kernel (rc=-1)
+[  109627 ms][INFO][pmp_test] [PASS] Device ioctl rechaza L2MEM kernel (rc=-1)
+[  109628 ms][INFO][pmp_test] [PASS] Device read rechaza L2MEM kernel (rc=-1)
+[  109628 ms][INFO][pmp_test] [PASS] Device write rechaza L2MEM kernel (rc=-1)
+[  109629 ms][INFO][pmp_test] Resultado suite DMA/ABI: TODOS PASS (0 fallos)
+[  109632 ms][INFO][exec] '/bin/PMP_TEST' termino con codigo 0 (182 ms, stack=192/24544 B)
 ```
 
 ---

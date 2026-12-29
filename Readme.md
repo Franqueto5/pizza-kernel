@@ -15,12 +15,13 @@ Kernel monolítico modular *bare-metal* en Rust (`#![no_std]`, `#![no_main]`, ed
 | HTTP OTA `wget` → FAT32 | **Verificado en silicio** | `13,720 B` en `89 ms` (~154 KB/s) directo a `/bin` |
 | Video `/vid` AVI MJPEG + Audio ES8311 | **Verificado en silicio** | **`26 fps` a `1280×720` con audio** (`hw_jpeg` + `hw_ppa` + `I2S0`) |
 | Sandbox CPU U-mode + 16 PMP (Core 0 + Core 1) | **Verificado en silicio** | **`bin pmp_test` 23/23 PASS** sin reiniciar + `smp ping 134 µs` |
+| Frontera DMA / ABI (PPA + FS + Net + Device) | **Verificado en silicio** | **`bin pmp_test dma` 21/21 PASS** en `182 ms` (`APP_DMA_BOUNCE` + `sdhost::DMA_BUF`) |
 | Apps `/bin` reales (`/bin/elev_wifi`, `/bin/ui_demo`) | **Verificado en silicio** | `elev_wifi` (`43.9 KB`, UDP+HTTP+SD+PPA) y `ui_demo` (`78.8 KB`, UI C 4 pestañas) |
 | Tests unitarios de host (sin hardware) | **Verificado en host (`x86_64`)** | **21/21 PASS** sobre `bounds.rs`, `elf.rs`, `fat32.rs`, `net.rs`, `bus.rs` y `pizza-sdk` |
 
 ### Qué NO está probado todavía y límites conocidos
 
-- **Pendiente de ejecución en placa (compilado y validado en host):** `/bin/ui_demo_rs` (`64.9 KiB` ELF32 Rust) y la nueva sub-suite `bin pmp_test dma` (`17.9 KiB` ELF32 C, frontera PPA/FS/Net/Device).
+- **Pendiente de ejecución en placa (compilado y validado en host):** `/bin/ui_demo_rs` (`64.9 KiB` ELF32 Rust, validado por `tests_elf` y `pizza-sdk`).
 - **Experimental / NO probado en hardware:** `"uart1"` / RS-485 (`src/drivers/uart1.rs`), desconectado por defecto (`PIZZA_ERR_NOT_READY`) hasta asignar 2 pines `PIN_FREE` en `src/main.rs`.
 - **Stack de red de laboratorio (solo LAN):** pool estático en `.bss` de 4 TCP + 4 UDP, MSS `440 B`, ventana fija, backoff RTO hasta `8 s`, sin TLS ni control de congestión completo. Sirve para OTA/telemetría en LAN local; **no es una frontera de seguridad de red**.
 

@@ -93,7 +93,7 @@
   - **Demo interactiva Rust de 4 pestañas:** `sdk/examples/ui_demo_rs` (`/bin/ui_demo_rs`, `64.9 KiB` ELF32 W^X, 0 `*UND*`, 0 warnings) + `hello_rs` validados en `riscv32imafc-unknown-none-elf`.
 - **Consolidación post-Fase 37 (actual — Hardening, frontera DMA, modularización ABI, tests de host 21/21 e higiene):**
   - **Hardening de kernel y red:** `EventBus` documentado y validado con contrato `"solo Core 0, fuera de ISR"`, `DROPPED_EVENTS` sin `console::warn!` dentro de `emit()` (reporte agregado en `Kernel::poll_once()` y en `info`), guardia de reentrada `dispatching` en `Kernel::dispatch_pending`/`dispatch_immediate`, backoff exponencial RTO (`tcp_rto_ms`, tope `8 s`) en `src/net/sockets.rs`, y corrección de idempotencia/colisión en `Fat32Volume::create_dir` (`src/fs/fat32.rs`).
-  - **Cierre total de la frontera DMA:** `APP_DMA_BOUNCE_OFFSET` (`26..28 MiB` PSRAM, fuera de `pmp11`/U-mode) para staging obligatorio en `abi_gfx_blit_rgb565` (cero punteros de usuario en los 5 motores DMA del P4 y eliminación del aliasing UB sobre `APP_SHADOW_FB`), módulo puro `src/abi/bounds.rs` y suite `bin pmp_test dma` (`sdk/examples/pmp_test`).
+  - **Cierre total de la frontera DMA:** `APP_DMA_BOUNCE_OFFSET` (`26..28 MiB` PSRAM, fuera de `pmp11`/U-mode) para staging obligatorio en `abi_gfx_blit_rgb565` (cero punteros de usuario en los 5 motores DMA del P4 y eliminación del aliasing UB sobre `APP_SHADOW_FB`), módulo puro `src/abi/bounds.rs` y suite `bin pmp_test dma` verificada **21/21 PASS en silicio real** (`182 ms`, `stack=192/24544 B`).
   - **Modularización de `src/abi.rs` (92 KB → fachada de 1.5 KB + submódulos acíclicos):** `src/abi/{types,bounds,registry,guard,sys_display,sys_fs,sys_net,sys_misc,contract,elf,vdso}.rs`.
   - **Suite de 21 tests de host (`x86_64`, sin hardware):** `sdk/pizza-sdk` (`8/8 PASS` en `src/tests.rs`) + `tests/host-tests` (`13/13 PASS` compilando directamente `src/abi/{bounds,elf}.rs`, `src/fs/fat32.rs`, `src/net.rs` y `src/kernel/bus.rs`).
   - **Higiene y evidencia:** `.cargo/config.toml` con puerto auto-detectado, `Readme.md` conciso orientado a evidencia (~7 KB), historial completo movido a `docs/CHANGELOG.md` y matriz de evidencia + auditoría de los 5 motores DMA en `docs/HARDWARE_VERIFICATION.md`.
@@ -102,6 +102,6 @@
 
 ## Próximos pasos planificados (Fase 38+)
 
-1. **Pruebas en placa de `bin pmp_test dma` y `/bin/ui_demo_rs`:** Ejecutar en el reTerminal D1001 los dos binarios ya compilados y validados en host para cerrar su evidencia en silicio.
+1. **Prueba en placa de `/bin/ui_demo_rs`:** Ejecutar en el reTerminal D1001 el binario Rust ya compilado (`64.9 KiB`) y validado en host para cerrar su evidencia en silicio.
 2. **Verificación en hardware de `"uart1"` / RS-485:** Queda en el usuario confirmar pines `PIN_FREE` expuestos, descomentar `drivers::uart1::attach(...)` en `src/main.rs` y validar TX/RX + DE/RE con el periférico real.
 3. **Evaluación futura:** Audio PCM personalizado (`"audio_pcm"` / `IFACE_AUDIO` v2), `"pwm"`/`"spi"`/`"adc"` en `PIN_FREE` y HTTPS/TLS.
