@@ -26,9 +26,10 @@ pub(super) fn execute(line: &str, bus: &mut EventBus) {
         "info" => {
             console::info!(
                 "shell",
-                "{} v{} (ESP32-P4 v1.3)",
+                "{} v{} (ESP32-P4 v1.3) | bus_dropped={}",
                 boot::project_name(),
-                boot::version()
+                boot::version(),
+                crate::kernel::bus_dropped_events()
             );
         }
         "mem" => {

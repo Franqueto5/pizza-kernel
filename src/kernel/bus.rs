@@ -1,5 +1,5 @@
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::kernel::{Event, EventMask};
 use crate::platform::console;
@@ -7,8 +7,14 @@ use crate::platform::console;
 const MAX_QUEUE_LEN: usize = 64;
 
 static BUS_CLAIMED: AtomicBool = AtomicBool::new(false);
+static DROPPED_EVENTS: AtomicU32 = AtomicU32::new(0);
 static mut BUS_RING: [MaybeUninit<Event>; MAX_QUEUE_LEN] =
     [const { MaybeUninit::uninit() }; MAX_QUEUE_LEN];
+
+/// Total de eventos descartados por cola `EventBus` llena desde el arranque.
+pub fn dropped_events() -> u32 {
+    DROPPED_EVENTS.load(Ordering::Relaxed)
+}
 
 pub trait Slice {
     fn name(&self) -> &'static str;
@@ -39,7 +45,13 @@ impl EventBus {
 
     pub fn emit(&mut self, event: Event) {
         if self.len >= MAX_QUEUE_LEN {
-            console::warn!("bus", "Cola llena ({}), descartando evento", MAX_QUEUE_LEN);
+            let dropped = DROPPED_EVENTS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            console::warn!(
+                "bus",
+                "Cola llena ({}), descartando evento (total={})",
+                MAX_QUEUE_LEN,
+                dropped
+            );
             return;
         }
         unsafe {

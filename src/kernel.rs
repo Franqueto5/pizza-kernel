@@ -3,7 +3,7 @@ pub mod bus;
 pub mod event;
 pub mod runtime;
 
-pub use bus::{EventBus, Slice};
+pub use bus::{EventBus, Slice, dropped_events as bus_dropped_events};
 pub use event::{
     ArbiterCommand, AudioCommand, CommandLine, CompositorCommand, Core1Job, C6Command,
     DashboardCommand, DashboardData, DateTime, DisplayCommand, DisplayEvent, Event, EventMask,
@@ -25,6 +25,7 @@ pub struct Kernel {
     bus: EventBus,
     slices: Vec<(EventMask, Box<dyn Slice>)>,
     exec_hook: Option<ExecHook>,
+    dispatching: bool,
 }
 
 impl Kernel {
@@ -33,6 +34,7 @@ impl Kernel {
             bus: EventBus::new(),
             slices: Vec::new(),
             exec_hook: None,
+            dispatching: false,
         }
     }
 
@@ -55,18 +57,28 @@ impl Kernel {
     /// Entrega un evento de forma inmediata a las slices interesadas sin pasar por `BUS_RING`
     /// (garantiza que llamadas síncronas ABI y eventos de limpieza jamás se pierdan por cola llena).
     pub fn dispatch_immediate(&mut self, event: Event) {
+        if self.dispatching {
+            self.bus.emit(event);
+            return;
+        }
         self.dispatch_pending();
+        self.dispatching = true;
         let ev_mask = event.mask();
         for (mask, slice) in &mut self.slices {
             if mask.intersects(ev_mask) {
                 slice.on_event(&event, &mut self.bus);
             }
         }
+        self.dispatching = false;
         self.dispatch_pending();
     }
 
     /// Vacía la cola entregando cada evento solo a las slices suscritas por `EventMask`.
     pub fn dispatch_pending(&mut self) {
+        if self.dispatching {
+            return;
+        }
+        self.dispatching = true;
         while let Some(event) = self.bus.pop() {
             let ev_mask = event.mask();
             for (mask, slice) in &mut self.slices {
@@ -75,6 +87,7 @@ impl Kernel {
                 }
             }
         }
+        self.dispatching = false;
     }
 
     /// Ejecuta un ciclo cooperativo de sondeo de IRQs/timers + despacho del `EventBus`.

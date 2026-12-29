@@ -28,6 +28,13 @@ pub const UDP_MAX_PAYLOAD: usize = 458;
 const UDP_RX_QUEUE: usize = 4;
 const UDP_RX_DGRAM_MAX: usize = 512;
 
+/// Backoff exponencial acotado para retransmisiones TCP/ARP (`base_ms * 2^retries`, tope 8 s).
+pub const fn tcp_rto_ms(base_ms: u64, retries: u8) -> u64 {
+    let shift = if retries > 4 { 4 } else { retries };
+    let rto = base_ms.saturating_mul(1u64 << shift);
+    if rto > 8000 { 8000 } else { rto }
+}
+
 /// Estados públicos de socket TCP (alineados con `sdk/pizza_api.h` y `src/abi.rs`).
 pub const TCP_STATE_CLOSED: i32 = 0;
 pub const TCP_STATE_CONNECTING: i32 = 1;
@@ -946,7 +953,7 @@ impl NetStack {
                                 TCP_RX_CAP as u16,
                                 &[],
                             ));
-                        } else if now_ms.saturating_sub(s.last_tx_ms) >= 600 {
+                        } else if now_ms.saturating_sub(s.last_tx_ms) >= tcp_rto_ms(600, s.retries) {
                             if s.retries >= 4 {
                                 s.state = TcpSockState::Aborted;
                             } else {
@@ -957,7 +964,7 @@ impl NetStack {
                         }
                     }
                     TcpSockState::SynReceived => {
-                        if now_ms.saturating_sub(s.last_tx_ms) >= 1000 {
+                        if now_ms.saturating_sub(s.last_tx_ms) >= tcp_rto_ms(1000, s.retries) {
                             if s.retries >= 4 {
                                 s.reset();
                             } else {
@@ -977,7 +984,7 @@ impl NetStack {
                         }
                     }
                     TcpSockState::SynSent => {
-                        if now_ms.saturating_sub(s.last_tx_ms) >= 1000 {
+                        if now_ms.saturating_sub(s.last_tx_ms) >= tcp_rto_ms(1000, s.retries) {
                             if s.retries >= 4 {
                                 s.state = TcpSockState::Aborted;
                             } else {
@@ -997,7 +1004,9 @@ impl NetStack {
                         }
                     }
                     TcpSockState::Established => {
-                        if s.tx_in_flight > 0 && now_ms.saturating_sub(s.last_tx_ms) >= 1000 {
+                        if s.tx_in_flight > 0
+                            && now_ms.saturating_sub(s.last_tx_ms) >= tcp_rto_ms(1000, s.retries)
+                        {
                             if s.retries >= 5 {
                                 s.state = TcpSockState::Aborted;
                                 s.tx_len = 0;
