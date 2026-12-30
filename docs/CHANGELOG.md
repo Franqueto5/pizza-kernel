@@ -63,3 +63,12 @@ Registro detallado de la evolución del proyecto sobre **Seeed Studio reTerminal
 - **Modularización ABI:** división de `src/abi.rs` (92 KB) en fachada + 11 submódulos acíclicos (`types`, `bounds`, `registry`, `guard`, `sys_display`, `sys_fs`, `sys_net`, `sys_misc`, `contract`, `elf`, `vdso`).
 - **Tests unitarios de host (`21/21 PASS` sin hardware):** `sdk/pizza-sdk` (`8/8`) + `tests/host-tests` (`13/13` sobre `bounds.rs`, `elf.rs`, `fat32.rs`, `net.rs` y `bus.rs` reales).
 - **Higiene de repo y documentación:** eliminación de `--port COM4` en `.cargo/config.toml`, portada concisa orientada a evidencia en `Readme.md` y registro verificable en `docs/HARDWARE_VERIFICATION.md`.
+
+---
+
+## Fase 38 — Plataforma de Juegos 2D/2.5D (`IFACE_DISPLAY` v3 + `IFACE_AUDIO` v2 + Game SDK C/Rust + `raycast_demo`)
+
+- **`IFACE_DISPLAY` v3 append-only (`PizzaDisplayApi` = `64 B`, stubs vDSO `71..=72`):** `blit_rgb565_scaled` y `present_scaled_rgb565` usando PPA SRM (`hw_ppa::srm_blit_scaled_rect_rgb565`) siempre desde `APP_DMA_BOUNCE` (`26..28 MiB`, 0 punteros de usuario al DMA) para escalar `320×200 -> 1280×800` en 1 pasada 2D-DMA directo a `FB0`/`FB1`.
+- **`IFACE_AUDIO` v2 append-only (`PizzaAudioApi` = `44 B`, stubs vDSO `73..=76`):** `pcm_open`, `pcm_write`, `pcm_queued`, `pcm_close` vía puente sin heap `kernel::runtime::audio_pcm` + `AudioCommand::AppPcmSync` sobre ventana de baja latencia (`32 KiB`, prime `4 KiB` ≈ 23 ms) en `VIDEO_PCM_RING` + `StreamResampler` + `I2S0` GDMA con silencio automático ante underrun.
+- **SDK modular de juegos (`sdk/pizza_game.h`, `sdk/game/`, `sdk/pizza_libc_shim.h` y espejo Rust `sdk/pizza-sdk/src/game/`):** matemática `Q16.16` sin `__divdi3`, superficies RGB565 + paleta 8-bit `Palette256`, sprites/billboards Z-buffered, tilemaps, columnas/spans/triángulos 2.5D, `VirtualPad` multitouch 3 dedos + WASD serial, `AudioMixer` de 8 voces (PCM DMX/i16 + synth 4 ondas), `GameLoop` 35/60 Hz y `PizzaHeap` (`malloc`/`free`) + `PizzaFile` + `pizza_qsort` O(1) stack.
+- **Demo 2.5D y tests de host (`25/25 PASS`):** `sdk/examples/raycast_demo` (`22,260 B` ELF32 W^X, 0 warnings, validada por `tests_elf`) y +4 tests en `sdk/pizza-sdk` (`12/12 PASS`).

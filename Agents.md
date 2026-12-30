@@ -47,7 +47,7 @@
 
 ---
 
-## Estado actual (Fase 37 completada — numeración unificada)
+## Estado actual (Fase 38 completada — numeración unificada)
 
 - **Fases 1–15 (Hardware & Media):** Bring-up, TIMG0, Heap 64 KiB, EventBus, Shell USB-JTAG + GPIO, I2C0/I2C1 + PCA9535/RTC/IMU/Power, PSRAM + Touch GSL3670, MIPI-DSI RGB565 + GFX 2D + Dashboard, Screen + Terminal táctil, SMP Core 1, microSD 4-bit + FAT32 + VFS (6 carpetas), Arbiter + ESP32-C6 SDIO Wi-Fi + TCP/IP + HTTP `wget`, Visor `/img`, Audio ES8311 + I2S0 + WAV `/aud`, Video `/vid` AVI MJPEG + HW JPEG/PPA.
 - **Fase 16:** Refactorización modular (58/58 ítems, DAG 0 ciclos), loader ELF32 RISC-V (`src/abi/elf.rs`), `FdTable`, ABI C v1 (`src/abi.rs`, `sdk/pizza_api.h`, `sdk/pizza_app.ld`).
@@ -97,11 +97,16 @@
   - **Modularización de `src/abi.rs` (92 KB → fachada de 1.5 KB + submódulos acíclicos):** `src/abi/{types,bounds,registry,guard,sys_display,sys_fs,sys_net,sys_misc,contract,elf,vdso}.rs`.
   - **Suite de 21 tests de host (`x86_64`, sin hardware):** `sdk/pizza-sdk` (`8/8 PASS` en `src/tests.rs`) + `tests/host-tests` (`13/13 PASS` compilando directamente `src/abi/{bounds,elf}.rs`, `src/fs/fat32.rs`, `src/net.rs` y `src/kernel/bus.rs`).
   - **Higiene y evidencia:** `.cargo/config.toml` con puerto auto-detectado, `Readme.md` conciso orientado a evidencia (~7 KB), historial completo movido a `docs/CHANGELOG.md` y matriz de evidencia + auditoría de los 5 motores DMA en `docs/HARDWARE_VERIFICATION.md`.
+- **Fase 38 (actual — Plataforma de juegos 2D/2.5D/ports tipo Doom: `IFACE_DISPLAY` v3 + `IFACE_AUDIO` v2 + Game SDK C/Rust + `raycast_demo`):**
+  - **`IFACE_DISPLAY` v3 append-only (`PizzaDisplayApi` = `64 B`, stubs vDSO `71..=72`):** `blit_rgb565_scaled@56` y `present_scaled_rgb565@60` escalando y rotando por hardware PPA SRM (`hw_ppa::srm_blit_scaled_rect_rgb565`) siempre desde el *bounce buffer* `APP_DMA_BOUNCE` (`26..28 MiB`, 0 punteros de usuario al DMA; `320×200 -> 1280×800` 4× directo a `FB0`/`FB1` en 1 pasada 2D-DMA + `commit_dma`).
+  - **`IFACE_AUDIO` v2 append-only (`PizzaAudioApi` = `44 B`, stubs vDSO `73..=76`):** `pcm_open@28`, `pcm_write@32`, `pcm_queued@36`, `pcm_close@40` con streaming PCM no bloqueante (`8000..=48000 Hz`, 1|2 ch, 8|16 bit) vía `kernel::runtime::audio_pcm` + `AudioCommand::AppPcmSync` sobre ventana de `32 KiB` en `VIDEO_PCM_RING` (prime `4 KiB` ≈ 23 ms, silencio automático ante underrun en el anillo circular `I2S0` GDMA y cierre automático en `AppExecGuard::drop`).
+  - **SDK modular de juegos C/C++ y Rust (`sdk/pizza_game.h`, `sdk/game/`, `sdk/pizza_libc_shim.h`, `sdk/pizza-sdk/src/game/`):** punto fijo `Q16.16` sin `__divdi3`, LUT `sin`/`cos`, superficies RGB565 + paleta 8-bit `Palette256`, sprites/billboards Z-buffered, tilemaps, columnas/spans/triángulos 2.5D, `VirtualPad` multitouch de 3 dedos + WASD serial, `AudioMixer` de 8 voces (PCM DMX u8 / i16 + synth 4 ondas), `GameLoop` 35/60 Hz y `PizzaHeap` (`malloc`/`calloc`/`realloc`/`free`) + `PizzaFile` + `pizza_qsort` O(1) stack.
+  - **Verificación (`25/25` tests de host + `raycast_demo`):** +4 tests de host en `sdk/pizza-sdk` (`12/12 PASS`), demo jugable 2.5D `sdk/examples/raycast_demo/raycast_demo` (`22,260 B` ELF32 W^X, 0 warnings, validada por `tests_elf` en `tests/host-tests` `13/13 PASS`).
 
 ---
 
-## Próximos pasos planificados (Fase 38+)
+## Próximos pasos planificados (Fase 39+)
 
-1. **Prueba en placa de `/bin/ui_demo_rs`:** Ejecutar en el reTerminal D1001 el binario Rust ya compilado (`64.9 KiB`) y validado en host para cerrar su evidencia en silicio.
-2. **Verificación en hardware de `"uart1"` / RS-485:** Queda en el usuario confirmar pines `PIN_FREE` expuestos, descomentar `drivers::uart1::attach(...)` en `src/main.rs` y validar TX/RX + DE/RE con el periférico real.
-3. **Evaluación futura:** Audio PCM personalizado (`"audio_pcm"` / `IFACE_AUDIO` v2), `"pwm"`/`"spi"`/`"adc"` en `PIN_FREE` y HTTPS/TLS.
+1. **Pruebas en placa de `/bin/raycast_demo` y `/bin/ui_demo_rs`:** Ejecutar ambos binarios ya compilados y validados en host sobre la reTerminal D1001 para medir FPS reales de PPA 4× + audio PCM v2 y cerrar su evidencia en silicio.
+2. **Port de `doomgeneric` (opcional):** Ya con `present_scaled_rgb565` (320×200 → 1280×800), `IFACE_AUDIO` v2, `VirtualPad` y `pizza_libc_shim.h` listos; evaluar ampliación opcional de `APP_HEAP` (> 2 MiB) si se quieren cargar WADs grandes completos en PSRAM.
+3. **Verificación en hardware de `"uart1"` / RS-485:** Queda en el usuario confirmar pines `PIN_FREE` expuestos, descomentar `drivers::uart1::attach(...)` en `src/main.rs` y validar TX/RX + DE/RE con el periférico real.

@@ -2,7 +2,7 @@
 
 > **Documento autocontenido para desarrolladores y agentes de IA.**
 >
-> Contiene todo lo necesario para diseñar, compilar y desplegar ejecutables nativos RISC-V (`ELF32`) en **Rust**, **C99/C11** o **C++17** que corren en la PSRAM de **Seeed Studio reTerminal D1001 (ESP32-P4 v1.3)** sobre `pizza-kernel` (actualizado hasta **Fase 37 + consolidación post-Fase 37**, numeración unificada; ver [`docs/HARDWARE_VERIFICATION.md`](HARDWARE_VERIFICATION.md) para la matriz de estado real y tests de host).
+> Contiene todo lo necesario para diseñar, compilar y desplegar ejecutables nativos RISC-V (`ELF32`) en **Rust**, **C99/C11** o **C++17** que corren en la PSRAM de **Seeed Studio reTerminal D1001 (ESP32-P4 v1.3)** sobre `pizza-kernel` (actualizado hasta **Fase 38 — SDK modular de juegos + `IFACE_DISPLAY` v3 + `IFACE_AUDIO` v2**, numeración unificada; ver [`docs/HARDWARE_VERIFICATION.md`](HARDWARE_VERIFICATION.md) para la matriz de estado real y tests de host).
 
 ---
 
@@ -498,6 +498,16 @@ Para construir interfaces HMI completas sin repetir números mágicos de hardwar
   - `PizzaUiApp` (`PizzaUiScope` RAII en C++17): bucle unificado que gestiona orientación, dirty rects, capas Z, telemetría y salida limpia. Demo completa de 4 pestañas en `sdk/examples/ui_demo/`.
 - **Espejo Rust `#![no_std]` (`pizza_sdk::fb` + `pizza_sdk::ui`, Fase 37):** paridad 1-a-1 con todos los módulos (`board`, `theme`, `layout`, `signal`, `widgets`, `controls`, `keyboard`, `extras`, `app`), constructores `const fn` para alojar `List<N>`, `TextInput<CAP>`, `Keyboard` y `Chart<CAP, MAX_CH>` directo en `.data`/`.bss` sin presionar `APP_STACK`, `UiApp` con liberación RAII (`Drop`) y `DrawCtx`. Demo completa de 4 pestañas en `sdk/examples/ui_demo_rs/`.
 
+### 4.4 SDK Modular de Juegos (`sdk/pizza_game.h`, `sdk/pizza_libc_shim.h` y `pizza_sdk::game` — Fase 38)
+
+Pensado para juegos 2D/2.5D, emuladores y ports C (como `doomgeneric`) sobre `IFACE_DISPLAY` v3 (escalado hardware PPA SRM `present_scaled_rgb565` / `blit_rgb565_scaled` vía `APP_DMA_BOUNCE`) e `IFACE_AUDIO` v2 (streaming PCM de baja latencia):
+
+- **Matemática `Q16.16` sin `__divdi3` (`sdk/game/pizza_game_math.h` / `pizza_sdk::game::math`):** `pizza_fx_mul`, `pizza_fx_div` (32 bits puros, cero llamadas a libgcc), LUT `pizza_fx_sin`/`cos` (1024 pasos), `isqrt` y xorshift32.
+- **Superficies, paletas 8-bit, sprites y 2.5D/3D (`sdk/game/pizza_game_surface.h` / `pizza_sdk::game::surface`):** `PizzaGameSurface` offscreen RGB565 (ej. `320×200` = `128 KiB`, escalado 4× exacto a `1280×800` por PPA), `PizzaPalette256` + `blit_indexed8` desenrollado ×4 (con tinte para flash de daño/pickup), sprites con colorkey/flip/alpha 50%, billboards con Z-buffer 1D (`blit_sprite_scaled_z`), `PizzaTilemap`, columnas texturizadas, spans horizontales, triángulos flat y micro-fuente HUD 3×5.
+- **Gamepad virtual multitouch (`sdk/game/pizza_game_pad.h` / `pizza_sdk::game::pad`):** `PizzaVirtualPad` rastrea hasta 3 dedos por `ev.flags` (`finger_id`) con stick analógico izquierdo (`-256..+256`) + botones `FIRE`/`USE`/`SL`/`SR`/`EXIT` + teclado serial `WASD`/`Space`/`E`/`X` con auto-soltado por timeout y overlay translúcido.
+- **Mezclador PCM 8 voces + paso fijo (`sdk/game/pizza_game_audio.h`, `pizza_game_loop.h` / `pizza_sdk::game::{audio,loop_ctl}`):** `PizzaAudioMixer` mezcla samples PCM (`u8` DMX / `i16`) y efectos procedurales de 4 ondas hacia `IFACE_AUDIO` v2 (`~23-35 ms` de latencia); `PizzaGameLoop` fija `35 Hz` (`PIZZA_TIC_DOOM_US`) o `60 Hz` con contador de FPS.
+- **Shim freestanding para ports C (`sdk/pizza_libc_shim.h`):** `PizzaHeap` (`malloc`/`calloc`/`realloc`/`free` con coalescing sobre un bloque de `APP_HEAP`), `PizzaFile` sobre `IFACE_FS` y `pizza_qsort` (heapsort O(1) stack). Demo jugable 2.5D completa en `sdk/examples/raycast_demo/`.
+
 ## 5. Compilación, Deploy OTA y Auto-boot (`/cfg/init.rc`)
 
 ### 5.1 Auto-montaje y arranque automático (Fase 19)
@@ -537,7 +547,7 @@ Comandos disponibles: `initrc show`, `initrc run`, `initrc stop`, `initrc clear`
 
 ### 5.3 Verificación rápida en host (sin hardware)
 
-Antes de subir un binario a la placa, podés ejecutar los **21 tests unitarios de host** de `pizza-sdk` (layout/grillas/capas/widgets/teclado/StrBuf) y del validador ABI/DMA (`bounds.rs`), loader ELF, FAT32, TCP/SNTP y `EventBus` del kernel:
+Antes de subir un binario a la placa, podés ejecutar los **25 tests unitarios de host** de `pizza-sdk` (UI + Game SDK) y del validador ABI/DMA (`bounds.rs`), loader ELF, FAT32, TCP/SNTP y `EventBus` del kernel:
 
 ```bash
 cargo test --manifest-path sdk/pizza-sdk/Cargo.toml --target x86_64-pc-windows-msvc

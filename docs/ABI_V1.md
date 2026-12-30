@@ -1,4 +1,4 @@
-# PizzaOS Native ABI v1 — Especificación Normativa (Fase 37 — SDK UI modular completo en C/C++ `sdk/pizza_ui.h` y Rust `pizza_sdk::ui`, 0 cambios de ABI; Aislamiento HW simétrico RISC-V U-mode + 16 PMP + CLIC `mscratchcsw` + vDSO `ecall` 4 KiB en Core 0 y Core 1; SNTP→RTC + `IFACE_TELEMETRY` v2, `FS_APPEND`, TCP TX 4 KiB, `IFACE_FS` v3, `IFACE_DISPLAY` v2 + PPA, `IFACE_NET` v3)
+# PizzaOS Native ABI v1 — Especificación Normativa (Fase 38 — `IFACE_DISPLAY` v3 PPA escalado, `IFACE_AUDIO` v2 PCM streaming y Game SDK C/Rust; SDK UI modular C/Rust; Aislamiento HW simétrico RISC-V U-mode + 16 PMP + bounce buffers DMA + vDSO `ecall` en Core 0 y Core 1)
 
 Este documento congela el contrato binario **ABI C v1** entre `pizza-kernel` (ESP32-P4) y los ejecutables nativos RISC-V almacenados en `/bin` (C, C++, Rust, Zig o ensamblador).
 
@@ -8,7 +8,7 @@ Este documento congela el contrato binario **ABI C v1** entre `pizza-kernel` (ES
   - `src/abi/{types,bounds,registry,guard,sys_display,sys_fs,sys_net,sys_misc}.rs` — tipos C ABI, validación pura ABI/DMA (`bounds.rs`, testeada en host), registro de interfaces/dispositivos/pines, `AppExecGuard` y handlers por subsistema.
   - `src/abi/contract.rs` — aserciones en tiempo de compilación (`size_of`, `align_of`, `offset_of!`).
   - `src/abi/elf.rs` — loader ELF32 RISC-V (`PT_LOAD`, W^X) + función pura `validate_elf32_riscv` verificada en host (`tests/host-tests`).
-  - `src/abi/vdso.rs` — página vDSO 4 KiB en Flash (`-R-X`) con 70 stubs `ecall` y las 9 vtables C v1.
+  - `src/abi/vdso.rs` — página vDSO 4 KiB en Flash (`-R-X`) con 76 stubs `ecall` (`0..=69`, `71..=76` + `exit=70`) y las 9 vtables C v1.
   - `sdk/pizza_api.h` — cabecera C99/C11 con `_Static_assert` para RV32.
   - `sdk/pizza_app.ld` — *linker script* oficial para binarios `/bin`.
 
@@ -108,11 +108,11 @@ Todos los structs usan `#[repr(C)]` y alineación de 4 bytes en `riscv32imafc-un
 | Vtable | `iface_id` | `version` | Tamaño (RV32) | Primer método | Último método |
 | :--- | :---: | :---: | :---: | :--- | :--- |
 | `PizzaApi` (raíz) | — | `1` | `60 B` | `query_interface@16` | `backlight_set@56` |
-| `PizzaDisplayApi` | `0x0001` | `2` | `56 B` | `acquire@8` (v1) / `present_rect@40` (v2) | `blit_rgb565@52` |
+| `PizzaDisplayApi` | `0x0001` | `3` | `64 B` | `acquire@8` (v1) / `present_rect@40` (v2) / `blit_rgb565_scaled@56` (v3) | `present_scaled_rgb565@60` |
 | `PizzaInputApi` | `0x0002` | `1` | `20 B` | `poll@8` | `pending@16` |
 | `PizzaFsApi` | `0x0003` | `3` | `52 B` | `open@8` (v1) / `rename@44` (v2) / `mkdir@48` (v3) | `mkdir@48` |
 | `PizzaTelemetryApi` | `0x0004` | `2` | `16 B` | `snapshot@8` (v1) / `rtc_set@12` (v2) | `rtc_set@12` |
-| `PizzaAudioApi` | `0x0005` | `1` | `28 B` | `init@8` | `stop@24` |
+| `PizzaAudioApi` | `0x0005` | `2` | `44 B` | `init@8` (v1) / `pcm_open@28` (v2) | `pcm_close@40` |
 | `PizzaSmpApi` | `0x0006` | `1` | `20 B` | `hart_id@8` | `wait@16` |
 | `PizzaDeviceApi` | `0x0007` | `1` | `40 B` | `dev_open@8` | `pin_release@36` |
 | `PizzaNetApi` (`IFACE_NET`) | `0x0008` | `3` | `68 B` | `status@8` (v1) / `tcp_connect@24` (v2) / `tcp_listen@60` (v3) | `tcp_accept@64` |
@@ -133,7 +133,7 @@ Todos los structs usan `#[repr(C)]` y alineación de 4 bytes en `riscv32imafc-un
 - `led_set(color_code) -> i32`: LED RGB de placa (`0=OFF..7=WHITE`).
 - `backlight_set(on) -> i32`: enciende (`!= 0`) o apaga (`0`) el backlight vía PCA9535.
 
-### 6.2 `IFACE_DISPLAY` (`0x0001`, `PizzaDisplayApi` v2 — append-only, `56 B`)
+### 6.2 `IFACE_DISPLAY` (`0x0001`, `PizzaDisplayApi` v3 — append-only, `64 B`)
 - `acquire(out_surface)` entra en `ActiveView::App` (silencia el shell/gestos de sistema mientras la app corre) y opcionalmente llena `out_surface`. Requiere que el display esté inicializado (`disp init` o botón Power); si no, devuelve `PIZZA_ERR_NOT_READY`.
 - `release()` devuelve el control al compositor del sistema.
 - `surface(out_surface)` consulta el descriptor RGB565 actual (`fb_ptr`, `width`, `height`, `stride_px`, `orientation`, `ready`).
@@ -145,6 +145,9 @@ Todos los structs usan `#[repr(C)]` y alineación de 4 bytes en `riscv32imafc-un
   - `draw_text_bg(x, y, text, len, scale, fg_rgb565, bg_rgb565) -> i32` (`@44`): dibuja texto con color de frente y fondo sólido RGB565 en una sola pasada (elimina el `fill_rect` previo en contadores en vivo).
   - `measure_text(text, len, scale, out_w, out_h) -> i32` (`@48`): calcula el ancho y alto exactos en píxeles (`8*scale` por carácter, `10*scale` por salto `\n`, `8*scale` última línea) y escribe en `out_w`/`out_h` si no son `NULL`. Devuelve el ancho medido `>= 0` o `< 0` si el texto no es UTF-8 válido.
   - `blit_rgb565(dst_x, dst_y, w, h, src, src_stride_px) -> i32` (`@52`): copia un bloque/sprite RGB565 (`u16` LE) al shadow framebuffer respetando `orientation` y clipping. Si `src_stride_px == 0` usa `w`; rechaza `src == NULL` o `src_stride_px < w` con `PIZZA_ERR_INVALID`.
+- **Extensión v3 (Fase 38, consultar con `query_interface(IFACE_DISPLAY, 3)`):**
+  - `blit_rgb565_scaled(dst_x, dst_y, dst_w, dst_h, src, src_w, src_h, src_stride_px) -> i32` (`@56`): escala y rota un buffer RGB565 (`src_w × src_h`, `<= 2 MiB`) al shadow framebuffer usando PPA SRM desde `APP_DMA_BOUNCE` (con fallback CPU nearest-neighbor ante recortes o razones no exactas en 8.4).
+  - `present_scaled_rgb565(src, src_w, src_h, src_stride_px, flags) -> i32` (`@60`): copia el frame compacto (`<= 2 MiB`, ej. `320×200 = 128 KiB`) a `APP_DMA_BOUNCE` y dispara PPA SRM directo al backbuffer HW `FB0`/`FB1` + `commit_dma` en 1 pasada 2D-DMA (`flags`: `PIZZA_PRESENT_SCALE_FIT = 0` con bandas negras, `PIZZA_PRESENT_SCALE_STRETCH = 1`). Alimenta `app_checkpoint()` y `pump_kernel_throttled()`.
   - **Aceleración hardware PPA / 2D-DMA (Fases 26–27, transparente a la ABI):** `present_rect` y `blit_rgb565` delegan automáticamente al motor PPA SRM + 2D-DMA CH1 (burst `64 B` para proteger el ancho de banda PSRAM del VDMA MIPI-DSI) para bloques `>= 4 KiB`; `clear` y `fill_rect` operan en caché L1/L2 sobre `APP_SHADOW_FB` para evitar tormentas de flush/invalidate en medio del frame.
   - **Supervisor anti-congelamiento (Fase 27):** las apps `/bin` deben llamar a `sleep_ms`, `yield_kernel`, `inp->poll`, `present` o `present_rect` al menos cada **4.5 s**; en caso contrario el kernel aborta limpiamente el binario (o reinicia por `TIMG0` a 5.5 s / `MWDT0` hardware a 8 s). **POWER 1.5 s** o **3× `Ctrl+C`** en COM4 abortan la app y devuelven al shell sin reiniciar la placa.
 
@@ -171,8 +174,13 @@ Todos los structs usan `#[repr(C)]` y alineación de 4 bytes en `riscv32imafc-un
 - **Extensión append-only v2 (Fase 31 — `query_interface(IFACE_TELEMETRY, 2)`, `struct_size = 16 B`):**
   - `rtc_set(year, month, day, hour, min, sec) -> PIZZA_OK | < 0` (`offset 12`): valida el calendario (`year` en `2000..=2099`, días exactos por mes incluyendo bisiestos), escribe el RTC PCF8563 y refresca el snapshot de telemetría. Devuelve `PIZZA_ERR_INVALID` si la fecha u hora está fuera de rango.
 
-### 6.6 `IFACE_AUDIO` (`0x0005`, `PizzaAudioApi` v1)
+### 6.6 `IFACE_AUDIO` (`0x0005`, `PizzaAudioApi` v2 — append-only, `44 B`)
 - `init()`, `set_volume(pct)` (`0..=100`), `set_mute(muted)`, `beep(freq_hz, duration_ms)`, `stop()`.
+- **Extensión append-only v2 (Fase 38 — `query_interface(IFACE_AUDIO, 2)`, `struct_size = 44 B`):**
+  - `pcm_open(sample_rate_hz, channels, bits) -> i32` (`@28`): abre un stream PCM no bloqueante (`8000..=48000 Hz`, `1|2` canales, `8` bits unsigned DMX o `16` bits signed LE), inicializa ES8311+I2S0 automáticamente y reserva una ventana de baja latencia (`32 KiB`, prime `4 KiB` ≈ 23 ms) en el anillo PCM del kernel.
+  - `pcm_write(data, len) -> bytes_accepted | < 0` (`@32`): valida `data` vía `src/abi/bounds.rs`, remuestrea si difiere de 44.1 kHz 16-bit estéreo y empuja sin bloquear al anillo del kernel (0 punteros de usuario a AHB-GDMA CH0).
+  - `pcm_queued() -> bytes | < 0` (`@36`): bytes en cola pendientes de reproducción (a `44.1 kHz` estéreo 16-bit = `176_400 B/s`).
+  - `pcm_close() -> PIZZA_OK` (`@40`): detiene y limpia el anillo I2S0 (también invocado automáticamente por `AppExecGuard::drop`).
 
 ### 6.7 `IFACE_SMP` (`0x0006`, `PizzaSmpApi` v1)
 - `hart_id() -> u32`: devuelve `0` en Core 0 o `1` en Core 1.

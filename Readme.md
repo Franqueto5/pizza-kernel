@@ -17,11 +17,11 @@ Kernel monolítico modular *bare-metal* en Rust (`#![no_std]`, `#![no_main]`, ed
 | Sandbox CPU U-mode + 16 PMP (Core 0 + Core 1) | **Verificado en silicio** | **`bin pmp_test` 23/23 PASS** sin reiniciar + `smp ping 134 µs` |
 | Frontera DMA / ABI (PPA + FS + Net + Device) | **Verificado en silicio** | **`bin pmp_test dma` 21/21 PASS** en `182 ms` (`APP_DMA_BOUNCE` + `sdhost::DMA_BUF`) |
 | Apps `/bin` reales (`/bin/elev_wifi`, `/bin/ui_demo`) | **Verificado en silicio** | `elev_wifi` (`43.9 KB`, UDP+HTTP+SD+PPA) y `ui_demo` (`78.8 KB`, UI C 4 pestañas) |
-| Tests unitarios de host (sin hardware) | **Verificado en host (`x86_64`)** | **21/21 PASS** sobre `bounds.rs`, `elf.rs`, `fat32.rs`, `net.rs`, `bus.rs` y `pizza-sdk` |
+| Tests unitarios de host (sin hardware) | **Verificado en host (`x86_64`)** | **25/25 PASS** sobre `bounds.rs`, `elf.rs`, `fat32.rs`, `net.rs`, `bus.rs` y `pizza-sdk` (UI + Game SDK) |
 
 ### Qué NO está probado todavía y límites conocidos
 
-- **Pendiente de ejecución en placa (compilado y validado en host):** `/bin/ui_demo_rs` (`64.9 KiB` ELF32 Rust, validado por `tests_elf` y `pizza-sdk`).
+- **Pendiente de ejecución en placa (compilado y validado en host):** `/bin/ui_demo_rs` (`64.9 KiB` ELF32 Rust) y `/bin/raycast_demo` (`21.7 KiB` ELF32 C — `IFACE_DISPLAY` v3 PPA 4× + `IFACE_AUDIO` v2 PCM + `VirtualPad` multitouch), ambos validados W^X por `tests_elf`.
 - **Experimental / NO probado en hardware:** `"uart1"` / RS-485 (`src/drivers/uart1.rs`), desconectado por defecto (`PIZZA_ERR_NOT_READY`) hasta asignar 2 pines `PIN_FREE` en `src/main.rs`.
 - **Stack de red de laboratorio (solo LAN):** pool estático en `.bss` de 4 TCP + 4 UDP, MSS `440 B`, ventana fija, backoff RTO hasta `8 s`, sin TLS ni control de congestión completo. Sirve para OTA/telemetría en LAN local; **no es una frontera de seguridad de red**.
 
@@ -39,7 +39,7 @@ cargo install espflash --version 4.2.0 --locked
 # 2) Compilar, flashear y abrir monitor (auto-detecta puerto; usar ESPFLASH_PORT=COM4 si hay varios)
 cargo run --release
 
-# 3) Tests unitarios en host (sin hardware, 21/21 PASS; en Linux usar --target x86_64-unknown-linux-gnu)
+# 3) Tests unitarios en host (sin hardware, 25/25 PASS; en Linux usar --target x86_64-unknown-linux-gnu)
 cargo test --manifest-path sdk/pizza-sdk/Cargo.toml --target x86_64-pc-windows-msvc
 cargo test --manifest-path tests/host-tests/Cargo.toml --target x86_64-pc-windows-msvc
 ```
@@ -52,7 +52,7 @@ cargo test --manifest-path tests/host-tests/Cargo.toml --target x86_64-pc-window
 * **Bus cooperativo en Core 0 (`src/kernel/bus.rs`):** `EventBus` (64 slots, `Event <= 72 B`) es exclusivo de Core 0 fuera de ISR; las ISRs y Core 1 empujan a atómicos/ring buffers propios drenados en `Kernel::poll_once()`. `DROPPED_EVENTS` cuenta descartes sin locks ni consola dentro de `emit()`.
 * **Mapa fijo de 32 MiB PSRAM (`src/platform/psram.rs`, alineado a 64 B):** `0..4 MiB` `FB0`/`FB1` MIPI-DSI, `4..6 MiB` `APP_CODE`, `6..8 MiB` `APP_HEAP`, `8..16 MiB` `NET_DL`, `16..24 MiB` `MEDIA_RAW`, `24..26 MiB` `APP_SHADOW_FB` (`pmp11`), `26..28 MiB` `APP_DMA_BOUNCE` (exclusivo DMA del kernel, fuera de PMP U-mode).
 * **Aislamiento CPU + DMA para `/bin`:** Ejecución en RISC-V U-mode en Core 0 y Core 1 con 16 entradas PMP (`gran=128 B`), página vDSO `ecall` de 4 KiB en Flash (`-R-X`), stacks aislados (`24 KiB` Core 0 / `8 KiB` Core 1 con zona roja de 256 B) y **cero punteros de usuario en descriptores DMA** (`APP_DMA_BOUNCE` en PPA, `DMA_BUF` 32 KiB en SDHOST/microSD/Wi-Fi C6, `BUFS` en I2S0, offsets fijos en MIPI-DSI y `hw_jpeg` no expuesto a `/bin`).
-* **ABI C v1 congelada + SDK freestanding:** `sdk/pizza_api.h`, `sdk/pizza_helpers.h`, `sdk/pizza_contracts.h`, `sdk/pizza_http.h`, `sdk/pizza_ui.h` (C99/C++17) y `sdk/pizza-sdk` (Rust `#![no_std]` con paridad 1-a-1 de UI).
+* **ABI C v1 congelada + SDK freestanding (UI + Juegos):** `sdk/pizza_api.h` (`IFACE_DISPLAY` v3 PPA escalado, `IFACE_AUDIO` v2 PCM streaming), `sdk/pizza_helpers.h`, `sdk/pizza_contracts.h`, `sdk/pizza_http.h`, `sdk/pizza_ui.h`, `sdk/pizza_game.h` + `sdk/pizza_libc_shim.h` (C99/C++17) y `sdk/pizza-sdk` (Rust `#![no_std]` con paridad 1-a-1 en `ui` y `game`).
 
 ---
 
@@ -88,15 +88,15 @@ cargo test --manifest-path tests/host-tests/Cargo.toml --target x86_64-pc-window
 ## Documentación y estructura
 
 * [`docs/HARDWARE_VERIFICATION.md`](docs/HARDWARE_VERIFICATION.md) — Logs reales de `COM4`, auditoría de los 5 motores DMA y comandos de host tests.
-* [`docs/ABI_V1.md`](docs/ABI_V1.md) — Contrato binario congelado ABI C v1 (`IFACE_DISPLAY` v2, `IFACE_FS` v3, `IFACE_NET` v3, `IFACE_TELEMETRY` v2).
-* [`docs/BIN_DEV_GUIDE.md`](docs/BIN_DEV_GUIDE.md) — Guía autocontenida para escribir apps `/bin` en Rust, C y C++17.
-* [`docs/CHANGELOG.md`](docs/CHANGELOG.md) — Historial completo de desarrollo (Fases 1–37 + consolidación).
+* [`docs/ABI_V1.md`](docs/ABI_V1.md) — Contrato binario congelado ABI C v1 (`IFACE_DISPLAY` v3, `IFACE_FS` v3, `IFACE_NET` v3, `IFACE_AUDIO` v2, `IFACE_TELEMETRY` v2).
+* [`docs/BIN_DEV_GUIDE.md`](docs/BIN_DEV_GUIDE.md) — Guía autocontenida para escribir apps `/bin` y juegos en Rust, C y C++17.
+* [`docs/CHANGELOG.md`](docs/CHANGELOG.md) — Historial completo de desarrollo (Fases 1–38).
 * [`Agents.md`](Agents.md) — Reglas de arquitectura e invariantes de desarrollo.
 
 ```text
 ├── .cargo/config.toml        # Target riscv32imafc, runner auto-detect y MIN_CHIP_REVISION=103
 ├── docs/                     # HARDWARE_VERIFICATION, ABI_V1, BIN_DEV_GUIDE, CHANGELOG
-├── sdk/                      # pizza_api.h, helpers, contracts, http, ui/, pizza-sdk/ (8 tests), examples/
+├── sdk/                      # pizza_api.h, helpers, contracts, http, ui/, game/, libc_shim, pizza-sdk/ (12 tests), examples/
 ├── tests/host-tests/         # 13 tests de host sobre bounds.rs, elf.rs, fat32.rs, net.rs y bus.rs reales
 └── src/
     ├── abi/                  # types, bounds, registry, guard, sys_{display,fs,net,misc}, contract, elf, vdso
