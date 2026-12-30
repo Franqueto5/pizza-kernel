@@ -154,6 +154,9 @@ pub mod kernel {
     #[path = "../../../../src/kernel/bus.rs"]
     pub mod bus;
 
+    #[path = "../../../../src/kernel/touch_tracker.rs"]
+    pub mod touch_tracker;
+
     pub fn new_bus() -> bus::EventBus {
         bus::EventBus::new()
     }
@@ -262,3 +265,5 @@ mod tests_elf;
 mod tests_fat32;
 #[cfg(test)]
 mod tests_net;
+#[cfg(test)]
+mod tests_touch;

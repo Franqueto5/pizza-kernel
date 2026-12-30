@@ -4,7 +4,7 @@ use crate::gfx::{
 };
 use crate::kernel::{
     CommandLine, CompositorCommand, DashboardCommand, DisplayCommand, DisplayEvent, Event,
-    EventBus, EventMask, KbdState, Slice, TerminalCommand, TouchCommand,
+    EventBus, EventMask, KbdState, MAX_TOUCH_POINTS, Slice, TerminalCommand, TouchCommand,
 };
 use crate::platform::console;
 
@@ -12,8 +12,8 @@ pub struct Terminal {
     active: bool,
     orientation: Orientation,
     input: CommandLine,
-    fingers_down: u8,
-    wait_release: bool,
+    prev_ids: [u8; MAX_TOUCH_POINTS],
+    prev_count: u8,
     kbd: KbdState,
 }
 
@@ -23,8 +23,8 @@ impl Terminal {
             active: false,
             orientation: Orientation::Portrait0,
             input: CommandLine::empty(),
-            fingers_down: 0,
-            wait_release: false,
+            prev_ids: [0; MAX_TOUCH_POINTS],
+            prev_count: 0,
             kbd: KbdState::default(),
         }
     }
@@ -41,7 +41,6 @@ impl Terminal {
             return;
         }
         self.active = true;
-        self.wait_release = self.fingers_down > 0;
         console::info!("term", "Consola tactil abierta");
         bus.emit(Event::Touch(TouchCommand::EnsureInit));
         self.redraw(bus);
@@ -138,30 +137,59 @@ impl Slice for Terminal {
                 self.redraw(bus);
             }
             &Event::TouchFrame(frame) => {
-                self.fingers_down = frame.count;
-                if !self.active {
-                    return;
+                let pts = frame.points();
+                let mut cur_ids = [0u8; MAX_TOUCH_POINTS];
+                let mut cur_count = 0usize;
+                for p in pts.iter().take(MAX_TOUCH_POINTS) {
+                    cur_ids[cur_count] = p.id;
+                    cur_count += 1;
                 }
-                if frame.count == 0 {
-                    self.wait_release = false;
-                    return;
-                }
-                if frame.count >= 2 {
-                    self.wait_release = true;
-                    return;
-                }
-                if self.wait_release {
-                    return;
-                }
-                self.wait_release = true;
 
-                let p = frame.points[0];
-                let (lw, lh) = self.orientation.logical_size(PANEL_W_I32, PANEL_H_I32);
-                let (lx, ly) = self.orientation.map_touch(p.x, p.y, PANEL_W_I32, PANEL_H_I32);
-                let root = Rect::new(0, 0, lw, lh);
-                if let Some(action) = terminal::hit_test(root, lx, ly, self.kbd) {
-                    self.handle_action(action, bus);
+                if self.active && cur_count > 0 && cur_count <= 2 {
+                    // Evitar disparar teclas si el usuario está haciendo el gesto de 2 esquinas
+                    let mut corner_mask = 0u8;
+                    if cur_count == 2 {
+                        const CORNERS: [(i32, i32); 4] = [
+                            (0, 0),
+                            (PANEL_W_I32 - 1, 0),
+                            (0, PANEL_H_I32 - 1),
+                            (PANEL_W_I32 - 1, PANEL_H_I32 - 1),
+                        ];
+                        for p in pts.iter().take(cur_count) {
+                            let (px, py) = (i32::from(p.x), i32::from(p.y));
+                            for (ci, &(cx, cy)) in CORNERS.iter().enumerate() {
+                                let dx = px - cx;
+                                let dy = py - cy;
+                                if dx * dx + dy * dy <= 160 * 160 {
+                                    corner_mask |= 1 << ci;
+                                }
+                            }
+                        }
+                    }
+                    if corner_mask.count_ones() < 2 {
+                        let prev_ids = self.prev_ids;
+                        let prev_slice = &prev_ids[..usize::from(self.prev_count)];
+                        let (lw, lh) = self.orientation.logical_size(PANEL_W_I32, PANEL_H_I32);
+                        let root = Rect::new(0, 0, lw, lh);
+                        // Key rollover: dispara acción por cada `id` nuevo aunque el dedo anterior
+                        // aún no se haya levantado completamente.
+                        for p in pts.iter().take(cur_count) {
+                            if p.id != 0 && !prev_slice.contains(&p.id) {
+                                let (lx, ly) =
+                                    self.orientation.map_touch(p.x, p.y, PANEL_W_I32, PANEL_H_I32);
+                                if let Some(action) = terminal::hit_test(root, lx, ly, self.kbd) {
+                                    self.handle_action(action, bus);
+                                    if !self.active {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
+
+                self.prev_ids = cur_ids;
+                self.prev_count = cur_count as u8;
             }
             _ => {}
         }

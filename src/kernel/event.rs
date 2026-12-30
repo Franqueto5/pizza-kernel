@@ -300,15 +300,26 @@ pub struct TouchPoint {
     pub y: u16,
 }
 
+impl TouchPoint {
+    pub const ZERO: Self = Self { id: 0, x: 0, y: 0 };
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TouchFrame {
     pub count: u8,
-    pub points: [TouchPoint; 3],
+    pub points: [TouchPoint; crate::kernel::touch_tracker::MAX_TOUCH_POINTS],
 }
 
 impl TouchFrame {
+    pub const fn empty() -> Self {
+        Self {
+            count: 0,
+            points: [TouchPoint::ZERO; crate::kernel::touch_tracker::MAX_TOUCH_POINTS],
+        }
+    }
+
     pub fn points(&self) -> &[TouchPoint] {
-        &self.points[..usize::from(self.count).min(3)]
+        &self.points[..usize::from(self.count).min(crate::kernel::touch_tracker::MAX_TOUCH_POINTS)]
     }
 }
 

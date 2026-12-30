@@ -30,6 +30,7 @@ pub const ABORT_USB: u8 = 2;
 pub const ABORT_POWER: u8 = 3;
 
 pub const MEDIA_SRC_VIDEO: u8 = 1 << 1;
+pub const MEDIA_SRC_TOUCH: u8 = 1 << 2;
 
 static TICK_TIMER: Mutex<RefCell<Option<PeriodicTimer<'static, Blocking>>>> =
     Mutex::new(RefCell::new(None));
@@ -81,8 +82,8 @@ pub fn init(timg0: TIMG0<'static>, fast_period_ms: u64) {
     });
 }
 
-/// Activa o desactiva una fuente de `MediaTick` (`MEDIA_SRC_AUDIO` / `MEDIA_SRC_VIDEO`).
-/// En reposo `TIMG0` corre a 25 ms (40 Hz) sin emitir `MediaTick`; con media activa pasa a 5 ms (200 Hz).
+/// Activa o desactiva una fuente de `MediaTick` (`MEDIA_SRC_VIDEO` / `MEDIA_SRC_TOUCH`).
+/// En reposo `TIMG0` corre a 25 ms (40 Hz) sin emitir `MediaTick`; con media o toque activo pasa a 5 ms (200 Hz).
 pub fn set_media_source(src_bit: u8, active: bool) {
     let cur = MEDIA_ACTIVE_MASK.load(Ordering::Relaxed);
     let want = if active { cur | src_bit } else { cur & !src_bit };

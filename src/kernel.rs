@@ -2,6 +2,7 @@ pub mod arbiter;
 pub mod bus;
 pub mod event;
 pub mod runtime;
+pub mod touch_tracker;
 
 pub use bus::{EventBus, Slice, dropped_events as bus_dropped_events};
 pub use event::{
@@ -11,6 +12,9 @@ pub use event::{
     KbdState, LedAction, LedColor, NetCommand, Orientation, PowerCommand, PowerSample, PsramCommand,
     RtcCommand, SdCommand, SmpCommand, Telemetry, TerminalCommand, TouchCommand, TouchFrame,
     TouchPoint, VideoCommand, VideoPlayRequest, WgetRequest, WifiCommand, WifiConnectRequest,
+};
+pub use touch_tracker::{
+    MAX_TOUCH_POINTS, TouchDiffEvent, TouchDiffKind, TouchDiffer, TouchTracker,
 };
 
 use alloc::boxed::Box;

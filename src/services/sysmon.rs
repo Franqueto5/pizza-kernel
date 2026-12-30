@@ -1,6 +1,7 @@
 use crate::gfx::{Orientation, PANEL_H_I32, PANEL_W_I32};
 use crate::kernel::{
-    Core1Job, DisplayEvent, Event, EventBus, EventMask, PsramCommand, Slice, SmpCommand, Telemetry,
+    Core1Job, DisplayEvent, Event, EventBus, EventMask, MAX_TOUCH_POINTS, PsramCommand, Slice,
+    SmpCommand, Telemetry, TouchDiffEvent, TouchDiffKind, TouchDiffer,
     runtime::{self, InputEvent, InputKind},
 };
 use crate::platform::{console, memory, psram::PsramController, smp};
@@ -98,23 +99,19 @@ impl Slice for SmpMonitor {
 }
 
 /// Puente ligero entre el `EventBus` y las fachadas síncronas de `kernel::runtime`
-/// (snapshot de telemetría y cola de entrada para binarios `/bin`).
+/// (snapshot de telemetría y cola de entrada multitouch para binarios `/bin`).
 pub struct RuntimeBridge {
     orientation: Orientation,
-    touch_down: bool,
-    last_touch_x: i32,
-    last_touch_y: i32,
-    last_touch_id: u8,
+    differ: TouchDiffer,
+    last_clear_gen: u32,
 }
 
 impl RuntimeBridge {
     pub fn new() -> Self {
         Self {
             orientation: Orientation::Portrait0,
-            touch_down: false,
-            last_touch_x: 0,
-            last_touch_y: 0,
-            last_touch_id: 0,
+            differ: TouchDiffer::new(),
+            last_clear_gen: 0,
         }
     }
 }
@@ -143,32 +140,33 @@ impl Slice for RuntimeBridge {
                 Telemetry::Imu(imu) => runtime::telemetry::update_imu(imu),
             },
             &Event::TouchFrame(frame) => {
+                let cgen = runtime::input::clear_gen();
+                if cgen != self.last_clear_gen {
+                    self.last_clear_gen = cgen;
+                    self.differ.reset();
+                }
                 if !runtime::display::is_app_active() {
-                    self.touch_down = false;
+                    self.differ.reset();
                     return;
                 }
-                if let Some(pt) = frame.points().first() {
+                let mut mapped = [(0u8, 0i32, 0i32); MAX_TOUCH_POINTS];
+                let pts = frame.points();
+                let count = pts.len().min(MAX_TOUCH_POINTS);
+                for (i, pt) in pts.iter().take(count).enumerate() {
                     let (lx, ly) =
                         self.orientation
                             .map_touch(pt.x, pt.y, PANEL_W_I32, PANEL_H_I32);
-                    let kind = if self.touch_down {
-                        InputKind::TouchMove
-                    } else {
-                        self.touch_down = true;
-                        InputKind::TouchDown
+                    mapped[i] = (pt.id, lx, ly);
+                }
+                let mut out = [TouchDiffEvent::ZERO; MAX_TOUCH_POINTS * 2];
+                let n = self.differ.diff(&mapped[..count], &mut out);
+                for ev in &out[..n] {
+                    let kind = match ev.kind {
+                        TouchDiffKind::Down => InputKind::TouchDown,
+                        TouchDiffKind::Move => InputKind::TouchMove,
+                        TouchDiffKind::Up => InputKind::TouchUp,
                     };
-                    self.last_touch_x = lx;
-                    self.last_touch_y = ly;
-                    self.last_touch_id = pt.id;
-                    runtime::input::push(InputEvent::touch(kind, lx, ly, pt.id));
-                } else if self.touch_down {
-                    self.touch_down = false;
-                    runtime::input::push(InputEvent::touch(
-                        InputKind::TouchUp,
-                        self.last_touch_x,
-                        self.last_touch_y,
-                        self.last_touch_id,
-                    ));
+                    runtime::input::push(InputEvent::touch(kind, ev.x, ev.y, ev.id));
                 }
             }
             &Event::SerialByte(b) => {

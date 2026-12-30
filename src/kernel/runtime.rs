@@ -83,9 +83,10 @@ impl InputEvent {
 }
 
 pub mod input {
+    use core::sync::atomic::AtomicU32;
     use super::*;
 
-    const CAP: usize = 32;
+    const CAP: usize = 64;
 
     struct Ring {
         buf: [InputEvent; CAP],
@@ -106,14 +107,55 @@ pub mod input {
     }
 
     static QUEUE: Mutex<RefCell<Ring>> = Mutex::new(RefCell::new(Ring::new()));
+    static CLEAR_GEN: AtomicU32 = AtomicU32::new(0);
 
     pub fn push(ev: InputEvent) {
         critical_section::with(|cs| {
             let mut q = QUEUE.borrow_ref_mut(cs);
+
+            // Coalescer `TouchMove` consecutivos del mismo `finger_id` (sin cruzar Down/Up)
+            if ev.kind == InputKind::TouchMove as u32 && q.len > 0 {
+                for rev in 0..q.len {
+                    let pos = (q.head + q.len - 1 - rev) % CAP;
+                    let cur = q.buf[pos];
+                    if (cur.kind == InputKind::TouchDown as u32
+                        || cur.kind == InputKind::TouchMove as u32
+                        || cur.kind == InputKind::TouchUp as u32)
+                        && cur.flags == ev.flags
+                    {
+                        if cur.kind == InputKind::TouchMove as u32 {
+                            q.buf[pos].x = ev.x;
+                            q.buf[pos].y = ev.y;
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+
             if q.len == CAP {
-                // Sobrescribir el evento más antiguo para no congelar entrada reciente
-                q.head = (q.head + 1) % CAP;
-                q.len -= 1;
+                // Evict inteligente: descartar el `TouchMove` más antiguo antes de perder un `Down`/`Up`
+                let mut drop_off = None;
+                for off in 0..q.len {
+                    let idx = (q.head + off) % CAP;
+                    if q.buf[idx].kind == InputKind::TouchMove as u32 {
+                        drop_off = Some(off);
+                        break;
+                    }
+                }
+                if let Some(off) = drop_off {
+                    for k in off..(q.len - 1) {
+                        let dst = (q.head + k) % CAP;
+                        let src = (q.head + k + 1) % CAP;
+                        q.buf[dst] = q.buf[src];
+                    }
+                    q.tail = (q.tail + CAP - 1) % CAP;
+                    q.len -= 1;
+                } else {
+                    // Sin moves descartables: descartar el más antiguo para no congelar entrada reciente
+                    q.head = (q.head + 1) % CAP;
+                    q.len -= 1;
+                }
             }
             let t = q.tail;
             q.buf[t] = ev;
@@ -137,12 +179,18 @@ pub mod input {
     }
 
     pub fn clear() {
+        CLEAR_GEN.fetch_add(1, Ordering::Release);
         critical_section::with(|cs| {
             let mut q = QUEUE.borrow_ref_mut(cs);
             q.head = 0;
             q.tail = 0;
             q.len = 0;
         });
+    }
+
+    #[inline]
+    pub fn clear_gen() -> u32 {
+        CLEAR_GEN.load(Ordering::Acquire)
     }
 
     pub fn pending() -> usize {

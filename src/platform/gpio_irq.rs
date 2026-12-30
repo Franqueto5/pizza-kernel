@@ -28,7 +28,7 @@ static SDIO_IRQ_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Inicializa el despachador compartido de interrupciones GPIO (`IO_MUX`):
 /// - `GPIO3` (`PWR_BUTTON`): flanco ascendente (reposo LOW, presionado HIGH).
-/// - `GPIO16` (`INT_TP`, GSL3670): cualquier flanco, habilitado por software al iniciar touch.
+/// - `GPIO16` (`INT_TP`, GSL3670): flanco descendente (pulso activo en bajo @ 60 Hz).
 /// - `GPIO8` (`SDIO DAT1`, ESP32-C6): nivel bajo cuando `enable_sdio_d1_irq()` está armado.
 pub fn init(
     io_mux: IO_MUX<'static>,
@@ -58,7 +58,7 @@ pub fn init(
         POWER_BUTTON.borrow_ref_mut(cs).replace(button);
 
         touch.clear_interrupt();
-        touch.listen(GpioEvent::AnyEdge);
+        touch.listen(GpioEvent::FallingEdge);
         TOUCH_INT.borrow_ref_mut(cs).replace(touch);
     });
 

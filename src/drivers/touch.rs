@@ -1,7 +1,10 @@
 use crate::drivers::expander::{self, ExpPin};
 use crate::drivers::i2c::{self, Bus, I2cError};
-use crate::kernel::{Event, EventBus, EventMask, ExpanderEvent, Slice, TouchCommand, TouchFrame, TouchPoint};
-use crate::platform::{console, gpio_irq, system};
+use crate::kernel::{
+    Event, EventBus, EventMask, ExpanderEvent, MAX_TOUCH_POINTS, Slice, TouchCommand, TouchFrame,
+    TouchPoint, TouchTracker,
+};
+use crate::platform::{console, gpio_irq, system, timer};
 
 const GSL3670_ADDR: u8 = 0x40;
 const REG_TOUCH_DATA: u8 = 0x80;
@@ -13,7 +16,8 @@ const PANEL_WIDTH: u16 = crate::gfx::PANEL_W as u16;
 const PANEL_HEIGHT: u16 = crate::gfx::PANEL_H as u16;
 const RAW_DRV_MAX: u32 = 26 * 64; // 1664 -> eje largo (1280 px)
 const RAW_SEN_MAX: u32 = 14 * 64; //  896 -> eje corto (800 px)
-const MAX_POINTS: usize = 3;
+const MAX_POINTS: usize = MAX_TOUCH_POINTS;
+const RELEASE_TIMEOUT_MS: u64 = 22; // 1.3x del periodo nativo 60 Hz (16.68 ms) del GSL3670
 const INVERT_X: bool = true;
 const INVERT_Y: bool = true;
 
@@ -83,6 +87,7 @@ pub struct Touch {
     was_touching: bool,
     last_log_ms: u64,
     last_irq_ms: u64,
+    tracker: TouchTracker,
 }
 
 impl Touch {
@@ -94,7 +99,16 @@ impl Touch {
             was_touching: false,
             last_log_ms: 0,
             last_irq_ms: 0,
+            tracker: TouchTracker::new(),
         }
+    }
+
+    fn clear_touch_state(&mut self) {
+        if self.was_touching {
+            self.was_touching = false;
+            timer::set_media_source(timer::MEDIA_SRC_TOUCH, false);
+        }
+        self.tracker.reset();
     }
 
     fn init_controller(&mut self) {
@@ -108,7 +122,7 @@ impl Touch {
             }
             console::warn!("touch", "GSL3670 perdio firmware en RAM -> recargando...");
             self.ready = false;
-            self.was_touching = false;
+            self.clear_touch_state();
             gpio_irq::set_touch_irq_enabled(false);
         }
         console::info!(
@@ -164,27 +178,24 @@ impl Touch {
         }
     }
 
-    fn read_frame(&self) -> Result<TouchFrame, I2cError> {
-        // 4 bytes cabecera + 3 dedos * 4 bytes = 16 bytes (entra en RX_FIFO de 32 B)
+    fn read_raw_points(&self) -> Result<([(u16, u16); MAX_POINTS], usize), I2cError> {
+        // 4 bytes cabecera + 5 dedos * 4 bytes = 24 bytes (entra en RX_FIFO de 32 B)
         let mut buf = [0u8; 4 + MAX_POINTS * 4];
         read_reg(REG_TOUCH_DATA, &mut buf)?;
 
-        let mut frame = TouchFrame {
-            count: 0,
-            points: [TouchPoint { id: 0, x: 0, y: 0 }; MAX_POINTS],
-        };
-
+        let mut pts = [(0u16, 0u16); MAX_POINTS];
         let raw_count = buf[0];
         if raw_count == 0 || raw_count > 10 {
-            return Ok(frame);
+            return Ok((pts, 0));
         }
 
         let count = (raw_count as usize).min(MAX_POINTS);
         for j in 0..count {
             let base = (j + 1) * 4;
-            let raw_y = u16::from_le_bytes([buf[base], buf[base + 1]]);
+            // En Silead GSLx680 el nibble alto de `buf[base + 1]` lleva bits de estado
+            // (`SILEAD_EXTRA_DATA_MASK = 0xF0`): enmascarar `& 0x0F` elimina el glitch `x = 0`.
+            let raw_y = u16::from_le_bytes([buf[base], buf[base + 1] & 0x0F]);
             let raw_x = u16::from_le_bytes([buf[base + 2], buf[base + 3] & 0x0F]);
-            let id = buf[base + 3] >> 4;
 
             let mut x = ((u32::from(raw_y) * u32::from(PANEL_WIDTH)) / RAW_SEN_MAX)
                 .min(u32::from(PANEL_WIDTH - 1)) as u16;
@@ -198,7 +209,16 @@ impl Touch {
                 y = (PANEL_HEIGHT - 1) - y;
             }
 
-            frame.points[j] = TouchPoint { id, x, y };
+            pts[j] = (x, y);
+        }
+        Ok((pts, count))
+    }
+
+    fn read_frame_raw_only(&self) -> Result<TouchFrame, I2cError> {
+        let (pts, count) = self.read_raw_points()?;
+        let mut frame = TouchFrame::empty();
+        for (j, &(x, y)) in pts.iter().take(count).enumerate() {
+            frame.points[j] = TouchPoint { id: 0, x, y };
         }
         frame.count = count as u8;
         Ok(frame)
@@ -233,19 +253,32 @@ impl Touch {
             console::info!("touch", "Panel tactil bloqueado (pantalla en sleep)");
             return;
         }
-        match self.read_frame() {
+        match self.read_frame_raw_only() {
             Ok(frame) => self.log_frame(&frame),
             Err(e) => console::warn!("touch", "Error leyendo 0x80: {:?}", e),
         }
     }
 
     fn poll_fast(&mut self, bus: &mut EventBus) {
-        let Ok(frame) = self.read_frame() else {
+        let Ok((raw, raw_n)) = self.read_raw_points() else {
             return;
         };
 
-        if frame.count > 0 {
-            self.was_touching = true;
+        if raw_n > 0 {
+            if !self.was_touching {
+                self.was_touching = true;
+                timer::set_media_source(timer::MEDIA_SRC_TOUCH, true);
+            }
+            let (tracked, count) = self.tracker.update(&raw[..raw_n]);
+            let mut frame = TouchFrame::empty();
+            for j in 0..usize::from(count) {
+                frame.points[j] = TouchPoint {
+                    id: tracked[j].id,
+                    x: tracked[j].x,
+                    y: tracked[j].y,
+                };
+            }
+            frame.count = count;
             if self.live {
                 let now = system::uptime_ms();
                 if now.saturating_sub(self.last_log_ms) >= 150 {
@@ -255,8 +288,8 @@ impl Touch {
             }
             bus.emit(Event::TouchFrame(frame));
         } else if self.was_touching {
-            self.was_touching = false;
-            bus.emit(Event::TouchFrame(frame)); // Release (count = 0)
+            self.clear_touch_state();
+            bus.emit(Event::TouchFrame(TouchFrame::empty())); // Release (count = 0)
         }
     }
 }
@@ -269,6 +302,7 @@ impl Slice for Touch {
     fn interests(&self) -> EventMask {
         EventMask::BOOT_COMPLETE
             .union(EventMask::TOUCH_IRQ)
+            .union(EventMask::MEDIA_TICK)
             .union(EventMask::FAST_TICK)
             .union(EventMask::TOUCH)
             .union(EventMask::EXPANDER_EVENT)
@@ -277,16 +311,18 @@ impl Slice for Touch {
     fn on_event(&mut self, event: &Event, bus: &mut EventBus) {
         match event {
             Event::BootComplete => {
-                console::info!("touch", "Driver GSL3670 registrado (IRQ GPIO16, usa 'touch init' para cargar FW)");
+                console::info!("touch", "Driver GSL3670 registrado (IRQ GPIO16 FallingEdge, 5 dedos + tracker)");
             }
             Event::TouchIrq if self.ready && self.enabled => {
                 self.last_irq_ms = system::uptime_ms();
                 self.poll_fast(bus);
             }
-            // Red de seguridad solo mientras hay un dedo apoyado (0 trafico I2C0 en reposo)
-            // para garantizar el evento Release si GSL3670 no emite pulso final al levantar.
-            Event::FastTick if self.ready && self.enabled && self.was_touching => {
-                if system::uptime_ms().saturating_sub(self.last_irq_ms) >= 40 {
+            // Watchdog de Release rápido (~22 ms vía MediaTick 5 ms, solo mientras hay dedos
+            // apoyados -> 0 tráfico I2C0 y 0 ticks extra en reposo).
+            Event::MediaTick | Event::FastTick if self.ready && self.enabled && self.was_touching => {
+                let now = system::uptime_ms();
+                if now.saturating_sub(self.last_irq_ms) >= RELEASE_TIMEOUT_MS {
+                    self.last_irq_ms = now;
                     self.poll_fast(bus);
                 }
             }
@@ -310,11 +346,8 @@ impl Slice for Touch {
                     self.enabled = on;
                     gpio_irq::set_touch_irq_enabled(self.ready && on);
                     if !on && self.was_touching {
-                        self.was_touching = false;
-                        bus.emit(Event::TouchFrame(TouchFrame {
-                            count: 0,
-                            points: [TouchPoint { id: 0, x: 0, y: 0 }; MAX_POINTS],
-                        }));
+                        self.clear_touch_state();
+                        bus.emit(Event::TouchFrame(TouchFrame::empty()));
                     }
                     if !self.ready {
                         console::warn!(
@@ -335,7 +368,7 @@ impl Slice for Touch {
             &Event::ExpanderEvent(ExpanderEvent::LcdPowerReady(_)) => {
                 if self.ready {
                     self.ready = false;
-                    self.was_touching = false;
+                    self.clear_touch_state();
                     gpio_irq::set_touch_irq_enabled(false);
                     console::warn!(
                         "touch",
