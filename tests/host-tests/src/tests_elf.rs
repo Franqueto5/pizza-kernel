@@ -104,6 +104,7 @@ fn accepts_wx_split_and_real_repo_binaries() {
         "../../sdk/examples/pmp_test/pmp_test",
         "../../sdk/examples/ui_demo/ui_demo",
         "../../sdk/examples/ui_demo_rs/ui_demo_rs",
+        "../../sdk/examples/raycast_demo/raycast_demo",
     ] {
         let bytes = std::fs::read(rel).unwrap_or_else(|e| panic!("leer {rel}: {e}"));
         let p = validate_elf32_riscv(&bytes, CODE_BASE, CODE_END)

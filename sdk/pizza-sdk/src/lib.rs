@@ -7,6 +7,7 @@
 
 pub mod fb;
 pub mod ffi;
+pub mod game;
 pub mod ui;
 
 #[cfg(test)]

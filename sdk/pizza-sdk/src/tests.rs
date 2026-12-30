@@ -264,3 +264,167 @@ fn keyboard_gap_hit_utf8_and_cancel_revert() {
     assert!(kbd.apply_to(&mut inp));
     assert_eq!(inp.text(), "hola9");
 }
+
+#[test]
+fn game_math_fx16_trig_and_rng() {
+    use crate::game::math::*;
+
+    assert_eq!(fx_to_int(fx_mul(fx_from_int(3), fx_from_int(7))), 21);
+    assert_eq!(fx_mul(fx_from_int(-4), FX_HALF), fx_from_int(-2));
+    assert_eq!(fx_div(fx_from_int(15), fx_from_int(4)), (3 << 16) + (3 << 14)); // 3.75 exacto
+    assert_eq!(fx_div(fx_from_int(-10), fx_from_int(2)), fx_from_int(-5));
+    assert_eq!(isqrt_u32(144), 12);
+    assert_eq!(fx_to_int(fx_sqrt(fx_from_int(9))), 3);
+
+    // Identidades trigonométricas (1024 pasos por vuelta)
+    assert_eq!(fx_sin(0), 0);
+    assert_eq!(fx_sin(ANG_90), FX_ONE);
+    assert_eq!(fx_sin(ANG_180), 0);
+    assert_eq!(fx_sin(ANG_270), -FX_ONE);
+    assert_eq!(fx_cos(0), FX_ONE);
+    assert_eq!(fx_cos(ANG_90), 0);
+    assert_eq!(fx_cos(ANG_180), -FX_ONE);
+    // sin^2(45°) + cos^2(45°) ≈ 1.0
+    let s45 = fx_sin(128);
+    let c45 = fx_cos(128);
+    let sum = fx_mul(s45, s45) + fx_mul(c45, c45);
+    assert!((sum - FX_ONE).abs() < 64);
+
+    let mut rng = Rng::new(12345);
+    let a = rng.next_u32();
+    let b = rng.next_u32();
+    assert_ne!(a, b);
+}
+
+#[test]
+fn game_surface_indexed8_sprites_zbuf_and_25d() {
+    use crate::game::math::{FX_ONE, fx_from_int};
+    use crate::game::surface::*;
+
+    let mut fb = [0u16; 64 * 48];
+    let mut gs = GameSurface::new(&mut fb, 64, 48, 64);
+
+    // Paleta 8-bit + blit indexado
+    let mut rgb768 = [0u8; 768];
+    rgb768[3] = 255; // índice 1 = rojo
+    rgb768[7] = 255; // índice 2 = verde
+    let mut pal = Palette256::new();
+    pal.set_rgb888(&rgb768);
+    assert_eq!(pal.entries[1], rgb565(255, 0, 0));
+    assert_eq!(pal.entries[2], rgb565(0, 255, 0));
+
+    let idx_buf = [1u8; 16 * 8];
+    gs.blit_indexed8(&idx_buf, 16, 8, 16, &pal);
+    assert_eq!(gs.pixels[0], rgb565(255, 0, 0));
+    assert_eq!(gs.pixels[7 * 64 + 15], rgb565(255, 0, 0));
+    assert_eq!(gs.pixels[16], 0);
+
+    // Sprite con colorkey + Z-buffer 1D (columna 4 ocluida, columna 5 visible)
+    let ck = rgb565(255, 0, 255);
+    let fg = rgb565(0, 255, 255);
+    let spr_px = [ck, fg, fg, fg];
+    let spr = Sprite { pixels: &spr_px, w: 2, h: 2, stride: 2, colorkey: ck as u32 };
+    let mut zbuf = [fx_from_int(10); 64];
+    zbuf[4] = fx_from_int(1); // pared más cerca en x=4
+    gs.clear(0);
+    gs.blit_sprite_scaled_z(Some(&zbuf), 4, 4, 2, 2, &spr, fx_from_int(3), 31);
+    assert_eq!(gs.pixels[5 * 64 + 4], 0);  // bloqueado por Z-buffer
+    assert_eq!(gs.pixels[5 * 64 + 5], fg); // visible
+
+    // Columna texturizada + triángulo flat + sombra
+    let tex = [rgb565(200, 100, 50); 4 * 4];
+    gs.clear(0);
+    gs.draw_tex_column(10, 4, 20, &tex, 4, 4, 1, 16);
+    assert_eq!(gs.pixels[10 * 64 + 10], rgb565_shade(rgb565(200, 100, 50), 16));
+    assert_eq!(gs.pixels[3 * 64 + 10], 0);
+
+    gs.fill_triangle(20, 10, 30, 10, 25, 20, 0xFFFF);
+    assert_eq!(gs.pixels[12 * 64 + 25], 0xFFFF);
+    assert_eq!(gs.pixels[10 * 64 + 25], 0xFFFF);
+    assert_eq!(gs.pixels[21 * 64 + 25], 0);
+
+    // Span texturizado potencia de 2
+    gs.draw_tex_span(30, 0, 16, 0, 0, FX_ONE, 0, &tex, 3, 3, 2, 31);
+    assert_eq!(gs.pixels[30 * 64 + 7], rgb565(200, 100, 50));
+}
+
+#[test]
+fn game_virtual_pad_multitouch_and_serial_timeout() {
+    use crate::game::pad::*;
+
+    let mut pad = VirtualPad::empty();
+    pad.init(1280, 800);
+
+    let touch_f = |kind: u32, x: i32, y: i32, fid: u32| InputEvent {
+        kind,
+        x,
+        y,
+        key: 0,
+        flags: fid,
+    };
+
+    // Dedo 0 mueve stick hacia arriba + dedo 1 mantiene FIRE al mismo tiempo (multitouch real)
+    pad.feed_event(&touch_f(INPUT_TOUCH_DOWN, pad.stick_cx, pad.stick_cy - pad.stick_radius, 0), 100);
+    pad.feed_event(&touch_f(INPUT_TOUCH_DOWN, pad.buttons[0].cx, pad.buttons[0].cy, 1), 105);
+    pad.update(110);
+    assert_ne!(pad.held & BTN_UP, 0);
+    assert_ne!(pad.held & BTN_FIRE, 0);
+    assert_ne!(pad.just_pressed & BTN_FIRE, 0);
+    assert!(pad.stick_y < -200);
+
+    // Siguiente tick sin cambios -> just_pressed limpio, held intacto
+    pad.update(140);
+    assert_eq!(pad.just_pressed & BTN_FIRE, 0);
+    assert_ne!(pad.held & BTN_FIRE, 0);
+
+    // Soltar dedo 1 (FIRE) mantiene dedo 0 (stick UP)
+    pad.feed_event(&touch_f(INPUT_TOUCH_UP, pad.buttons[0].cx, pad.buttons[0].cy, 1), 150);
+    pad.update(155);
+    assert_eq!(pad.held & BTN_FIRE, 0);
+    assert_ne!(pad.just_released & BTN_FIRE, 0);
+    assert_ne!(pad.held & BTN_UP, 0);
+
+    // Tecla serial 'e' (USE) expira automáticamente tras 180 ms
+    let key_e = InputEvent { kind: INPUT_KEY_BYTE, x: 0, y: 0, key: b'e' as u32, flags: 0 };
+    pad.feed_event(&key_e, 200);
+    pad.update(210);
+    assert_ne!(pad.held & BTN_USE, 0);
+    pad.update(400);
+    assert_eq!(pad.held & BTN_USE, 0);
+}
+
+#[test]
+fn game_audio_mixer_and_fixed_timestep_loop() {
+    use crate::game::audio::{AudioMixer, Wave};
+    use crate::game::loop_ctl::{GameLoop, TIC_DOOM_US};
+
+    let mut mixer = AudioMixer::new(22050);
+    let mut buf = [0i16; 128];
+
+    // Sin voces activas -> silencio exacto
+    mixer.render(&mut buf);
+    assert!(buf.iter().all(|&s| s == 0));
+
+    // Efecto synth cuadrada paneado a la derecha -> genera energía y R > L
+    mixer.play_sfx(Wave::Square, 440, 220, 50, 220, 100);
+    mixer.render(&mut buf);
+    let energy_l: i64 = buf.iter().step_by(2).map(|&s| (s as i64).abs()).sum();
+    let energy_r: i64 = buf.iter().skip(1).step_by(2).map(|&s| (s as i64).abs()).sum();
+    assert!(energy_r > 10_000);
+    assert!(energy_r > energy_l * 2);
+
+    // Sample DMX u8 sin signo
+    static DMX: [u8; 32] = [255; 32];
+    mixer.play_pcm_u8(&DMX, 11025, false, 200, 0);
+    mixer.render(&mut buf);
+    assert!(buf.iter().any(|&s| s != 0));
+
+    // GameLoop 35 Hz: 2 tics exactos + clamp anti-spiral-of-death + contador FPS
+    let mut gl = GameLoop::new(TIC_DOOM_US);
+    gl.reset(1_000_000);
+    assert_eq!(gl.begin_frame(1_000_000 + 2 * TIC_DOOM_US as u64), 2);
+    assert_eq!(gl.tick_count, 2);
+    // Salto gigante de 5 segundos -> clamped a max_steps (4)
+    assert_eq!(gl.begin_frame(6_000_000), 4);
+    assert_eq!(gl.fps, 2);
+}
