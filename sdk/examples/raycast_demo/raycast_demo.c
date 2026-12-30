@@ -483,6 +483,10 @@ int32_t pizza_main(const PizzaApi *api, int32_t argc, const char *const *argv) {
 
         if (aud) pizza_mixer_pump(&g_mixer, aud);
         api->yield_kernel();
+        /* Drenar eventos táctiles llegados durante el present/VSync para mínima latencia */
+        while (inp->poll(&ev) == 1) {
+            pizza_pad_feed_event(&g_pad, &ev, (uint32_t)api->uptime_ms());
+        }
     }
 
     if (aud) pizza_mixer_close(&g_mixer, aud);

@@ -359,6 +359,7 @@ pub struct Button {
     pub role: Role,
     pub flags: u8,
     pub pressed: bool,
+    active_fid: u8,
     pub toggled: bool,
     pub dirty: bool,
     pub radius: i32,
@@ -377,6 +378,7 @@ impl Button {
             role,
             flags: BTN_FLAG_NONE,
             pressed: false,
+            active_fid: 0,
             toggled: false,
             dirty: true,
             radius: -1,
@@ -455,10 +457,12 @@ impl Button {
         if (self.flags & (BTN_FLAG_DISABLED | BTN_FLAG_HIDDEN)) != 0 {
             return false;
         }
+        let fid = (ev.flags & 0xFF) as u8;
         match ev.kind {
             INPUT_TOUCH_DOWN => {
-                if self.rect.contains(ev.x, ev.y) {
+                if !self.pressed && self.rect.contains(ev.x, ev.y) {
                     self.pressed = true;
+                    self.active_fid = fid;
                     self.down_ms = now_ms;
                     self.dirty = true;
                     sig_q.emit_values(SignalKind::ButtonDown, self.id, ev.x, ev.y);
@@ -466,7 +470,7 @@ impl Button {
                 }
             }
             INPUT_TOUCH_MOVE => {
-                if self.pressed {
+                if self.pressed && fid == self.active_fid {
                     if !self.rect.contains_slop(ev.x, ev.y, TOUCH_CANCEL_SLOP_PX) {
                         self.pressed = false;
                         self.dirty = true;
@@ -475,7 +479,7 @@ impl Button {
                 }
             }
             INPUT_TOUCH_UP => {
-                if self.pressed {
+                if self.pressed && fid == self.active_fid {
                     let inside = self.rect.contains_slop(ev.x, ev.y, TOUCH_CANCEL_SLOP_PX);
                     let held_ms = now_ms.wrapping_sub(self.down_ms);
                     self.pressed = false;
@@ -711,6 +715,7 @@ pub struct List<const N: usize> {
     drag_start_y: i32,
     drag_start_scroll: i32,
     touch_active: bool,
+    active_fid: u8,
     dragging: bool,
     pub show_scrollbar: bool,
     pub auto_scroll_bottom: bool,
@@ -736,6 +741,7 @@ impl<const N: usize> List<N> {
             drag_start_y: 0,
             drag_start_scroll: 0,
             touch_active: false,
+            active_fid: 0,
             dragging: false,
             show_scrollbar: true,
             auto_scroll_bottom: false,
@@ -998,11 +1004,13 @@ impl<const N: usize> List<N> {
     }
 
     pub fn handle_touch(&mut self, ev: &InputEvent, sig_q: &mut SignalQueue) -> bool {
+        let fid = (ev.flags & 0xFF) as u8;
         match ev.kind {
             INPUT_TOUCH_DOWN => {
-                if self.rect.contains(ev.x, ev.y) {
+                if !self.touch_active && self.rect.contains(ev.x, ev.y) {
                     let row = self.hit_row(ev.x, ev.y);
                     self.touch_active = true;
+                    self.active_fid = fid;
                     self.dragging = false;
                     self.drag_start_y = ev.y;
                     self.drag_start_scroll = self.scroll_px;
@@ -1016,7 +1024,7 @@ impl<const N: usize> List<N> {
                 }
             }
             INPUT_TOUCH_MOVE => {
-                if self.touch_active {
+                if self.touch_active && fid == self.active_fid {
                     let dy = ev.y - self.drag_start_y;
                     if !self.dragging && dy.abs() >= TOUCH_DRAG_THRESH_PX {
                         self.dragging = true;
@@ -1037,7 +1045,7 @@ impl<const N: usize> List<N> {
                 }
             }
             INPUT_TOUCH_UP => {
-                if self.touch_active {
+                if self.touch_active && fid == self.active_fid {
                     let was_drag = self.dragging;
                     let p_idx = self.pressed_idx;
                     self.touch_active = false;

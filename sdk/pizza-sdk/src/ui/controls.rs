@@ -60,6 +60,7 @@ pub struct Slider {
     pub show_ticks: bool,
     pub disabled: bool,
     pub dragging: bool,
+    active_fid: u8,
     pub dirty: bool,
     pub radius: i32,
     pub track_thick: i32,
@@ -106,6 +107,7 @@ impl Slider {
             show_ticks: false,
             disabled: false,
             dragging: false,
+            active_fid: 0,
             dirty: true,
             radius: -1,
             track_thick: 12,
@@ -207,11 +209,13 @@ impl Slider {
         if self.disabled {
             return false;
         }
+        let fid = (ev.flags & 0xFF) as u8;
         match ev.kind {
             INPUT_TOUCH_DOWN => {
-                if self.rect.contains(ev.x, ev.y) {
+                if !self.dragging && self.rect.contains(ev.x, ev.y) {
                     let nv = self.value_from_point(ev.x, ev.y);
                     self.dragging = true;
+                    self.active_fid = fid;
                     self.dirty = true;
                     if nv != self.value {
                         self.value = nv;
@@ -221,7 +225,7 @@ impl Slider {
                 }
             }
             INPUT_TOUCH_MOVE => {
-                if self.dragging {
+                if self.dragging && fid == self.active_fid {
                     let nv = self.value_from_point(ev.x, ev.y);
                     if nv != self.value {
                         self.value = nv;
@@ -232,7 +236,7 @@ impl Slider {
                 }
             }
             INPUT_TOUCH_UP => {
-                if self.dragging {
+                if self.dragging && fid == self.active_fid {
                     let nv = self.value_from_point(ev.x, ev.y);
                     self.dragging = false;
                     self.value = nv;
@@ -395,6 +399,7 @@ pub struct Switch {
     pub role: Role,
     pub checked: bool,
     pub pressed: bool,
+    active_fid: u8,
     pub disabled: bool,
     pub dirty: bool,
     pub radius: i32,
@@ -416,6 +421,7 @@ impl Switch {
             role,
             checked: initial_checked,
             pressed: false,
+            active_fid: 0,
             disabled: false,
             dirty: true,
             radius: -1,
@@ -431,16 +437,18 @@ impl Switch {
         if self.disabled {
             return false;
         }
+        let fid = (ev.flags & 0xFF) as u8;
         match ev.kind {
             INPUT_TOUCH_DOWN => {
-                if self.rect.contains(ev.x, ev.y) {
+                if !self.pressed && self.rect.contains(ev.x, ev.y) {
                     self.pressed = true;
+                    self.active_fid = fid;
                     self.dirty = true;
                     return true;
                 }
             }
             INPUT_TOUCH_MOVE => {
-                if self.pressed {
+                if self.pressed && fid == self.active_fid {
                     if !self.rect.contains_slop(ev.x, ev.y, TOUCH_CANCEL_SLOP_PX) {
                         self.pressed = false;
                         self.dirty = true;
@@ -449,7 +457,7 @@ impl Switch {
                 }
             }
             INPUT_TOUCH_UP => {
-                if self.pressed {
+                if self.pressed && fid == self.active_fid {
                     let inside = self.rect.contains_slop(ev.x, ev.y, TOUCH_CANCEL_SLOP_PX);
                     self.pressed = false;
                     if inside {
@@ -556,6 +564,7 @@ pub struct Stepper {
     pub role: Role,
     pub disabled: bool,
     held_dir: i8,
+    active_fid: u8,
     hold_start_ms: u32,
     last_rep_ms: u32,
     pub dirty: bool,
@@ -600,6 +609,7 @@ impl Stepper {
             role,
             disabled: false,
             held_dir: 0,
+            active_fid: 0,
             hold_start_ms: 0,
             last_rep_ms: 0,
             dirty: true,
@@ -638,11 +648,13 @@ impl Stepper {
         if self.disabled {
             return false;
         }
+        let fid = (ev.flags & 0xFF) as u8;
         let (rm, _, rp) = self.zones();
         match ev.kind {
             INPUT_TOUCH_DOWN => {
-                if rm.contains(ev.x, ev.y) {
+                if self.held_dir == 0 && rm.contains(ev.x, ev.y) {
                     self.held_dir = -1;
+                    self.active_fid = fid;
                     self.hold_start_ms = now_ms;
                     self.last_rep_ms = now_ms;
                     self.dirty = true;
@@ -650,8 +662,9 @@ impl Stepper {
                     self.apply_delta(-step, sig_q);
                     return true;
                 }
-                if rp.contains(ev.x, ev.y) {
+                if self.held_dir == 0 && rp.contains(ev.x, ev.y) {
                     self.held_dir = 1;
+                    self.active_fid = fid;
                     self.hold_start_ms = now_ms;
                     self.last_rep_ms = now_ms;
                     self.dirty = true;
@@ -661,7 +674,7 @@ impl Stepper {
                 }
             }
             INPUT_TOUCH_MOVE => {
-                if self.held_dir != 0 {
+                if self.held_dir != 0 && fid == self.active_fid {
                     let target = if self.held_dir < 0 { rm } else { rp };
                     if !target.contains_slop(ev.x, ev.y, TOUCH_CANCEL_SLOP_PX) {
                         self.held_dir = 0;
@@ -671,7 +684,7 @@ impl Stepper {
                 }
             }
             INPUT_TOUCH_UP => {
-                if self.held_dir != 0 {
+                if self.held_dir != 0 && fid == self.active_fid {
                     self.held_dir = 0;
                     self.dirty = true;
                     sig_q.emit_values(SignalKind::ValueCommit, self.id, self.value, 0);
@@ -790,6 +803,7 @@ pub struct Segmented {
     pub count: u8,
     pub selected: u8,
     pressed: i8,
+    active_fid: u8,
     pub role: Role,
     pub dirty: bool,
     pub radius: i32,
@@ -827,6 +841,7 @@ impl Segmented {
             count: count as u8,
             selected: sel,
             pressed: -1,
+            active_fid: 0,
             role,
             dirty: true,
             radius: -1,
@@ -846,13 +861,15 @@ impl Segmented {
         if self.count == 0 {
             return false;
         }
+        let fid = (ev.flags & 0xFF) as u8;
         let g = self.grid();
         match ev.kind {
             INPUT_TOUCH_DOWN => {
-                if self.rect.contains(ev.x, ev.y) {
+                if self.pressed < 0 && self.rect.contains(ev.x, ev.y) {
                     for i in 0..self.count {
                         if g.cell(i, 0).contains_slop(ev.x, ev.y, 2) {
                             self.pressed = i as i8;
+                            self.active_fid = fid;
                             self.dirty = true;
                             return true;
                         }
@@ -861,7 +878,7 @@ impl Segmented {
                 }
             }
             INPUT_TOUCH_MOVE => {
-                if self.pressed >= 0 {
+                if self.pressed >= 0 && fid == self.active_fid {
                     if !self.rect.contains_slop(ev.x, ev.y, TOUCH_CANCEL_SLOP_PX) {
                         self.pressed = -1;
                         self.dirty = true;
@@ -870,7 +887,7 @@ impl Segmented {
                 }
             }
             INPUT_TOUCH_UP => {
-                if self.pressed >= 0 {
+                if self.pressed >= 0 && fid == self.active_fid {
                     let idx = self.pressed as u8;
                     self.pressed = -1;
                     if g.cell(idx, 0).contains_slop(ev.x, ev.y, TOUCH_CANCEL_SLOP_PX)

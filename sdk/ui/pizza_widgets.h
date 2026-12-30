@@ -296,6 +296,7 @@ typedef struct {
     uint8_t     role;       /* PizzaUiRole */
     uint8_t     flags;      /* PIZZA_BTN_FLAG_* */
     uint8_t     pressed;
+    uint8_t     active_fid;
     uint8_t     toggled;
     uint8_t     dirty;
     int32_t     radius;     /* < 0 usa theme->radius */
@@ -317,6 +318,7 @@ static inline void pizza_btn_init(PizzaUiButton *b,
     b->role = (uint8_t)role;
     b->flags = PIZZA_BTN_FLAG_NONE;
     b->pressed = 0u;
+    b->active_fid = 0u;
     b->toggled = 0u;
     b->dirty = 1u;
     b->radius = -1;
@@ -383,12 +385,15 @@ static inline int pizza_btn_handle_touch(PizzaUiButton *b,
                                          const PizzaInputEvent *ev,
                                          uint32_t now_ms,
                                          PizzaUiSignalQueue *sig_q) {
+    uint8_t fid;
     if (!b || !ev) return 0;
     if ((b->flags & (PIZZA_BTN_FLAG_DISABLED | PIZZA_BTN_FLAG_HIDDEN)) != 0u) return 0;
+    fid = (uint8_t)(ev->flags & 0xFFu);
 
     if (ev->kind == PIZZA_INPUT_TOUCH_DOWN) {
-        if (pizza_rect_contains(b->rect, ev->x, ev->y)) {
+        if (!b->pressed && pizza_rect_contains(b->rect, ev->x, ev->y)) {
             b->pressed = 1u;
+            b->active_fid = fid;
             b->down_ms = now_ms;
             b->dirty = 1u;
             if (sig_q) {
@@ -397,7 +402,7 @@ static inline int pizza_btn_handle_touch(PizzaUiButton *b,
             return 1;
         }
     } else if (ev->kind == PIZZA_INPUT_TOUCH_MOVE) {
-        if (b->pressed) {
+        if (b->pressed && fid == b->active_fid) {
             if (!pizza_rect_contains_slop(b->rect, ev->x, ev->y, PIZZA_TOUCH_CANCEL_SLOP_PX)) {
                 b->pressed = 0u;
                 b->dirty = 1u;
@@ -405,7 +410,7 @@ static inline int pizza_btn_handle_touch(PizzaUiButton *b,
             return 1;
         }
     } else if (ev->kind == PIZZA_INPUT_TOUCH_UP) {
-        if (b->pressed) {
+        if (b->pressed && fid == b->active_fid) {
             int inside = pizza_rect_contains_slop(b->rect, ev->x, ev->y, PIZZA_TOUCH_CANCEL_SLOP_PX);
             uint32_t held_ms = now_ms - b->down_ms;
             b->pressed = 0u;
@@ -582,6 +587,7 @@ typedef struct {
     int32_t          drag_start_y;
     int32_t          drag_start_scroll;
     uint8_t          touch_active;
+    uint8_t          active_fid;
     uint8_t          dragging;
     uint8_t          show_scrollbar;
     uint8_t          auto_scroll_bottom;
@@ -611,6 +617,7 @@ static inline void pizza_list_init(PizzaUiList *l,
     l->drag_start_y = 0;
     l->drag_start_scroll = 0;
     l->touch_active = 0u;
+    l->active_fid = 0u;
     l->dragging = 0u;
     l->show_scrollbar = 1u;
     l->auto_scroll_bottom = 0u;
@@ -843,11 +850,14 @@ static inline int32_t pizza_list_hit_row(const PizzaUiList *l, int32_t tx, int32
 static inline int pizza_list_handle_touch(PizzaUiList *l,
                                           const PizzaInputEvent *ev,
                                           PizzaUiSignalQueue *sig_q) {
+    uint8_t fid;
     if (!l || !ev) return 0;
+    fid = (uint8_t)(ev->flags & 0xFFu);
     if (ev->kind == PIZZA_INPUT_TOUCH_DOWN) {
-        if (pizza_rect_contains(l->rect, ev->x, ev->y)) {
+        if (!l->touch_active && pizza_rect_contains(l->rect, ev->x, ev->y)) {
             int32_t row = pizza_list_hit_row(l, ev->x, ev->y);
             l->touch_active = 1u;
+            l->active_fid = fid;
             l->dragging = 0u;
             l->drag_start_y = ev->y;
             l->drag_start_scroll = l->scroll_px;
@@ -860,7 +870,7 @@ static inline int pizza_list_handle_touch(PizzaUiList *l,
             return 1;
         }
     } else if (ev->kind == PIZZA_INPUT_TOUCH_MOVE) {
-        if (l->touch_active) {
+        if (l->touch_active && fid == l->active_fid) {
             int32_t dy = ev->y - l->drag_start_y;
             int32_t ady = (dy < 0) ? -dy : dy;
             if (!l->dragging && ady >= PIZZA_TOUCH_DRAG_THRESH_PX) {
@@ -881,7 +891,7 @@ static inline int pizza_list_handle_touch(PizzaUiList *l,
             return 1;
         }
     } else if (ev->kind == PIZZA_INPUT_TOUCH_UP) {
-        if (l->touch_active) {
+        if (l->touch_active && fid == l->active_fid) {
             int was_drag = (int)l->dragging;
             int32_t p_idx = l->pressed_idx;
             l->touch_active = 0u;

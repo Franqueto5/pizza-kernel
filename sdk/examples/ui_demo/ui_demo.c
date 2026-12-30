@@ -581,13 +581,35 @@ static void demo_draw(void) {
         g.app.needs_full_redraw = 0u;
     }
 
-    /* Si un widget en Capa 0 repinta bajo un overlay/modal/toast, forzar repintado superior */
-    if (overlay_active && (g.header_dirty || g.status_dirty ||
-                           (tab == 0u && g.event_list.dirty) ||
-                           (tab == 3u && g.chart.dirty))) {
-        if (g.dialog.visible) g.dialog.dirty = 1u;
-        if (g.kbd.visible)    g.kbd.full_dirty = 1u;
-        if (g.toast.visible)  g.toast.dirty = 1u;
+    /* Si un widget en Capa 0 repinta un área que realmente solapa un overlay, repintar ese overlay.
+     * (Evita redibujar las 48 teclas del teclado cada 1 s cuando solo cambia el reloj del header.) */
+    if (overlay_active) {
+        PizzaRect hdr_r = pizza_grid_cell(&g.root_grid, 0u, 0u);
+        PizzaRect st_r  = pizza_grid_cell(&g.footer_grid, 0u, 0u);
+        int hit_dlg = 0, hit_kbd = 0, hit_tst = 0;
+        if (g.header_dirty) {
+            if (g.dialog.visible && pizza_rect_valid(pizza_rect_intersect(hdr_r, g.dialog.rect))) hit_dlg = 1;
+            if (g.kbd.visible    && pizza_rect_valid(pizza_rect_intersect(hdr_r, g.kbd.rect)))    hit_kbd = 1;
+            if (g.toast.visible  && pizza_rect_valid(pizza_rect_intersect(hdr_r, g.toast.rect)))  hit_tst = 1;
+        }
+        if (g.status_dirty) {
+            if (g.dialog.visible && pizza_rect_valid(pizza_rect_intersect(st_r, g.dialog.rect))) hit_dlg = 1;
+            if (g.kbd.visible    && pizza_rect_valid(pizza_rect_intersect(st_r, g.kbd.rect)))    hit_kbd = 1;
+            if (g.toast.visible  && pizza_rect_valid(pizza_rect_intersect(st_r, g.toast.rect)))  hit_tst = 1;
+        }
+        if (tab == 0u && g.event_list.dirty) {
+            if (g.dialog.visible && pizza_rect_valid(pizza_rect_intersect(g.event_list.rect, g.dialog.rect))) hit_dlg = 1;
+            if (g.kbd.visible    && pizza_rect_valid(pizza_rect_intersect(g.event_list.rect, g.kbd.rect)))    hit_kbd = 1;
+            if (g.toast.visible  && pizza_rect_valid(pizza_rect_intersect(g.event_list.rect, g.toast.rect)))  hit_tst = 1;
+        }
+        if (tab == 3u && g.chart.dirty) {
+            if (g.dialog.visible && pizza_rect_valid(pizza_rect_intersect(g.chart.rect, g.dialog.rect))) hit_dlg = 1;
+            if (g.kbd.visible    && pizza_rect_valid(pizza_rect_intersect(g.chart.rect, g.kbd.rect)))    hit_kbd = 1;
+            if (g.toast.visible  && pizza_rect_valid(pizza_rect_intersect(g.chart.rect, g.toast.rect)))  hit_tst = 1;
+        }
+        if (hit_dlg) g.dialog.dirty = 1u;
+        if (hit_kbd) g.kbd.full_dirty = 1u;
+        if (hit_tst) g.toast.dirty = 1u;
     }
 
     /* Header + Tabs + Footer */

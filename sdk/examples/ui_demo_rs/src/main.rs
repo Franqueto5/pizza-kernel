@@ -771,7 +771,7 @@ fn draw_frame(ui: &mut UiApp, g: &mut DemoState) {
         _ => {}
     }
 
-    if g.status_dirty {
+    if g.status_dirty && !g.kbd.visible {
         let val = match g.tabs.selected {
             1 => g.sld_bright.value,
             _ => g.event_list.len() as i32,
@@ -790,7 +790,9 @@ fn draw_frame(ui: &mut UiApp, g: &mut DemoState) {
         );
         g.status_dirty = false;
     }
-    draw_button_group(&mut ctx, &mut g.footer_btns, full);
+    if !g.kbd.visible {
+        draw_button_group(&mut ctx, &mut g.footer_btns, full);
+    }
 
     // Capas Z superiores (orden Z estricto)
     g.dialog.draw(&mut ctx, full);

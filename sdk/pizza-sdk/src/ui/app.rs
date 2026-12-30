@@ -177,7 +177,8 @@ impl UiApp {
         self.signals.pop()
     }
 
-    /// Presenta únicamente las regiones sucias (PPA/2D-DMA) y coopera con el kernel.
+    /// Presenta únicamente las regiones sucias (PPA/2D-DMA) y realiza pacing reactivo:
+    /// despierta de inmediato (< 1 ms) si llega entrada táctil o serial pendiente.
     pub fn present(&mut self) -> Result<()> {
         let mut res = Ok(());
         if self.dirty.dirty {
@@ -188,7 +189,14 @@ impl UiApp {
         let dt = now.wrapping_sub(self.last_present_ms);
         if dt < self.frame_ms {
             let wait = (self.frame_ms - dt).min(16);
-            self.app.sleep_ms(wait);
+            let deadline = now.wrapping_add(wait);
+            while (self.uptime_ms().wrapping_sub(deadline) as i32) < 0 {
+                self.app.yield_kernel();
+                if self.inp.pending() > 0 {
+                    break;
+                }
+                self.app.sleep_ms(1);
+            }
         } else {
             self.app.yield_kernel();
         }

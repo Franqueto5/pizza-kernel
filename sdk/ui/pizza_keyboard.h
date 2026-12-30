@@ -93,6 +93,7 @@ typedef struct {
     uint8_t     flags;       /* PIZZA_INPUT_FLAG_* */
     uint8_t     focused;
     uint8_t     pressed;
+    uint8_t     active_fid;
     uint8_t     dirty;
     int32_t     radius;
 } PizzaUiTextInput;
@@ -122,6 +123,7 @@ static inline void pizza_input_init(PizzaUiTextInput *in,
     in->flags = PIZZA_INPUT_FLAG_NONE;
     in->focused = 0u;
     in->pressed = 0u;
+    in->active_fid = 0u;
     in->dirty = 1u;
     in->radius = -1;
 }
@@ -145,15 +147,18 @@ static inline void pizza_input_set_text(PizzaUiTextInput *in, const char *text) 
 static inline int pizza_input_handle_touch(PizzaUiTextInput *in,
                                            const PizzaInputEvent *ev,
                                            PizzaUiSignalQueue *sig_q) {
+    uint8_t fid;
     if (!in || !ev || (in->flags & PIZZA_INPUT_FLAG_READONLY) != 0u) return 0;
+    fid = (uint8_t)(ev->flags & 0xFFu);
     if (ev->kind == PIZZA_INPUT_TOUCH_DOWN) {
-        if (pizza_rect_contains(in->rect, ev->x, ev->y)) {
+        if (!in->pressed && pizza_rect_contains(in->rect, ev->x, ev->y)) {
             in->pressed = 1u;
+            in->active_fid = fid;
             in->dirty = 1u;
             return 1;
         }
     } else if (ev->kind == PIZZA_INPUT_TOUCH_MOVE) {
-        if (in->pressed) {
+        if (in->pressed && fid == in->active_fid) {
             if (!pizza_rect_contains_slop(in->rect, ev->x, ev->y, PIZZA_TOUCH_CANCEL_SLOP_PX)) {
                 in->pressed = 0u;
                 in->dirty = 1u;
@@ -161,7 +166,7 @@ static inline int pizza_input_handle_touch(PizzaUiTextInput *in,
             return 1;
         }
     } else if (ev->kind == PIZZA_INPUT_TOUCH_UP) {
-        if (in->pressed) {
+        if (in->pressed && fid == in->active_fid) {
             int inside = pizza_rect_contains_slop(in->rect, ev->x, ev->y, PIZZA_TOUCH_CANCEL_SLOP_PX);
             in->pressed = 0u;
             if (inside) {
@@ -304,6 +309,7 @@ typedef struct {
     int16_t           pressed_idx;      /* -1 = ninguno, -2 = CLR, -3 = CANCEL */
     int16_t           last_drawn_press; /* Para redibujo mínimo de 1 tecla */
     uint8_t           touch_active;
+    uint8_t           active_fid;       /* Dedo activo para key-rollover 2 pulgares */
     uint32_t          down_ms;
     uint32_t          last_rep_ms;
     uint32_t          last_shift_ms;
@@ -335,6 +341,7 @@ static inline void pizza_kbd_init(PizzaUiKeyboard *k, int32_t id, PizzaRect rect
     k->pressed_idx = -1;
     k->last_drawn_press = -1;
     k->touch_active = 0u;
+    k->active_fid = 0u;
     k->down_ms = 0u;
     k->last_rep_ms = 0u;
     k->last_shift_ms = 0u;
@@ -558,6 +565,7 @@ static inline void pizza_kbd_open_for_input(PizzaUiKeyboard *k, PizzaUiTextInput
     k->visible = 1u;
     k->pressed_idx = -1;
     k->touch_active = 0u;
+    k->active_fid = 0u;
     in->focused = 1u;
     in->dirty = 1u;
     pizza_kbd_build_keys(k);
@@ -574,6 +582,7 @@ static inline void pizza_kbd_close(PizzaUiKeyboard *k) {
     k->visible = 0u;
     k->pressed_idx = -1;
     k->touch_active = 0u;
+    k->active_fid = 0u;
     k->target = (PizzaUiTextInput *)0;
 }
 
@@ -781,13 +790,33 @@ static inline int pizza_kbd_handle_input(PizzaUiKeyboard *k,
     }
 
     if (ev->kind == PIZZA_INPUT_TOUCH_DOWN) {
+        uint8_t fid = (uint8_t)(ev->flags & 0xFFu);
         if (pizza_rect_contains(k->rect, ev->x, ev->y)) {
-            int16_t hit = pizza_kbd_hit_test(k, ev->x, ev->y);
+            int16_t hit;
+            /* Key rollover: si otro dedo cae sobre una nueva tecla mientras la anterior sigue
+             * pulsada, confirmar la tecla anterior de inmediato y transferir el foco al dedo 2. */
+            if (k->touch_active && fid != k->active_fid && k->pressed_idx != -1) {
+                int16_t prev_hit = k->pressed_idx;
+                int is_del_repeated = (prev_hit >= 0 && (uint8_t)prev_hit < k->key_count &&
+                                       k->keys[prev_hit].kind == (uint8_t)PIZZA_KEY_BACKSPACE &&
+                                       (uint32_t)(now_ms - k->down_ms) >= PIZZA_TOUCH_REPEAT_DELAY_MS)
+                                      ? 1 : 0;
+                k->dirty_key_a = prev_hit;
+                k->pressed_idx = -1;
+                if (!is_del_repeated) {
+                    pizza_kbd_commit_key(k, prev_hit, now_ms, sig_q);
+                }
+                if (!k->visible) {
+                    return 1;
+                }
+            }
+            hit = pizza_kbd_hit_test(k, ev->x, ev->y);
             k->touch_active = 1u;
+            k->active_fid = fid;
             k->down_ms = now_ms;
             k->last_rep_ms = now_ms;
             if (hit != k->pressed_idx) {
-                k->dirty_key_a = k->pressed_idx;
+                if (k->dirty_key_a == -1) k->dirty_key_a = k->pressed_idx;
                 k->dirty_key_b = hit;
                 k->pressed_idx = hit;
             }
@@ -796,7 +825,8 @@ static inline int pizza_kbd_handle_input(PizzaUiKeyboard *k,
         /* Tocar fuera del teclado cuando está abierto no atraviesa a la capa inferior */
         return 1;
     } else if (ev->kind == PIZZA_INPUT_TOUCH_MOVE) {
-        if (k->touch_active) {
+        uint8_t fid = (uint8_t)(ev->flags & 0xFFu);
+        if (k->touch_active && fid == k->active_fid) {
             int16_t hit = pizza_kbd_hit_test(k, ev->x, ev->y);
             if (hit != k->pressed_idx) {
                 k->dirty_key_a = k->pressed_idx;
@@ -808,7 +838,8 @@ static inline int pizza_kbd_handle_input(PizzaUiKeyboard *k,
             return 1;
         }
     } else if (ev->kind == PIZZA_INPUT_TOUCH_UP) {
-        if (k->touch_active) {
+        uint8_t fid = (uint8_t)(ev->flags & 0xFFu);
+        if (k->touch_active && fid == k->active_fid) {
             int16_t hit = k->pressed_idx;
             k->touch_active = 0u;
             k->dirty_key_a = k->pressed_idx;

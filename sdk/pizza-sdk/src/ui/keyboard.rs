@@ -55,6 +55,7 @@ pub struct TextInput<const CAP: usize> {
     pub flags: u8,
     pub focused: bool,
     pressed: bool,
+    active_fid: u8,
     pub dirty: bool,
     pub radius: i32,
 }
@@ -79,6 +80,7 @@ impl<const CAP: usize> TextInput<CAP> {
             flags: INPUT_FLAG_NONE,
             focused: false,
             pressed: false,
+            active_fid: 0,
             dirty: true,
             radius: -1,
         }
@@ -121,16 +123,18 @@ impl<const CAP: usize> TextInput<CAP> {
         if (self.flags & INPUT_FLAG_READONLY) != 0 {
             return false;
         }
+        let fid = (ev.flags & 0xFF) as u8;
         match ev.kind {
             INPUT_TOUCH_DOWN => {
-                if self.rect.contains(ev.x, ev.y) {
+                if !self.pressed && self.rect.contains(ev.x, ev.y) {
                     self.pressed = true;
+                    self.active_fid = fid;
                     self.dirty = true;
                     return true;
                 }
             }
             INPUT_TOUCH_MOVE => {
-                if self.pressed {
+                if self.pressed && fid == self.active_fid {
                     if !self.rect.contains_slop(ev.x, ev.y, TOUCH_CANCEL_SLOP_PX) {
                         self.pressed = false;
                         self.dirty = true;
@@ -139,7 +143,7 @@ impl<const CAP: usize> TextInput<CAP> {
                 }
             }
             INPUT_TOUCH_UP => {
-                if self.pressed {
+                if self.pressed && fid == self.active_fid {
                     let inside = self.rect.contains_slop(ev.x, ev.y, TOUCH_CANCEL_SLOP_PX);
                     self.pressed = false;
                     if inside {
@@ -306,6 +310,7 @@ pub struct Keyboard {
 
     pressed_idx: i16, // -1 = ninguno, -2 = CLR, -3 = ESC
     touch_active: bool,
+    active_fid: u8,
     down_ms: u32,
     last_rep_ms: u32,
 
@@ -338,6 +343,7 @@ impl Keyboard {
             edit_max: KBD_EDIT_CAP - 1,
             pressed_idx: -1,
             touch_active: false,
+            active_fid: 0,
             down_ms: 0,
             last_rep_ms: 0,
             full_dirty: true,
@@ -402,6 +408,7 @@ impl Keyboard {
         self.visible = true;
         self.pressed_idx = -1;
         self.touch_active = false;
+        self.active_fid = 0;
         input.set_focused(true);
         self.build_keys();
         self.full_dirty = true;
@@ -430,6 +437,7 @@ impl Keyboard {
         self.visible = false;
         self.pressed_idx = -1;
         self.touch_active = false;
+        self.active_fid = 0;
     }
 
     fn push_ascii(&mut self, b: u8) -> bool {
@@ -798,13 +806,34 @@ impl Keyboard {
                 false
             }
             INPUT_TOUCH_DOWN => {
+                let fid = (ev.flags & 0xFF) as u8;
                 if self.rect.contains(ev.x, ev.y) {
+                    // Key rollover: si cae un 2.º dedo sobre otra tecla, commitea la tecla 1
+                    // de inmediato y transfiere el foco al nuevo dedo.
+                    if self.touch_active && fid != self.active_fid && self.pressed_idx != -1 {
+                        let prev_hit = self.pressed_idx;
+                        let is_del_repeated = prev_hit >= 0
+                            && (prev_hit as usize) < self.key_count
+                            && self.keys[prev_hit as usize].kind == KeyKind::Backspace
+                            && now_ms.wrapping_sub(self.down_ms) >= TOUCH_REPEAT_DELAY_MS;
+                        self.dirty_key_a = prev_hit;
+                        self.pressed_idx = -1;
+                        if !is_del_repeated {
+                            self.commit_key(prev_hit, sig_q);
+                        }
+                        if !self.visible {
+                            return true;
+                        }
+                    }
                     let hit = self.hit_test(ev.x, ev.y);
                     self.touch_active = true;
+                    self.active_fid = fid;
                     self.down_ms = now_ms;
                     self.last_rep_ms = now_ms;
                     if hit != self.pressed_idx {
-                        self.dirty_key_a = self.pressed_idx;
+                        if self.dirty_key_a == -1 {
+                            self.dirty_key_a = self.pressed_idx;
+                        }
                         self.dirty_key_b = hit;
                         self.pressed_idx = hit;
                     }
@@ -812,7 +841,8 @@ impl Keyboard {
                 true
             }
             INPUT_TOUCH_MOVE => {
-                if self.touch_active {
+                let fid = (ev.flags & 0xFF) as u8;
+                if self.touch_active && fid == self.active_fid {
                     let hit = self.hit_test(ev.x, ev.y);
                     if hit != self.pressed_idx {
                         self.dirty_key_a = self.pressed_idx;
@@ -826,7 +856,8 @@ impl Keyboard {
                 true
             }
             INPUT_TOUCH_UP => {
-                if self.touch_active {
+                let fid = (ev.flags & 0xFF) as u8;
+                if self.touch_active && fid == self.active_fid {
                     let hit = self.pressed_idx;
                     self.touch_active = false;
                     self.dirty_key_a = self.pressed_idx;

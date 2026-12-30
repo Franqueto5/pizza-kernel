@@ -1,4 +1,4 @@
-# Historial Técnico — `pizza-kernel` (Fases 1–37 + Consolidación)
+# Historial Técnico — `pizza-kernel` (Fases 1–39)
 
 Registro detallado de la evolución del proyecto sobre **Seeed Studio reTerminal D1001 (ESP32-P4 v1.3 / eco2)**. Para el estado actual verificado en placa y los límites reales del sistema, consultar [`HARDWARE_VERIFICATION.md`](HARDWARE_VERIFICATION.md) y el [`Readme.md`](../Readme.md).
 
@@ -72,3 +72,12 @@ Registro detallado de la evolución del proyecto sobre **Seeed Studio reTerminal
 - **`IFACE_AUDIO` v2 append-only (`PizzaAudioApi` = `44 B`, stubs vDSO `73..=76`):** `pcm_open`, `pcm_write`, `pcm_queued`, `pcm_close` vía puente sin heap `kernel::runtime::audio_pcm` + `AudioCommand::AppPcmSync` sobre ventana de baja latencia (`32 KiB`, prime `4 KiB` ≈ 23 ms) en `VIDEO_PCM_RING` + `StreamResampler` + `I2S0` GDMA con silencio automático ante underrun.
 - **SDK modular de juegos (`sdk/pizza_game.h`, `sdk/game/`, `sdk/pizza_libc_shim.h` y espejo Rust `sdk/pizza-sdk/src/game/`):** matemática `Q16.16` sin `__divdi3`, superficies RGB565 + paleta 8-bit `Palette256`, sprites/billboards Z-buffered, tilemaps, columnas/spans/triángulos 2.5D, `VirtualPad` multitouch 3 dedos + WASD serial, `AudioMixer` de 8 voces (PCM DMX/i16 + synth 4 ondas), `GameLoop` 35/60 Hz y `PizzaHeap` (`malloc`/`free`) + `PizzaFile` + `pizza_qsort` O(1) stack.
 - **Demo 2.5D y tests de host (`25/25 PASS`):** `sdk/examples/raycast_demo` (`22,260 B` ELF32 W^X, 0 warnings, validada por `tests_elf`) y +4 tests en `sdk/pizza-sdk` (`12/12 PASS`).
+
+---
+
+## Fase 39 — Subsistema Táctil Multitouch Real (5 dedos) y Baja Latencia Punta a Punta
+
+- **Diagnóstico en silicio real (`touch live` en reTerminal D1001):** confirmó que `gsl3670_fw.bin` pulsa `INT_TP` a `60 Hz` (`16.68 ms`), emite `id=0` constante para todos los dedos reordenando el array, y que faltaba enmascarar `buf[base + 1] & 0x0F` (`SILEAD_EXTRA_DATA_MASK = 0xF0`), lo que producía lecturas espurias `x = 0` en el primer toque.
+- **Driver GSL3670 + IRQ + Release rápido (`src/drivers/touch.rs`, `src/platform/{gpio_irq,timer}.rs`):** corrección `buf[base + 1] & 0x0F`, `MAX_TOUCH_POINTS = 5` (24 B en RX FIFO I2C0), `GPIO16` cambiado de `AnyEdge` a `FallingEdge` (1 lectura limpia por pulso 60 Hz) y `timer::MEDIA_SRC_TOUCH` (tick `5 ms` únicamente mientras hay dedos apoyados) reduciendo la latencia de `Release` de `~50 ms` a `~22 ms` con 0 carga en reposo.
+- **Tracker multitouch global + `RuntimeBridge` + `Terminal` (`src/kernel/touch_tracker.rs`, `src/kernel/runtime.rs`, `src/services/{sysmon,terminal}.rs`):** `TouchTracker` por slots persistentes (predicción lineal $\hat{p}_t = p_{t-1} + 0.75 v_{t-1}$, asignación global óptima exacta $\le 5$ dedos y compuerta `180 px/frame`); `TouchDiffer` emitiendo `TouchUp` individual antes de `TouchDown` con deadband de `2 px`; cola `runtime::input` de `64` slots con coalescing de `TouchMove` sin perder nunca `Down`/`Up`; consola `Terminal` con *key rollover* por `id` respetando el gesto de 2 esquinas.
+- **SDK C/C++ y Rust + Demos (`30/30` tests de host PASS):** `VirtualPad` (C/Rust) adquiere controles solo en `TOUCH_DOWN` con guardias de zona en stick/botones; pacing reactivo en `pizza_ui_app_present`/`UiApp::present` (`< 1 ms` al llegar input); aislamiento por `active_fid` en todos los widgets UI + *key rollover* de 2 pulgares en `Keyboard`; `ui_demo`/`ui_demo_rs` evitan repintar el teclado cada 1 s por el header; +5 tests de host (`tests_touch.rs` 4/4 + `pizza-sdk` 13/13 → **30/30 PASS**).

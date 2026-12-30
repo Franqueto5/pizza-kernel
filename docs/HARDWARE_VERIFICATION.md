@@ -16,15 +16,16 @@ Este documento registra con precisión **qué corre hoy en silicio real** (con s
 | microSD `SDHOST` 4-bit + FAT32 + `/cfg/init.rc` | **Verificado en silicio** | SDXC `58.2 GiB` (`122,204,160` sectores), FAT32 `'PIZZAOS'` auto-montado en `622 ms` |
 | ESP32-C6 Wi-Fi SDIO 4-bit + DHCP + DNS + SNTP → RTC | **Verificado en silicio** | ESP-Hosted-MCU `v2.3.2`, WPA2 CH=6 (auto-retry 3/4), DHCP `192.168.1.35`, DNS `52 ms`, SNTP `stratum=3` en `12 ms` → RTC actualizado |
 | HTTP OTA `wget` directo a FAT32 | **Verificado en silicio** | `13,720 B` en `89 ms` (~154 KB/s) a `/bin/pmp_test` |
-| Display MIPI-DSI 800×1280 RGB565 + Touch GSL3670 + Dashboard | **Verificado en silicio** | JD9365 ID `93 65 04` (1200 Mbps / 40 MHz), FW GSL3670 `22,935 B` en `963 ms` (`0xB0 = 5A 5A 5A 5A OK`), Dashboard `1 Hz` |
+| Display MIPI-DSI 800×1280 RGB565 + Touch GSL3670 + Dashboard | **Verificado en silicio** *(Fase 39 pendiente re-prueba)* | JD9365 ID `93 65 04` (1200 Mbps / 40 MHz), FW GSL3670 `22,935 B` en `963 ms` (`0xB0 = 5A 5A 5A 5A OK`), `touch live` medido a `60 Hz` (`16.68 ms`) |
 | Audio ES8311 + I2S0 + Video `/vid` AVI MJPEG (HW JPEG + PPA) | **Verificado en silicio** | `12 fps` inicial (commit `c606cdc`) → **`26 fps` a `1280×720` con audio** (commit `7bc9341`) |
 | Sandbox HW RISC-V U-mode + 16 PMP + vDSO `ecall` (Core 0 + Core 1) | **Verificado en silicio** | `pmp` audita ambos cores (`gran=128 B`); **`bin pmp_test` 23/23 PASS** (14/14 Core 0 + 9/9 Core 1 `smp_all`/`smp_loop`) sin reiniciar + `smp ping 134 µs` |
 | Frontera DMA (`APP_DMA_BOUNCE` en PPA + `bin pmp_test dma`) | **Verificado en silicio** | **`bin pmp_test dma` 21/21 PASS** en `182 ms` (`stack=192/24544 B`, 0 fallos): 19 rechazos `rc=-1` (PPA/FS/Net/Device) + blit 8 KiB align 2 B y auto-blit vía `APP_DMA_BOUNCE`; `tests_abi` PASS en host |
 | Binario existente `/bin/elev_wifi` bajo U-mode + PMP | **Verificado en silicio** | `43,940 B` ELF32 W^X corriendo sin recompilar (UDP:5005 + HTTP:80 + SD CRC32 + PPA) |
 | SDK UI modular C/C++ (`/bin/ui_demo`, 4 pestañas) | **Verificado en silicio** | `78.8 KB` ELF32 W^X probado en pantalla táctil (lista, sliders/LED, teclado 3 layouts, gráfico IMU, rotación 0°/90°, 4 temas) |
-| SDK UI modular Rust (`/bin/ui_demo_rs`, 4 pestañas) | **Compilado y validado en host** *(pendiente de ejecución en placa)* | `64.9 KiB` ELF32 W^X (`0` warnings, `0 *UND*`), ELF validado por `tests_elf` y lógica UI por `pizza-sdk` (`12/12 PASS`) |
-| Plataforma de juegos (`IFACE_DISPLAY` v3 PPA + `IFACE_AUDIO` v2 PCM + `/bin/raycast_demo`) | **Compilado y validado en host** *(pendiente de ejecución en placa)* | `22.3 KB` ELF32 W^X (`0` warnings, validado por `tests_elf`), `pizza_sdk::game` (`4/4` tests PASS), 0 punteros de usuario a DMA |
-| Tests unitarios de host (`sdk/pizza-sdk` + `tests/host-tests`) | **Verificado en host (`x86_64`)** | **25/25 PASS** sobre código real de producción (`bounds.rs`, `elf.rs`, `fat32.rs`, `net.rs`, `bus.rs`, `pizza-sdk` UI + Game) |
+| SDK UI modular Rust (`/bin/ui_demo_rs`, 4 pestañas) | **Compilado y validado en host** *(pendiente de ejecución en placa)* | `68.9 KiB` ELF32 W^X (`0` warnings, `0 *UND*`), ELF validado por `tests_elf` y lógica UI/rollover por `pizza-sdk` (`13/13 PASS`) |
+| Plataforma de juegos (`IFACE_DISPLAY` v3 PPA + `IFACE_AUDIO` v2 PCM + `/bin/raycast_demo`) | **Arrancado en placa; re-verificación Fase 39 pendiente** | `21.8 KiB` ELF32 W^X (`0` warnings, validado por `tests_elf`), `pizza_sdk::game` PASS, multitouch real 5 dedos en `TouchTracker` (`tests_touch` 4/4 PASS) |
+| Subsistema táctil multitouch Fase 39 (`TouchTracker` + `TouchDiffer` + `FallingEdge` + release `~22 ms`) | **Validado en host** *(pendiente re-prueba en silicio)* | `tests_touch` (`4/4 PASS`: stick+FIRE reordenados, cruce por velocidad, gate `180 px`, 5 dedos + deadband) + `pizza-sdk` rollover/aislamiento |
+| Tests unitarios de host (`sdk/pizza-sdk` + `tests/host-tests`) | **Verificado en host (`x86_64`)** | **30/30 PASS** sobre código real de producción (`bounds.rs`, `elf.rs`, `fat32.rs`, `net.rs`, `bus.rs`, `touch_tracker.rs`, `pizza-sdk` UI + Game) |
 | Stack de red TCP/IP embebido (`src/net/`) | **Laboratorio LAN (sin TLS)** | Pool estático `.bss` (4 TCP + 4 UDP, MSS `440 B`, ventana fija, RTO backoff hasta `8 s`). No es una frontera de seguridad de red |
 | Driver `"uart1"` / RS-485 (`src/drivers/uart1.rs`) | **Experimental — NO probado en hardware** | Desconectado por defecto (`PIZZA_ERR_NOT_READY`) hasta asignar 2 pines `PIN_FREE` en `src/main.rs` |
 
@@ -179,27 +180,28 @@ bin pmp_test dma
 
 ---
 
-## 4. Suite reproducible de tests en host (sin hardware, 25/25 PASS)
+## 4. Suite reproducible de tests en host (sin hardware, 30/30 PASS)
 
 Los tests de host se ejecutan sobre los **archivos fuente reales del kernel y del SDK** (sin copiar lógica) usando un target nativo del host (por ejemplo `x86_64-pc-windows-msvc` o `x86_64-unknown-linux-gnu`), sobreescribiendo el target RISC-V por defecto de `.cargo/config.toml`:
 
 ```bash
-# 1) Tests del SDK Rust (12/12 PASS): UI SDK (8) + Game SDK (math, surface, VirtualPad, AudioMixer, GameLoop) (4)
+# 1) Tests del SDK Rust (13/13 PASS): UI SDK + rollover/aislamiento multitouch (9) + Game SDK (4)
 cargo test --manifest-path sdk/pizza-sdk/Cargo.toml --target x86_64-pc-windows-msvc
 
-# 2) Tests sobre los módulos reales del kernel (13/13 PASS):
-#    src/abi/{bounds,elf}.rs, src/fs/fat32.rs, src/net.rs (TCP/UDP/SNTP/RTO) y src/kernel/bus.rs
+# 2) Tests sobre los módulos reales del kernel (17/17 PASS):
+#    src/abi/{bounds,elf}.rs, src/fs/fat32.rs, src/net.rs, src/kernel/{bus,touch_tracker}.rs
 cargo test --manifest-path tests/host-tests/Cargo.toml --target x86_64-pc-windows-msvc
 ```
 
 *(En Linux/macOS sustituir `--target x86_64-pc-windows-msvc` por el triple del host, p. ej. `x86_64-unknown-linux-gnu`. En Windows MSVC ejecutar dentro de Developer PowerShell o cargando `vcvars64.bat` para disponer de `link.exe`.)*
 
-### Cobertura actual (`25/25 PASS`)
+### Cobertura actual (`30/30 PASS`)
 
-1. **`sdk/pizza-sdk` (`12 tests`):** UI SDK (`StrBuf`/CRC32, truncado UTF-8, `Grid`, `LayerStack`, `SignalQueue`/`Timer`, `Button`/`List`, controles HMI, `Keyboard`) + Game SDK (`Q16.16`/LUT trig/`Rng`, `Palette256` 8-bit/sprites/Z-buffer/columnas/spans/triángulos, `VirtualPad` multitouch 3 dedos + serial timeout, `AudioMixer` synth/DMX + `GameLoop` 35 Hz).
-2. **`tests/host-tests` (`13 tests`):**
+1. **`sdk/pizza-sdk` (`13 tests`):** UI SDK (`StrBuf`/CRC32, truncado UTF-8, `Grid`, `LayerStack`, `SignalQueue`/`Timer`, `Button`/`List`, controles HMI, `Keyboard`, aislamiento por `finger_id` y *key rollover* de 2 pulgares) + Game SDK (`Q16.16`/LUT trig/`Rng`, `Palette256` 8-bit/sprites/Z-buffer/columnas/spans/triángulos, `VirtualPad` multitouch 5 dedos con guardia por zona y rechazo de adquisición en `MOVE` + serial timeout, `AudioMixer` synth/DMX + `GameLoop` 35 Hz).
+2. **`tests/host-tests` (`17 tests`):**
    - **Frontera ABI/DMA (`src/abi/bounds.rs`, 2 tests):** rechazo de NULL, L2MEM kernel, Flash, `FB0`/`FB1`, `NET_DL`, `MEDIA_RAW`, `APP_DMA_BOUNCE`, MMIO, zona roja de stack, escritura en `.text` (W^X) y `argv`, desalineación y overflow aritmético; validación de `check_blit_bounds`, `ranges_overlap` (anti-aliasing contra `APP_SHADOW_FB`) y protección de rutas `/bin`, `/cfg/init.rc`, `..` y `~PIZZADL.PRT`.
    - **ELF32 (`src/abi/elf.rs`, 3 tests):** rechazo de binarios truncados, magia inválida, `ilp32d`, `PT_DYNAMIC`, solapamientos, OOB y `e_entry` no ejecutable; validación W^X sintética y sobre los 4 binarios ELF reales compilados (`pmp_test`, `ui_demo`, `ui_demo_rs`, `raycast_demo`).
    - **FAT32 (`src/fs/fat32.rs`, 2 tests):** `format_fat32` + `mount` + 6 directorios, `create_dir_named` (idempotencia y detección de colisión con archivo — bug real corregido gracias al test), lectura/escritura multi-sector, `open_append`/`finish_append`, `rename_entry` atómico in-place, `delete_entry` y rechazo de disco en blanco.
    - **Red TCP/UDP y SNTP (`src/net.rs` + `src/net/{sockets,sntp}.rs`, 5 tests):** backoff exponencial `tcp_rto_ms` (`1000 -> 2000 -> 4000 -> 8000 ms`), máquina de estados cliente TCP completa (`DHCP -> ARP -> SYN -> RTO -> SYN|ACK -> ESTABLISHED -> Tx/Rx -> FIN -> CLOSE_WAIT -> Close`), servidor TCP (`Listen -> SYN/ACK -> Accept`), UDP completo y SNTPv4 (`encode`/`decode`, KoD, calendario bisiesto y zona horaria).
    - **EventBus (`src/kernel/bus.rs`, 1 test):** orden FIFO de 64 slots y contador `dropped_events()` ante saturación.
+   - **Multitouch (`src/kernel/touch_tracker.rs`, 4 tests):** escenario real GSL3670 stick + FIRE con reordenamiento de array y release individual, cruce de 2 dedos con predicción de velocidad, salto `> 180 px` dividido en `Up` + nuevo `Down` y 5 dedos simultáneos con deadband anti-jitter `2 px`.

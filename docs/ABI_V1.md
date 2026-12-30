@@ -152,9 +152,9 @@ Todos los structs usan `#[repr(C)]` y alineación de 4 bytes en `riscv32imafc-un
   - **Supervisor anti-congelamiento (Fase 27):** las apps `/bin` deben llamar a `sleep_ms`, `yield_kernel`, `inp->poll`, `present` o `present_rect` al menos cada **4.5 s**; en caso contrario el kernel aborta limpiamente el binario (o reinicia por `TIMG0` a 5.5 s / `MWDT0` hardware a 8 s). **POWER 1.5 s** o **3× `Ctrl+C`** en COM4 abortan la app y devuelven al shell sin reiniciar la placa.
 
 ### 6.3 `IFACE_INPUT` (`0x0002`, `PizzaInputApi` v1)
-- `poll(out_ev) -> i32`: ejecuta un `poll_once()` y extrae el siguiente evento del ring-buffer de 32 entradas (`1` = evento leído, `0` = cola vacía, `-1` = puntero nulo).
-- `clear()` vacía la cola; `pending() -> u32` devuelve cuántos eventos esperan.
-- Tipos de evento: `TOUCH_DOWN=1`, `TOUCH_MOVE=2`, `TOUCH_UP=3` (`x, y` lógicos, `flags` = ID de dedo), `KEY_BYTE=4` (`key` = byte serial), `POWER_BTN=5`.
+- `poll(out_ev) -> i32`: ejecuta un `poll_once()` y extrae el siguiente evento del ring-buffer de **64 entradas** (ampliado en Fase 39 con coalescing in-place de `TOUCH_MOVE` por `finger_id` y protección contra descarte de `TOUCH_DOWN`/`TOUCH_UP`; `1` = evento leído, `0` = cola vacía, `-1` = puntero nulo).
+- `clear()` vacía la cola (y reinicia el diferenciador táctil); `pending() -> u32` devuelve cuántos eventos esperan (utilizado para pacing reactivo sin espera ciega).
+- Tipos de evento: `TOUCH_DOWN=1`, `TOUCH_MOVE=2`, `TOUCH_UP=3` (`x, y` lógicos, `flags` = ID persistente de dedo `1..=255` hasta 5 dedos simultáneos generados por `src/kernel/touch_tracker.rs` con emisión individual de `TOUCH_UP` al levantar cualquier dedo), `KEY_BYTE=4` (`key` = byte serial), `POWER_BTN=5`.
 
 ### 6.4 `IFACE_FS` (`0x0003`, `PizzaFsApi` v3 — retrocompatible con v1 y v2)
 - Opera síncronamente sobre `FdTable` en FAT32 (`PIZZAOS`) con hasta **8 FDs abiertos simultáneos** (1-based) y **1 escritor activo** (protegiendo el archivo temporal `~PIZZADL.PRT`). Los offsets `0..44` de v1 permanecen congelados.

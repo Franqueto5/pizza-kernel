@@ -29,7 +29,7 @@ extern "C" {
 #define PIZZA_BTN_WEAPON   (1u << 8)
 #define PIZZA_BTN_MENU     (1u << 9)
 
-#define PIZZA_PAD_MAX_FINGERS 4
+#define PIZZA_PAD_MAX_FINGERS 5
 #define PIZZA_PAD_MAX_BTNS    6
 
 typedef struct {
@@ -177,11 +177,11 @@ static inline int8_t pizza_pad_hit_role(const PizzaVirtualPad *pad, int32_t x, i
     return -2;
 }
 
-/* Alimenta un `PizzaInputEvent` al gamepad (touch multitouch, teclas seriales o POWER). */
+/* Alimenta un `PizzaInputEvent` al gamepad (touch multitouch real, teclas seriales o POWER). */
 static inline void pizza_pad_feed_event(PizzaVirtualPad *pad, const PizzaInputEvent *ev, uint32_t now_ms) {
     if (!pad || !ev) return;
 
-    if (ev->kind == PIZZA_INPUT_TOUCH_DOWN || ev->kind == PIZZA_INPUT_TOUCH_MOVE) {
+    if (ev->kind == PIZZA_INPUT_TOUCH_DOWN) {
         uint8_t fid = (uint8_t)(ev->flags & 0xFFu);
         int slot = -1;
         for (int i = 0; i < PIZZA_PAD_MAX_FINGERS; i++) {
@@ -190,26 +190,63 @@ static inline void pizza_pad_feed_event(PizzaVirtualPad *pad, const PizzaInputEv
                 break;
             }
         }
-        if (slot < 0) {
+        int8_t role = pizza_pad_hit_role(pad, ev->x, ev->y);
+        if (role == -1) {
+            /* Garantizar un único dueño del stick simultáneamente */
             for (int i = 0; i < PIZZA_PAD_MAX_FINGERS; i++) {
-                if (!pad->fingers[i].active) {
-                    slot = i;
+                if (pad->fingers[i].active && pad->fingers[i].role == -1 && i != slot) {
+                    role = -2;
                     break;
                 }
             }
-            if (slot >= 0) {
-                int8_t role = pizza_pad_hit_role(pad, ev->x, ev->y);
-                if (role != -2) {
-                    pad->fingers[slot].active = 1;
-                    pad->fingers[slot].finger_id = fid;
-                    pad->fingers[slot].role = role;
-                    pad->fingers[slot].x = ev->x;
-                    pad->fingers[slot].y = ev->y;
+        }
+        if (role != -2) {
+            if (slot < 0) {
+                for (int i = 0; i < PIZZA_PAD_MAX_FINGERS; i++) {
+                    if (!pad->fingers[i].active) {
+                        slot = i;
+                        break;
+                    }
                 }
             }
-        } else {
-            pad->fingers[slot].x = ev->x;
-            pad->fingers[slot].y = ev->y;
+            if (slot >= 0) {
+                pad->fingers[slot].active = 1;
+                pad->fingers[slot].finger_id = fid;
+                pad->fingers[slot].role = role;
+                pad->fingers[slot].x = ev->x;
+                pad->fingers[slot].y = ev->y;
+            }
+        } else if (slot >= 0) {
+            pad->fingers[slot].active = 0;
+        }
+        pizza_pad_recompute_touch(pad);
+    } else if (ev->kind == PIZZA_INPUT_TOUCH_MOVE) {
+        /* Nunca adquirir roles nuevos en MOVE: solo actualizar el dedo ya dueño del control */
+        uint8_t fid = (uint8_t)(ev->flags & 0xFFu);
+        for (int i = 0; i < PIZZA_PAD_MAX_FINGERS; i++) {
+            if (pad->fingers[i].active && pad->fingers[i].finger_id == fid) {
+                int8_t role = pad->fingers[i].role;
+                if (role == -1) {
+                    /* Guardia por zona: si el dedo del stick cruza a la zona de botones derecha, soltar */
+                    if (ev->x > (pad->screen_w * 60) / 100) {
+                        pad->fingers[i].active = 0;
+                    } else {
+                        pad->fingers[i].x = ev->x;
+                        pad->fingers[i].y = ev->y;
+                    }
+                } else if (role >= 0 && role < (int8_t)pad->btn_count) {
+                    int32_t dx = ev->x - pad->buttons[role].cx;
+                    int32_t dy = ev->y - pad->buttons[role].cy;
+                    int32_t r = pad->buttons[role].radius + 56;
+                    if (dx * dx + dy * dy > r * r) {
+                        pad->fingers[i].active = 0;
+                    } else {
+                        pad->fingers[i].x = ev->x;
+                        pad->fingers[i].y = ev->y;
+                    }
+                }
+                break;
+            }
         }
         pizza_pad_recompute_touch(pad);
     } else if (ev->kind == PIZZA_INPUT_TOUCH_UP) {

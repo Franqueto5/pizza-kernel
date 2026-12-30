@@ -169,14 +169,14 @@ let _ = disp.present(offset, len);
 
 ### 3.3 Entrada Táctil y Teclado (`app.input() -> Option<Input>`)
 
-Ring-buffer de **32 eventos**. `poll()` ya invoca `yield_kernel()` internamente:
+Ring-buffer de **64 eventos** con multitouch real de hasta **5 dedos simultáneos** (IDs persistentes `1..=255` en `ev.flags` vía `TouchTracker` + emisión individual de `TOUCH_UP` + coalescing de `TOUCH_MOVE` que nunca descarta flancos `DOWN`/`UP`). `poll()` ya invoca `yield_kernel()` internamente:
 
 ```rust
 while let Some(ev) = inp.poll() {
     match ev.kind {
-        ffi::INPUT_TOUCH_DOWN => { /* ev.x, ev.y (lógicos), ev.flags = dedo ID */ }
-        ffi::INPUT_TOUCH_MOVE => { /* arrastre / pan / zoom */ }
-        ffi::INPUT_TOUCH_UP   => { /* soltó */ }
+        ffi::INPUT_TOUCH_DOWN => { /* ev.x, ev.y (lógicos), ev.flags = finger_id persistente (1..=255) */ }
+        ffi::INPUT_TOUCH_MOVE => { /* arrastre / pan / zoom (filtrado con deadband de 2 px) */ }
+        ffi::INPUT_TOUCH_UP   => { /* soltó ese finger_id concreto aunque queden otros dedos */ }
         ffi::INPUT_KEY_BYTE   => { /* ev.key as u8 (ej. b'q' o 27 = ESC) */ }
         ffi::INPUT_POWER_BTN  => { /* botón físico POWER */ }
         _ => {}
@@ -184,7 +184,7 @@ while let Some(ev) = inp.poll() {
 }
 ```
 
-También existen `inp.clear()` y `inp.pending() -> u32`.
+También existen `inp.clear()` y `inp.pending() -> u32` (usado por `pizza_ui_app_present` / `UiApp::present` para despertar del pacing en `< 1 ms`). Todos los widgets UI (`Button`, `List`, `Slider`, `Switch`, `Stepper`, `Segmented`, `TextInput`) aislan eventos por `finger_id`, `Keyboard` soporta *key rollover* con dos pulgares y `VirtualPad` adquiere roles solo en `TOUCH_DOWN` con guardias por zona.
 
 > **Nota importante sobre USB serie:** `INPUT_KEY_BYTE` es ideal para comandos cortos o teclas interactivas (`q`, `p`, `c`). Para **streaming binario o ráfagas a >50–100 Hz**, usá el dispositivo `"usb_serial"` (ver sección 3.7).
 
@@ -547,7 +547,7 @@ Comandos disponibles: `initrc show`, `initrc run`, `initrc stop`, `initrc clear`
 
 ### 5.3 Verificación rápida en host (sin hardware)
 
-Antes de subir un binario a la placa, podés ejecutar los **25 tests unitarios de host** de `pizza-sdk` (UI + Game SDK) y del validador ABI/DMA (`bounds.rs`), loader ELF, FAT32, TCP/SNTP y `EventBus` del kernel:
+Antes de subir un binario a la placa, podés ejecutar los **30 tests unitarios de host** de `pizza-sdk` (UI + Game SDK + rollover/aislamiento multitouch) y del validador ABI/DMA (`bounds.rs`), loader ELF, FAT32, TCP/SNTP, `EventBus` y `TouchTracker` del kernel:
 
 ```bash
 cargo test --manifest-path sdk/pizza-sdk/Cargo.toml --target x86_64-pc-windows-msvc

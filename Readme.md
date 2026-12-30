@@ -17,11 +17,11 @@ Kernel monolítico modular *bare-metal* en Rust (`#![no_std]`, `#![no_main]`, ed
 | Sandbox CPU U-mode + 16 PMP (Core 0 + Core 1) | **Verificado en silicio** | **`bin pmp_test` 23/23 PASS** sin reiniciar + `smp ping 134 µs` |
 | Frontera DMA / ABI (PPA + FS + Net + Device) | **Verificado en silicio** | **`bin pmp_test dma` 21/21 PASS** en `182 ms` (`APP_DMA_BOUNCE` + `sdhost::DMA_BUF`) |
 | Apps `/bin` reales (`/bin/elev_wifi`, `/bin/ui_demo`) | **Verificado en silicio** | `elev_wifi` (`43.9 KB`, UDP+HTTP+SD+PPA) y `ui_demo` (`78.8 KB`, UI C 4 pestañas) |
-| Tests unitarios de host (sin hardware) | **Verificado en host (`x86_64`)** | **25/25 PASS** sobre `bounds.rs`, `elf.rs`, `fat32.rs`, `net.rs`, `bus.rs` y `pizza-sdk` (UI + Game SDK) |
+| Tests unitarios de host (sin hardware) | **Verificado en host (`x86_64`)** | **30/30 PASS** sobre `bounds.rs`, `elf.rs`, `fat32.rs`, `net.rs`, `bus.rs`, `touch_tracker.rs` y `pizza-sdk` (UI + Game SDK) |
 
 ### Qué NO está probado todavía y límites conocidos
 
-- **Pendiente de ejecución en placa (compilado y validado en host):** `/bin/ui_demo_rs` (`64.9 KiB` ELF32 Rust) y `/bin/raycast_demo` (`21.7 KiB` ELF32 C — `IFACE_DISPLAY` v3 PPA 4× + `IFACE_AUDIO` v2 PCM + `VirtualPad` multitouch), ambos validados W^X por `tests_elf`.
+- **Pendiente de re-verificación en placa (compilado y validado en host):** mejoras táctiles de Fase 39 (tracker multitouch 5 dedos + `FallingEdge` + release ~22 ms + key rollover), `/bin/ui_demo_rs` (`68.9 KiB` ELF32 Rust) y `/bin/raycast_demo` (`21.8 KiB` ELF32 C — ya arrancado en placa, pendiente re-prueba con multitouch real).
 - **Experimental / NO probado en hardware:** `"uart1"` / RS-485 (`src/drivers/uart1.rs`), desconectado por defecto (`PIZZA_ERR_NOT_READY`) hasta asignar 2 pines `PIN_FREE` en `src/main.rs`.
 - **Stack de red de laboratorio (solo LAN):** pool estático en `.bss` de 4 TCP + 4 UDP, MSS `440 B`, ventana fija, backoff RTO hasta `8 s`, sin TLS ni control de congestión completo. Sirve para OTA/telemetría en LAN local; **no es una frontera de seguridad de red**.
 
@@ -39,7 +39,7 @@ cargo install espflash --version 4.2.0 --locked
 # 2) Compilar, flashear y abrir monitor (auto-detecta puerto; usar ESPFLASH_PORT=COM4 si hay varios)
 cargo run --release
 
-# 3) Tests unitarios en host (sin hardware, 25/25 PASS; en Linux usar --target x86_64-unknown-linux-gnu)
+# 3) Tests unitarios en host (sin hardware, 30/30 PASS; en Linux usar --target x86_64-unknown-linux-gnu)
 cargo test --manifest-path sdk/pizza-sdk/Cargo.toml --target x86_64-pc-windows-msvc
 cargo test --manifest-path tests/host-tests/Cargo.toml --target x86_64-pc-windows-msvc
 ```
@@ -90,17 +90,17 @@ cargo test --manifest-path tests/host-tests/Cargo.toml --target x86_64-pc-window
 * [`docs/HARDWARE_VERIFICATION.md`](docs/HARDWARE_VERIFICATION.md) — Logs reales de `COM4`, auditoría de los 5 motores DMA y comandos de host tests.
 * [`docs/ABI_V1.md`](docs/ABI_V1.md) — Contrato binario congelado ABI C v1 (`IFACE_DISPLAY` v3, `IFACE_FS` v3, `IFACE_NET` v3, `IFACE_AUDIO` v2, `IFACE_TELEMETRY` v2).
 * [`docs/BIN_DEV_GUIDE.md`](docs/BIN_DEV_GUIDE.md) — Guía autocontenida para escribir apps `/bin` y juegos en Rust, C y C++17.
-* [`docs/CHANGELOG.md`](docs/CHANGELOG.md) — Historial completo de desarrollo (Fases 1–38).
+* [`docs/CHANGELOG.md`](docs/CHANGELOG.md) — Historial completo de desarrollo (Fases 1–39).
 * [`Agents.md`](Agents.md) — Reglas de arquitectura e invariantes de desarrollo.
 
 ```text
 ├── .cargo/config.toml        # Target riscv32imafc, runner auto-detect y MIN_CHIP_REVISION=103
 ├── docs/                     # HARDWARE_VERIFICATION, ABI_V1, BIN_DEV_GUIDE, CHANGELOG
-├── sdk/                      # pizza_api.h, helpers, contracts, http, ui/, game/, libc_shim, pizza-sdk/ (12 tests), examples/
-├── tests/host-tests/         # 13 tests de host sobre bounds.rs, elf.rs, fat32.rs, net.rs y bus.rs reales
+├── sdk/                      # pizza_api.h, helpers, contracts, http, ui/, game/, libc_shim, pizza-sdk/ (13 tests), examples/
+├── tests/host-tests/         # 17 tests de host sobre bounds.rs, elf.rs, fat32.rs, net.rs, bus.rs y touch_tracker.rs reales
 └── src/
     ├── abi/                  # types, bounds, registry, guard, sys_{display,fs,net,misc}, contract, elf, vdso
-    ├── kernel/               # EventBus (Core 0, sin ISR), Slice, Event, Arbiter, runtime
+    ├── kernel/               # EventBus (Core 0, sin ISR), Slice, Event, Arbiter, runtime, touch_tracker
     ├── platform/             # app_guard (U-mode/PMP), boot, console, system, timer, memory, psram, smp, cache
     ├── drivers/              # gpio, i2c, expander, sensors, touch, display, hw_jpeg, hw_ppa, sdhost, sd, c6, audio, uart1
     ├── fs/  gfx/  net/  media/  services/

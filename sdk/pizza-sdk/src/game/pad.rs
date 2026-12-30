@@ -71,7 +71,7 @@ pub struct VirtualPad {
     pub stick_held: bool,
     pub buttons: [PadButton; 6],
     pub btn_count: usize,
-    fingers: [PadFinger; 4],
+    fingers: [PadFinger; 5],
     touch_bits: u32,
     key_bits: u32,
     key_expire_ms: [u32; 10],
@@ -95,7 +95,7 @@ impl VirtualPad {
             stick_held: false,
             buttons: [PadButton::empty(); 6],
             btn_count: 0,
-            fingers: [PadFinger::empty(); 4],
+            fingers: [PadFinger::empty(); 5],
             touch_bits: 0,
             key_bits: 0,
             key_expire_ms: [0; 10],
@@ -178,16 +178,60 @@ impl VirtualPad {
 
     pub fn feed_event(&mut self, ev: &InputEvent, now_ms: u32) {
         match ev.kind {
-            INPUT_TOUCH_DOWN | INPUT_TOUCH_MOVE => {
+            INPUT_TOUCH_DOWN => {
                 let fid = (ev.flags & 0xFF) as u8;
+                let existing = self.fingers.iter().position(|f| f.active && f.finger_id == fid);
+                let mut role = self.hit_role(ev.x, ev.y);
+                if role == -1 {
+                    let stick_taken = self
+                        .fingers
+                        .iter()
+                        .enumerate()
+                        .any(|(i, f)| f.active && f.role == -1 && Some(i) != existing);
+                    if stick_taken {
+                        role = -2;
+                    }
+                }
+                if role != -2 {
+                    let slot = existing.or_else(|| self.fingers.iter().position(|f| !f.active));
+                    if let Some(idx) = slot {
+                        self.fingers[idx] = PadFinger {
+                            active: true,
+                            finger_id: fid,
+                            role,
+                            x: ev.x,
+                            y: ev.y,
+                        };
+                    }
+                } else if let Some(idx) = existing {
+                    self.fingers[idx].active = false;
+                }
+                self.recompute_touch();
+            }
+            INPUT_TOUCH_MOVE => {
+                // Nunca adquirir controles nuevos en MOVE: solo actualizar el dedo dueño del control
+                let fid = (ev.flags & 0xFF) as u8;
+                let screen_w = self.screen_w;
+                let btn_count = self.btn_count;
+                let buttons = self.buttons;
                 if let Some(slot) = self.fingers.iter_mut().find(|f| f.active && f.finger_id == fid) {
-                    slot.x = ev.x;
-                    slot.y = ev.y;
-                } else {
-                    let role = self.hit_role(ev.x, ev.y);
-                    if role != -2 {
-                        if let Some(slot) = self.fingers.iter_mut().find(|f| !f.active) {
-                            *slot = PadFinger { active: true, finger_id: fid, role, x: ev.x, y: ev.y };
+                    if slot.role == -1 {
+                        if ev.x > (screen_w * 60) / 100 {
+                            slot.active = false;
+                        } else {
+                            slot.x = ev.x;
+                            slot.y = ev.y;
+                        }
+                    } else if slot.role >= 0 && (slot.role as usize) < btn_count {
+                        let b = &buttons[slot.role as usize];
+                        let dx = ev.x - b.cx;
+                        let dy = ev.y - b.cy;
+                        let r = b.radius + 56;
+                        if dx * dx + dy * dy > r * r {
+                            slot.active = false;
+                        } else {
+                            slot.x = ev.x;
+                            slot.y = ev.y;
                         }
                     }
                 }

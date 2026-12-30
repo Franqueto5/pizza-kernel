@@ -158,7 +158,8 @@ static inline int pizza_ui_app_pop_signal(PizzaUiApp *app, PizzaUiSignal *out_si
     return pizza_sig_pop(&app->signals, out_sig);
 }
 
-/* Presenta únicamente las regiones sucias (PPA/2D-DMA) y coopera con el kernel sin bloquear. */
+/* Presenta únicamente las regiones sucias (PPA/2D-DMA) y realiza pacing reactivo:
+ * despierta de inmediato (< 1 ms) si llega entrada táctil o serial pendiente. */
 static inline int32_t pizza_ui_app_present(PizzaUiApp *app) {
     int32_t rc = PIZZA_OK;
     uint32_t now, dt;
@@ -169,10 +170,20 @@ static inline int32_t pizza_ui_app_present(PizzaUiApp *app) {
     }
     now = pizza_ui_app_uptime_ms(app);
     dt = now - app->last_present_ms;
-    if (app->ctx.api && app->ctx.api->sleep_ms && dt < app->frame_ms) {
+    if (app->ctx.api && app->ctx.api->yield_kernel && dt < app->frame_ms) {
         uint32_t wait = app->frame_ms - dt;
+        uint32_t deadline;
         if (wait > 16u) wait = 16u;
-        app->ctx.api->sleep_ms(wait);
+        deadline = now + wait;
+        while ((int32_t)(pizza_ui_app_uptime_ms(app) - deadline) < 0) {
+            app->ctx.api->yield_kernel();
+            if (app->ctx.inp && app->ctx.inp->pending && app->ctx.inp->pending() > 0u) {
+                break;
+            }
+            if (app->ctx.api->sleep_ms) {
+                app->ctx.api->sleep_ms(1u);
+            }
+        }
     } else if (app->ctx.api && app->ctx.api->yield_kernel) {
         app->ctx.api->yield_kernel();
     }

@@ -391,6 +391,72 @@ fn game_virtual_pad_multitouch_and_serial_timeout() {
     assert_ne!(pad.held & BTN_USE, 0);
     pad.update(400);
     assert_eq!(pad.held & BTN_USE, 0);
+
+    // Un TOUCH_MOVE de un finger_id desconocido JAMÁS debe capturar el stick ni botones
+    pad.feed_event(&touch_f(INPUT_TOUCH_UP, pad.stick_cx, pad.stick_cy, 0), 410);
+    pad.update(415);
+    assert!(!pad.stick_held);
+    pad.feed_event(&touch_f(INPUT_TOUCH_MOVE, pad.stick_cx + 40, pad.stick_cy, 7), 420);
+    pad.update(425);
+    assert!(!pad.stick_held);
+    assert_eq!(pad.held, 0);
+
+    // Guardia por zona: si el dedo dueño del stick cruza a la zona de botones (>60% ancho), suelta el stick
+    pad.feed_event(&touch_f(INPUT_TOUCH_DOWN, pad.stick_cx, pad.stick_cy - 50, 3), 430);
+    pad.update(435);
+    assert!(pad.stick_held);
+    pad.feed_event(&touch_f(INPUT_TOUCH_MOVE, pad.buttons[0].cx, pad.buttons[0].cy, 3), 440);
+    pad.update(445);
+    assert!(!pad.stick_held);
+    assert_eq!(pad.stick_x, 0);
+}
+
+#[test]
+fn ui_multitouch_finger_isolation_and_keyboard_rollover() {
+    let mut q = SignalQueue::new();
+    let touch_f = |kind: u32, x: i32, y: i32, fid: u32| InputEvent {
+        kind,
+        x,
+        y,
+        key: 0,
+        flags: fid,
+    };
+
+    // 1. Slider capturado por fid=1 ignora MOVE/UP del dedo fid=2
+    let mut sld = Slider::new(1, Rect::new(0, 0, 240, 80), "Vol", 0, 100, 20, Role::Primary);
+    assert!(sld.handle_touch(&touch_f(INPUT_TOUCH_DOWN, 120, 60, 1), &mut q));
+    let v_after_down = sld.value;
+    assert!(sld.dragging);
+    // Dedo 2 se mueve y suelta en el extremo derecho: NO debe mover ni soltar el slider
+    assert!(!sld.handle_touch(&touch_f(INPUT_TOUCH_MOVE, 230, 60, 2), &mut q));
+    assert!(!sld.handle_touch(&touch_f(INPUT_TOUCH_UP, 230, 60, 2), &mut q));
+    assert!(sld.dragging);
+    assert_eq!(sld.value, v_after_down);
+    // Dedo 1 sí suelta el slider
+    assert!(sld.handle_touch(&touch_f(INPUT_TOUCH_UP, 120, 60, 1), &mut q));
+    assert!(!sld.dragging);
+
+    // 2. Keyboard key rollover con 2 pulgares (fid=1 y fid=2 superpuestos)
+    let mut inp = TextInput::<32>::new(10, Rect::new(0, 0, 300, 60), "T", "", KbdLayout::Alpha);
+    let mut kbd = Keyboard::new(20, Keyboard::default_rect(Rect::new(0, 0, 800, 1280)));
+    kbd.open_for(&mut inp);
+    let kr = kbd.rect;
+    let k1_x = kr.x + 80;
+    let k2_x = kr.x + kr.w - 160;
+    let ky = kr.y + 160;
+
+    // Pulgar 1 baja en tecla 1
+    assert!(kbd.handle_input(&touch_f(INPUT_TOUCH_DOWN, k1_x, ky, 1), 100, &mut q));
+    assert_eq!(kbd.len(), 0);
+    // Antes de soltar pulgar 1, pulgar 2 baja en tecla 2 -> commitea tecla 1 inmediatamente
+    assert!(kbd.handle_input(&touch_f(INPUT_TOUCH_DOWN, k2_x, ky, 2), 115, &mut q));
+    assert_eq!(kbd.len(), 1);
+    // Ahora se levanta pulgar 1 (fid=1 viejo) -> NO debe soltar ni commitear tecla 2 todavía
+    assert!(kbd.handle_input(&touch_f(INPUT_TOUCH_UP, k1_x, ky, 1), 125, &mut q));
+    assert_eq!(kbd.len(), 1);
+    // Al levantar pulgar 2 (fid=2) -> commitea tecla 2
+    assert!(kbd.handle_input(&touch_f(INPUT_TOUCH_UP, k2_x, ky, 2), 140, &mut q));
+    assert_eq!(kbd.len(), 2);
 }
 
 #[test]
