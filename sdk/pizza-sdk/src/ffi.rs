@@ -54,6 +54,10 @@ pub const ORIENT_90: u8 = 1;
 pub const ORIENT_180: u8 = 2;
 pub const ORIENT_270: u8 = 3;
 
+// Flags para Display::present_scaled_rgb565 (IFACE_DISPLAY v3)
+pub const PRESENT_SCALE_FIT: u32 = 0;
+pub const PRESENT_SCALE_STRETCH: u32 = 1;
+
 // Tipos de eventos de entrada
 pub const INPUT_NONE: u32 = 0;
 pub const INPUT_TOUCH_DOWN: u32 = 1;
@@ -311,6 +315,24 @@ pub struct PizzaDisplayApi {
         src_ptr: *const u16,
         src_stride_px: u32,
     ) -> i32,
+    // Extensión append-only v3 (Fase 38)
+    pub blit_rgb565_scaled: extern "C" fn(
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: i32,
+        dst_h: i32,
+        src_ptr: *const u16,
+        src_w: u16,
+        src_h: u16,
+        src_stride_px: u16,
+    ) -> i32,
+    pub present_scaled_rgb565: extern "C" fn(
+        src_ptr: *const u16,
+        src_w: u16,
+        src_h: u16,
+        src_stride_px: u16,
+        flags: u32,
+    ) -> i32,
 }
 
 #[repr(C)]
@@ -361,6 +383,11 @@ pub struct PizzaAudioApi {
     pub set_mute: extern "C" fn(muted: u8) -> i32,
     pub beep: extern "C" fn(freq_hz: u16, duration_ms: u16) -> i32,
     pub stop: extern "C" fn() -> i32,
+    // Extensión append-only v2 (Fase 38)
+    pub pcm_open: extern "C" fn(sample_rate_hz: u32, channels: u8, bits: u8) -> i32,
+    pub pcm_write: extern "C" fn(data_ptr: *const u8, data_len: usize) -> i32,
+    pub pcm_queued: extern "C" fn() -> i32,
+    pub pcm_close: extern "C" fn() -> i32,
 }
 
 #[repr(C)]
@@ -475,16 +502,22 @@ const _: () = {
     assert!(size_of::<PizzaApi>() == 60 && align_of::<PizzaApi>() == 4);
     assert!(offset_of!(PizzaApi, query_interface) == 16);
     assert!(offset_of!(PizzaApi, backlight_set) == 56);
-    assert!(size_of::<PizzaDisplayApi>() == 56);
+    assert!(size_of::<PizzaDisplayApi>() == 64);
     assert!(offset_of!(PizzaDisplayApi, present_rect) == 40);
     assert!(offset_of!(PizzaDisplayApi, blit_rgb565) == 52);
+    assert!(offset_of!(PizzaDisplayApi, blit_rgb565_scaled) == 56);
+    assert!(offset_of!(PizzaDisplayApi, present_scaled_rgb565) == 60);
     assert!(size_of::<PizzaInputApi>() == 20);
     assert!(size_of::<PizzaFsApi>() == 52);
     assert!(offset_of!(PizzaFsApi, rename) == 44);
     assert!(offset_of!(PizzaFsApi, mkdir) == 48);
     assert!(size_of::<PizzaTelemetryApi>() == 16);
     assert!(offset_of!(PizzaTelemetryApi, rtc_set) == 12);
-    assert!(size_of::<PizzaAudioApi>() == 28);
+    assert!(size_of::<PizzaAudioApi>() == 44);
+    assert!(offset_of!(PizzaAudioApi, pcm_open) == 28);
+    assert!(offset_of!(PizzaAudioApi, pcm_write) == 32);
+    assert!(offset_of!(PizzaAudioApi, pcm_queued) == 36);
+    assert!(offset_of!(PizzaAudioApi, pcm_close) == 40);
     assert!(size_of::<PizzaSmpApi>() == 20);
     assert!(size_of::<PizzaDeviceApi>() == 40);
     assert!(size_of::<NetInfo>() == 20 && align_of::<NetInfo>() == 1);

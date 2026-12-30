@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering;
 
 use crate::kernel::{
     AudioCommand, DateTime, Event, ExpanderCommand, LedAction, LedColor, RtcCommand,
-    runtime::{self, InputEvent, TelemetrySnapshot},
+    runtime::{self, AudioPcmOp, InputEvent, TelemetrySnapshot},
 };
 use crate::platform::{
     app_guard, console,
@@ -247,6 +247,47 @@ pub(crate) extern "C" fn abi_audio_beep(freq_hz: u16, duration_ms: u16) -> i32 {
 
 pub(crate) extern "C" fn abi_audio_stop() -> i32 {
     abi_i32(|| emit_and_dispatch(Event::Audio(AudioCommand::Stop)))
+}
+
+fn dispatch_audio_pcm_op(op: AudioPcmOp) -> i32 {
+    runtime::audio_pcm::set_req(op);
+    let rc = emit_and_dispatch(Event::Audio(AudioCommand::AppPcmSync));
+    if rc != PIZZA_OK {
+        let _ = runtime::audio_pcm::take_req();
+        return rc;
+    }
+    runtime::audio_pcm::take_result()
+}
+
+pub(crate) extern "C" fn abi_audio_pcm_open(sample_rate_hz: u32, channels: u8, bits: u8) -> i32 {
+    abi_i32(|| {
+        dispatch_audio_pcm_op(AudioPcmOp::Open {
+            sample_rate: sample_rate_hz,
+            channels,
+            bits,
+        })
+    })
+}
+
+pub(crate) extern "C" fn abi_audio_pcm_write(data_ptr: *const u8, data_len: usize) -> i32 {
+    abi_i32(|| {
+        app_checkpoint();
+        if data_len > 0 && !validate_app_range(data_ptr as usize, data_len, 1, false) {
+            return PIZZA_ERR_INVALID;
+        }
+        dispatch_audio_pcm_op(AudioPcmOp::Write {
+            data_ptr: data_ptr as usize,
+            data_len,
+        })
+    })
+}
+
+pub(crate) extern "C" fn abi_audio_pcm_queued() -> i32 {
+    abi_i32(|| dispatch_audio_pcm_op(AudioPcmOp::Queued))
+}
+
+pub(crate) extern "C" fn abi_audio_pcm_close() -> i32 {
+    abi_i32(|| dispatch_audio_pcm_op(AudioPcmOp::Close))
 }
 
 // --- SMP (Core 1) ---

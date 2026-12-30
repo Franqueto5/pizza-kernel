@@ -386,6 +386,7 @@ impl Display {
         crate::kernel::runtime::display::register_ppa_ops(
             hw_ppa::try_fill_rect_rgb565,
             hw_ppa::try_blit_rect_rgb565,
+            hw_ppa::try_blit_scaled_rgb565,
         );
         Self {
             state: DisplayState::Idle { dsi, vdma },
@@ -850,6 +851,98 @@ impl Display {
 
         self.app_prev_rect = Some(cur);
         commit_dirty(dpi, Some((0, 0)));
+    }
+
+    /// Escala por hardware PPA SRM un buffer RGB565 empaquetado previamente copiado a
+    /// `APP_DMA_BOUNCE_OFFSET` directo al backbuffer hardware (`FB0`/`FB1`) con 1 sola pasada DMA.
+    /// `flags` bit 0 = `1` -> stretch full-screen; `0` -> aspect-ratio fit centrado con bandas negras.
+    fn app_present_scaled(&mut self, src_w: u16, src_h: u16, flags: u32) {
+        let DisplayState::Active(dpi) = &mut self.state else {
+            return;
+        };
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+        let src_bytes = sw.saturating_mul(sh).saturating_mul(2);
+        if sw == 0 || sh == 0 || src_bytes > psram::map::APP_DMA_BOUNCE_MAX {
+            return;
+        }
+        let Some(bounce) = (unsafe { psram::slice_at(psram::map::APP_DMA_BOUNCE_OFFSET, src_bytes) })
+        else {
+            return;
+        };
+
+        let stretch = (flags & 1) != 0;
+        let geom_key = (
+            src_w,
+            if stretch { src_h | 0x8000 } else { src_h & 0x7FFF },
+            self.orientation,
+        );
+        if self.video_last_geom != geom_key {
+            self.video_bg_clean = 0;
+            self.video_last_geom = geom_key;
+        }
+        self.app_fb_synced = 0;
+        self.app_prev_rect = None;
+
+        let fb = dpi.framebuffer_mut();
+        let fb_bit = Self::fb_slot_bit(fb.as_ptr() as usize);
+        if (self.video_bg_clean & fb_bit) == 0 {
+            fb.fill(0);
+            unsafe {
+                cache::writeback(fb.as_ptr() as usize, fb.len());
+            }
+            self.video_bg_clean |= fb_bit;
+        }
+
+        if hw_ppa::srm_blit_scaled_rect_rgb565(
+            bounce,
+            sw,
+            sh,
+            fb,
+            WIDTH,
+            HEIGHT,
+            0,
+            0,
+            WIDTH,
+            HEIGHT,
+            self.orientation,
+            !stretch,
+            false,
+            true,
+            false,
+            false,
+        )
+        .is_ok()
+        {
+            commit_dma(dpi);
+            return;
+        }
+
+        // Fallback CPU nearest-neighbor directo a `fb` cuando PPA no soporta la geometría
+        let src_u16 = unsafe { core::slice::from_raw_parts(bounce.as_ptr() as *const u16, sw * sh) };
+        let (lw, lh) = self.orientation.logical_size(WIDTH as i32, HEIGHT as i32);
+        let (dw, dh) = if stretch {
+            (lw as usize, lh as usize)
+        } else {
+            let by_w = ((lw as usize) * sh) / sw;
+            if by_w <= lh as usize {
+                (lw as usize, by_w.max(1))
+            } else {
+                ((((lh as usize) * sw) / sh).max(1), lh as usize)
+            }
+        };
+        let ox = ((lw as usize).saturating_sub(dw)) / 2;
+        let oy = ((lh as usize).saturating_sub(dh)) / 2;
+        let mut canvas = Canvas::new(fb, WIDTH, HEIGHT, self.orientation);
+        for dy in 0..dh {
+            let sy = (dy * sh) / dh;
+            let row = &src_u16[sy * sw..(sy + 1) * sw];
+            for dx in 0..dw {
+                let sx = (dx * sw) / dw;
+                canvas.put_pixel((ox + dx) as i32, (oy + dy) as i32, Color::from_rgb565(row[sx]));
+            }
+        }
+        commit_clean(dpi);
     }
 
     fn set_orientation(&mut self, orientation: Orientation) {
@@ -1325,6 +1418,9 @@ impl Slice for Display {
                     } => self.app_present(dirty_offset, dirty_len),
                     DisplayCommand::AppPresentRect { x, y, w, h } => {
                         self.app_present_phys_rect(x, y, w, h)
+                    }
+                    DisplayCommand::AppPresentScaled { src_w, src_h, flags } => {
+                        self.app_present_scaled(src_w, src_h, flags)
                     }
                 }
             }

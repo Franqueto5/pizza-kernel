@@ -196,7 +196,14 @@ typedef struct {
     int32_t (*draw_text_bg)(int32_t x, int32_t y, const uint8_t *text, size_t len, int32_t scale, uint16_t fg_rgb565, uint16_t bg_rgb565);
     int32_t (*measure_text)(const uint8_t *text, size_t len, int32_t scale, int32_t *out_w, int32_t *out_h);
     int32_t (*blit_rgb565)(int32_t dst_x, int32_t dst_y, int32_t w, int32_t h, const uint16_t *src, uint32_t src_stride_px);
+    /* Extensión append-only v3 (Fase 38): escalado hardware PPA SRM + presentación directa para juegos */
+    int32_t (*blit_rgb565_scaled)(int32_t dst_x, int32_t dst_y, int32_t dst_w, int32_t dst_h, const uint16_t *src, uint16_t src_w, uint16_t src_h, uint16_t src_stride_px);
+    int32_t (*present_scaled_rgb565)(const uint16_t *src, uint16_t src_w, uint16_t src_h, uint16_t src_stride_px, uint32_t flags);
 } PizzaDisplayApi;
+
+/* Flags para PizzaDisplayApi::present_scaled_rgb565 (IFACE_DISPLAY v3) */
+#define PIZZA_PRESENT_SCALE_FIT     0u
+#define PIZZA_PRESENT_SCALE_STRETCH 1u
 
 typedef struct {
     uint32_t version;
@@ -240,6 +247,11 @@ typedef struct {
     int32_t (*set_mute)(uint8_t muted);
     int32_t (*beep)(uint16_t freq_hz, uint16_t duration_ms);
     int32_t (*stop)(void);
+    /* Extensión append-only v2 (Fase 38): streaming PCM no bloqueante (8000..48000 Hz, 1|2 ch, 8|16 b) */
+    int32_t (*pcm_open)(uint32_t sample_rate_hz, uint8_t channels, uint8_t bits);
+    int32_t (*pcm_write)(const uint8_t *data, size_t data_len);
+    int32_t (*pcm_queued)(void);
+    int32_t (*pcm_close)(void);
 } PizzaAudioApi;
 
 typedef struct {
@@ -321,11 +333,11 @@ PIZZA_STATIC_ASSERT(sizeof(PizzaDirEntry)          == 88, "ABI v1: PizzaDirEntry
 PIZZA_STATIC_ASSERT(sizeof(PizzaTelemetrySnapshot) == 52, "ABI v1: PizzaTelemetrySnapshot != 52 B");
 
 PIZZA_STATIC_ASSERT(sizeof(PizzaApi)               == 60, "ABI v1: PizzaApi != 60 B");
-PIZZA_STATIC_ASSERT(sizeof(PizzaDisplayApi)        == 56, "ABI v1/display-v2: PizzaDisplayApi != 56 B");
+PIZZA_STATIC_ASSERT(sizeof(PizzaDisplayApi)        == 64, "ABI v1/display-v3: PizzaDisplayApi != 64 B");
 PIZZA_STATIC_ASSERT(sizeof(PizzaInputApi)          == 20, "ABI v1: PizzaInputApi != 20 B");
 PIZZA_STATIC_ASSERT(sizeof(PizzaFsApi)             == 52, "ABI v1: PizzaFsApi v3 != 52 B");
 PIZZA_STATIC_ASSERT(sizeof(PizzaTelemetryApi)      == 16, "ABI v1: PizzaTelemetryApi != 16 B");
-PIZZA_STATIC_ASSERT(sizeof(PizzaAudioApi)          == 28, "ABI v1: PizzaAudioApi != 28 B");
+PIZZA_STATIC_ASSERT(sizeof(PizzaAudioApi)          == 44, "ABI v1/audio-v2: PizzaAudioApi != 44 B");
 PIZZA_STATIC_ASSERT(sizeof(PizzaSmpApi)            == 20, "ABI v1: PizzaSmpApi != 20 B");
 PIZZA_STATIC_ASSERT(sizeof(PizzaDeviceApi)         == 40, "ABI v1: PizzaDeviceApi != 40 B");
 PIZZA_STATIC_ASSERT(sizeof(PizzaNetInfo)           == 20, "ABI v1: PizzaNetInfo != 20 B");

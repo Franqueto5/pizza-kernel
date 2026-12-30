@@ -405,3 +405,166 @@ pub(crate) extern "C" fn abi_gfx_blit_rgb565(
     })
 }
 
+/// Blit escalado `RGB565` (`src_w × src_h` -> `dst_w × dst_h` en `APP_SHADOW_FB`) con staging
+/// obligatorio en `APP_DMA_BOUNCE` y aceleración PPA SRM cuando la relación es exacta en 8.4.
+pub(crate) extern "C" fn abi_gfx_blit_rgb565_scaled(
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    src_ptr: *const u16,
+    src_w: u16,
+    src_h: u16,
+    src_stride_px: u16,
+) -> i32 {
+    abi_i32(|| {
+        if !runtime::display::is_app_active() {
+            return PIZZA_ERR_NO_PERM;
+        }
+        if dst_w <= 0 || dst_h <= 0 {
+            return PIZZA_OK;
+        }
+        let Some((stride, total_px)) =
+            bounds::check_blit_bounds(i32::from(src_w), i32::from(src_h), u32::from(src_stride_px))
+        else {
+            return PIZZA_ERR_INVALID;
+        };
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+        let packed_px = sw * sh;
+        let packed_bytes = packed_px * 2;
+        if packed_bytes > psram::map::APP_DMA_BOUNCE_MAX {
+            return PIZZA_ERR_INVALID;
+        }
+        let total_bytes = total_px * 2;
+        if !validate_app_range(
+            src_ptr as usize,
+            total_bytes,
+            core::mem::align_of::<u16>(),
+            false,
+        ) {
+            return PIZZA_ERR_INVALID;
+        }
+
+        let surf = runtime::display::surface();
+        if surf.ready == 0 || surf.fb_ptr.is_null() {
+            return PIZZA_ERR_NOT_READY;
+        }
+        let orient = code_to_orient(surf.orientation).unwrap_or(Orientation::Portrait0);
+        let fb_bytes = PANEL_W * PANEL_H * 2;
+        let (lw, lh) = match orient {
+            Orientation::Landscape90 | Orientation::Landscape270 => (PANEL_H as i32, PANEL_W as i32),
+            Orientation::Portrait0 | Orientation::Portrait180 => (PANEL_W as i32, PANEL_H as i32),
+        };
+        let x0 = dst_x.max(0).min(lw);
+        let y0 = dst_y.max(0).min(lh);
+        let x1 = dst_x.saturating_add(dst_w).max(0).min(lw);
+        let y1 = dst_y.saturating_add(dst_h).max(0).min(lh);
+        if x0 >= x1 || y0 >= y1 {
+            return PIZZA_OK;
+        }
+
+        let Some(bounce) =
+            (unsafe { psram::slice_at(psram::map::APP_DMA_BOUNCE_OFFSET, packed_bytes) })
+        else {
+            return PIZZA_ERR_NOT_READY;
+        };
+        unsafe {
+            let dst_u16 = bounce.as_mut_ptr() as *mut u16;
+            for row in 0..sh {
+                let src_row = src_ptr.add(row * stride);
+                let dst_row = dst_u16.add(row * sw);
+                core::ptr::copy_nonoverlapping(src_row, dst_row, sw);
+            }
+        }
+        let bounce_u16 =
+            unsafe { core::slice::from_raw_parts(bounce.as_ptr() as *const u16, packed_px) };
+        let fb = unsafe { core::slice::from_raw_parts_mut(surf.fb_ptr as *mut u8, fb_bytes) };
+
+        // Camino hardware PPA SRM cuando el rectángulo destino entra íntegro en pantalla
+        if x0 == dst_x && y0 == dst_y && x1 - x0 == dst_w && y1 - y0 == dst_h {
+            if let Some((px, py, pw, ph)) = logical_rect_to_phys(orient, dst_x, dst_y, dst_w, dst_h)
+            {
+                if runtime::display::ppa_blit_scaled(
+                    bounce_u16, sw, sh, fb, PANEL_W, PANEL_H, px, py, pw, ph, orient,
+                ) {
+                    return PIZZA_OK;
+                }
+            }
+        }
+
+        // Fallback CPU nearest-neighbor con clipping exacto (desde bounce, 0 aliasing UB)
+        let mut canvas = Canvas::new(fb, PANEL_W, PANEL_H, orient);
+        let dw_u = dst_w as usize;
+        let dh_u = dst_h as usize;
+        for ly in y0..y1 {
+            let sy = (((ly - dst_y) as usize) * sh) / dh_u;
+            let row = &bounce_u16[sy * sw..(sy + 1) * sw];
+            for lx in x0..x1 {
+                let sx = (((lx - dst_x) as usize) * sw) / dw_u;
+                canvas.put_pixel(lx, ly, Color::from_rgb565(row[sx]));
+            }
+        }
+        PIZZA_OK
+    })
+}
+
+/// Presentación directa escalada por PPA SRM (`APP_DMA_BOUNCE` -> backbuffer HW `FB0`/`FB1`).
+/// Ahorra 2 MiB de tráfico por frame en juegos/emuladores (`320×200 -> 1280×800` en 1 pasada DMA).
+pub(crate) extern "C" fn abi_display_present_scaled_rgb565(
+    src_ptr: *const u16,
+    src_w: u16,
+    src_h: u16,
+    src_stride_px: u16,
+    flags: u32,
+) -> i32 {
+    abi_i32(|| {
+        app_checkpoint();
+        if !runtime::display::is_app_active() {
+            return PIZZA_ERR_NO_PERM;
+        }
+        let Some((stride, total_px)) =
+            bounds::check_blit_bounds(i32::from(src_w), i32::from(src_h), u32::from(src_stride_px))
+        else {
+            return PIZZA_ERR_INVALID;
+        };
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+        let packed_bytes = sw * sh * 2;
+        if packed_bytes > psram::map::APP_DMA_BOUNCE_MAX {
+            return PIZZA_ERR_INVALID;
+        }
+        let total_bytes = total_px * 2;
+        if !validate_app_range(
+            src_ptr as usize,
+            total_bytes,
+            core::mem::align_of::<u16>(),
+            false,
+        ) {
+            return PIZZA_ERR_INVALID;
+        }
+
+        let Some(bounce) =
+            (unsafe { psram::slice_at(psram::map::APP_DMA_BOUNCE_OFFSET, packed_bytes) })
+        else {
+            return PIZZA_ERR_NOT_READY;
+        };
+        unsafe {
+            let dst_u16 = bounce.as_mut_ptr() as *mut u16;
+            for row in 0..sh {
+                let src_row = src_ptr.add(row * stride);
+                let dst_row = dst_u16.add(row * sw);
+                core::ptr::copy_nonoverlapping(src_row, dst_row, sw);
+            }
+        }
+
+        let rc = emit_and_dispatch(Event::Display(DisplayCommand::AppPresentScaled {
+            src_w,
+            src_h,
+            flags,
+        }));
+        pump_kernel_throttled();
+        rc
+    })
+}
+

@@ -117,6 +117,13 @@ core::arch::global_asm!(
     "PIZZA_VDSO_STUB 67",
     "PIZZA_VDSO_STUB 68",
     "PIZZA_VDSO_STUB 69",
+    // Extensiones Fase 38: IFACE_DISPLAY v3 (71..=72) e IFACE_AUDIO v2 (73..=76)
+    "PIZZA_VDSO_STUB 71",
+    "PIZZA_VDSO_STUB 72",
+    "PIZZA_VDSO_STUB 73",
+    "PIZZA_VDSO_STUB 74",
+    "PIZZA_VDSO_STUB 75",
+    "PIZZA_VDSO_STUB 76",
 
     // Trampolín de retorno normal de `pizza_main` desde U-mode (ra inicial = pizza_vdso_exit)
     ".globl pizza_vdso_exit",
@@ -139,10 +146,11 @@ core::arch::global_asm!(
 
     ".globl PIZZA_VDSO_DISPLAY",
     "PIZZA_VDSO_DISPLAY:",
-    "    .word 2, 56",
+    "    .word 3, 64",
     "    .word pizza_vdso_stub_11, pizza_vdso_stub_12, pizza_vdso_stub_13, pizza_vdso_stub_14",
     "    .word pizza_vdso_stub_15, pizza_vdso_stub_16, pizza_vdso_stub_17, pizza_vdso_stub_18",
     "    .word pizza_vdso_stub_19, pizza_vdso_stub_20, pizza_vdso_stub_21, pizza_vdso_stub_22",
+    "    .word pizza_vdso_stub_71, pizza_vdso_stub_72",
 
     ".globl PIZZA_VDSO_INPUT",
     "PIZZA_VDSO_INPUT:",
@@ -163,9 +171,10 @@ core::arch::global_asm!(
 
     ".globl PIZZA_VDSO_AUDIO",
     "PIZZA_VDSO_AUDIO:",
-    "    .word 1, 28",
+    "    .word 2, 44",
     "    .word pizza_vdso_stub_39, pizza_vdso_stub_40, pizza_vdso_stub_41, pizza_vdso_stub_42",
-    "    .word pizza_vdso_stub_43",
+    "    .word pizza_vdso_stub_43, pizza_vdso_stub_73, pizza_vdso_stub_74, pizza_vdso_stub_75",
+    "    .word pizza_vdso_stub_76",
 
     ".globl PIZZA_VDSO_SMP",
     "PIZZA_VDSO_SMP:",
@@ -231,11 +240,11 @@ pub fn exit_trampoline_addr() -> usize {
 /// Devuelve el puntero inmutable dentro de la página vDSO para las 8 interfaces integradas ABI v1.
 pub fn query_builtin_interface(iface_id: u32, min_version: u32) -> *const c_void {
     match iface_id {
-        IFACE_DISPLAY if min_version <= 2 => (&raw const PIZZA_VDSO_DISPLAY) as *const c_void,
+        IFACE_DISPLAY if min_version <= 3 => (&raw const PIZZA_VDSO_DISPLAY) as *const c_void,
         IFACE_INPUT if min_version <= 1 => (&raw const PIZZA_VDSO_INPUT) as *const c_void,
         IFACE_FS if min_version <= 3 => (&raw const PIZZA_VDSO_FS) as *const c_void,
         IFACE_TELEMETRY if min_version <= 2 => (&raw const PIZZA_VDSO_TELEMETRY) as *const c_void,
-        IFACE_AUDIO if min_version <= 1 => (&raw const PIZZA_VDSO_AUDIO) as *const c_void,
+        IFACE_AUDIO if min_version <= 2 => (&raw const PIZZA_VDSO_AUDIO) as *const c_void,
         IFACE_SMP if min_version <= 1 => (&raw const PIZZA_VDSO_SMP) as *const c_void,
         IFACE_DEVICE if min_version <= 1 => (&raw const PIZZA_VDSO_DEVICE) as *const c_void,
         IFACE_NET if min_version <= 3 => (&raw const PIZZA_VDSO_NET) as *const c_void,
@@ -473,6 +482,35 @@ extern "C" fn syscall_dispatch_core0(id: u32, args_ptr: *const SyscallArgs) -> u
             r[1] as *mut u8,
             r[2] as *mut u16,
         )),
+
+        // --- IFACE_DISPLAY v3 (71..=72) ---
+        71 => ret_i32(abi::abi_gfx_blit_rgb565_scaled(
+            r[0] as i32,
+            r[1] as i32,
+            r[2] as i32,
+            r[3] as i32,
+            r[4] as *const u16,
+            r[5] as u16,
+            r[6] as u16,
+            r[7] as u16,
+        )),
+        72 => ret_i32(abi::abi_display_present_scaled_rgb565(
+            r[0] as *const u16,
+            r[1] as u16,
+            r[2] as u16,
+            r[3] as u16,
+            r[4] as u32,
+        )),
+
+        // --- IFACE_AUDIO v2 (73..=76) ---
+        73 => ret_i32(abi::abi_audio_pcm_open(
+            r[0] as u32,
+            r[1] as u8,
+            r[2] as u8,
+        )),
+        74 => ret_i32(abi::abi_audio_pcm_write(r[0] as *const u8, r[1])),
+        75 => ret_i32(abi::abi_audio_pcm_queued()),
+        76 => ret_i32(abi::abi_audio_pcm_close()),
 
         _ => ret_i32(PIZZA_ERR_UNSUPPORTED),
     }

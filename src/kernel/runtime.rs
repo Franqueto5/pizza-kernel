@@ -320,10 +320,25 @@ pub mod display {
         orientation: Orientation,
     ) -> bool;
 
+    pub type PpaBlitScaledFn = fn(
+        src: &[u16],
+        src_w: usize,
+        src_h: usize,
+        dst: &mut [u8],
+        dst_w: usize,
+        dst_h: usize,
+        dst_x: usize,
+        dst_y: usize,
+        dst_phys_w: usize,
+        dst_phys_h: usize,
+        orientation: Orientation,
+    ) -> bool;
+
     #[derive(Clone, Copy)]
     struct PpaOps {
         fill_rect: Option<PpaFillRectFn>,
         blit_rect: Option<PpaBlitRectFn>,
+        blit_scaled: Option<PpaBlitScaledFn>,
     }
 
     static SURFACE: Mutex<RefCell<SurfaceState>> =
@@ -332,13 +347,19 @@ pub mod display {
     static PPA_OPS: Mutex<RefCell<PpaOps>> = Mutex::new(RefCell::new(PpaOps {
         fill_rect: None,
         blit_rect: None,
+        blit_scaled: None,
     }));
 
-    pub fn register_ppa_ops(fill_rect: PpaFillRectFn, blit_rect: PpaBlitRectFn) {
+    pub fn register_ppa_ops(
+        fill_rect: PpaFillRectFn,
+        blit_rect: PpaBlitRectFn,
+        blit_scaled: PpaBlitScaledFn,
+    ) {
         critical_section::with(|cs| {
             let mut ops = PPA_OPS.borrow_ref_mut(cs);
             ops.fill_rect = Some(fill_rect);
             ops.blit_rect = Some(blit_rect);
+            ops.blit_scaled = Some(blit_scaled);
         });
     }
 
@@ -389,6 +410,39 @@ pub mod display {
                 dst_h,
                 dst_x,
                 dst_y,
+                orientation,
+            ),
+            None => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ppa_blit_scaled(
+        src: &[u16],
+        src_w: usize,
+        src_h: usize,
+        dst: &mut [u8],
+        dst_w: usize,
+        dst_h: usize,
+        dst_x: usize,
+        dst_y: usize,
+        dst_phys_w: usize,
+        dst_phys_h: usize,
+        orientation: Orientation,
+    ) -> bool {
+        let f = critical_section::with(|cs| PPA_OPS.borrow_ref(cs).blit_scaled);
+        match f {
+            Some(func) => func(
+                src,
+                src_w,
+                src_h,
+                dst,
+                dst_w,
+                dst_h,
+                dst_x,
+                dst_y,
+                dst_phys_w,
+                dst_phys_h,
                 orientation,
             ),
             None => false,
@@ -1056,5 +1110,50 @@ pub mod usb_serial {
 
     pub fn available() -> usize {
         critical_section::with(|cs| RING.borrow_ref(cs).len)
+    }
+}
+
+/// Operación síncrona de streaming PCM para `/bin` (`IFACE_AUDIO` v2, 0 heap).
+#[derive(Clone, Copy)]
+pub enum AudioPcmOp {
+    Open {
+        sample_rate: u32,
+        channels: u8,
+        bits: u8,
+    },
+    Write {
+        data_ptr: usize,
+        data_len: usize,
+    },
+    Queued,
+    Close,
+}
+
+/// Puente síncrono sin heap entre `abi::sys_misc` (`IFACE_AUDIO` v2) y `drivers::audio`.
+pub mod audio_pcm {
+    use core::sync::atomic::AtomicI32;
+
+    use super::*;
+
+    static REQ: Mutex<RefCell<Option<AudioPcmOp>>> = Mutex::new(RefCell::new(None));
+    static RESULT: AtomicI32 = AtomicI32::new(-7);
+
+    pub fn set_req(op: AudioPcmOp) {
+        RESULT.store(-7, Ordering::Release);
+        critical_section::with(|cs| {
+            *REQ.borrow_ref_mut(cs) = Some(op);
+        });
+    }
+
+    pub fn take_req() -> Option<AudioPcmOp> {
+        critical_section::with(|cs| REQ.borrow_ref_mut(cs).take())
+    }
+
+    pub fn set_result(rc: i32) {
+        RESULT.store(rc, Ordering::Release);
+    }
+
+    pub fn take_result() -> i32 {
+        RESULT.load(Ordering::Acquire)
     }
 }

@@ -432,6 +432,87 @@ impl Display {
         }
         check((self.raw.blit_rgb565)(dst_x, dst_y, w, h, src.as_ptr(), src_stride_px))
     }
+
+    /// Escala y copia un buffer `RGB565` (`src_w × src_h`) hacia `(dst_x, dst_y, dst_w, dst_h)`
+    /// en `APP_SHADOW_FB` usando PPA SRM (`IFACE_DISPLAY` v3, vía `APP_DMA_BOUNCE`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_rgb565_scaled(
+        &self,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: i32,
+        dst_h: i32,
+        src: &[u16],
+        src_w: u16,
+        src_h: u16,
+        src_stride_px: u16,
+    ) -> Result<()> {
+        if self.raw.version < 3 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        if dst_w <= 0 || dst_h <= 0 {
+            return Ok(());
+        }
+        let stride = if src_stride_px == 0 {
+            src_w as usize
+        } else {
+            src_stride_px as usize
+        };
+        let Some(needed) = stride.checked_mul(src_h as usize) else {
+            return Err(PizzaError(ffi::PIZZA_ERR_INVALID));
+        };
+        if src_w == 0 || src_h == 0 || stride < src_w as usize || src.len() < needed {
+            return Err(PizzaError(ffi::PIZZA_ERR_INVALID));
+        }
+        check((self.raw.blit_rgb565_scaled)(
+            dst_x,
+            dst_y,
+            dst_w,
+            dst_h,
+            src.as_ptr(),
+            src_w,
+            src_h,
+            src_stride_px,
+        ))
+    }
+
+    /// Escala por hardware PPA SRM directo al backbuffer HW (`FB0`/`FB1`) en 1 pasada DMA
+    /// (`IFACE_DISPLAY` v3). `stretch = false` preserva aspecto centrado con bandas negras.
+    pub fn present_scaled_rgb565(
+        &self,
+        src: &[u16],
+        src_w: u16,
+        src_h: u16,
+        src_stride_px: u16,
+        stretch: bool,
+    ) -> Result<()> {
+        if self.raw.version < 3 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        let stride = if src_stride_px == 0 {
+            src_w as usize
+        } else {
+            src_stride_px as usize
+        };
+        let Some(needed) = stride.checked_mul(src_h as usize) else {
+            return Err(PizzaError(ffi::PIZZA_ERR_INVALID));
+        };
+        if src_w == 0 || src_h == 0 || stride < src_w as usize || src.len() < needed {
+            return Err(PizzaError(ffi::PIZZA_ERR_INVALID));
+        }
+        let flags = if stretch {
+            ffi::PRESENT_SCALE_STRETCH
+        } else {
+            ffi::PRESENT_SCALE_FIT
+        };
+        check((self.raw.present_scaled_rgb565)(
+            src.as_ptr(),
+            src_w,
+            src_h,
+            src_stride_px,
+            flags,
+        ))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -614,6 +695,10 @@ pub struct Audio {
 }
 
 impl Audio {
+    pub fn version(&self) -> u32 {
+        self.raw.version
+    }
+
     pub fn init(&self) -> Result<()> {
         check((self.raw.init)())
     }
@@ -632,6 +717,49 @@ impl Audio {
 
     pub fn stop(&self) -> Result<()> {
         check((self.raw.stop)())
+    }
+
+    /// Abre stream PCM no bloqueante (`8000..=48000 Hz`, `1|2` canales, `8|16` bits, `IFACE_AUDIO` v2).
+    pub fn pcm_open(&self, sample_rate_hz: u32, channels: u8, bits: u8) -> Result<()> {
+        if self.raw.version < 2 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        check((self.raw.pcm_open)(sample_rate_hz, channels, bits))
+    }
+
+    /// Empuja bytes PCM al anillo de baja latencia del kernel (devuelve bytes aceptados).
+    pub fn pcm_write(&self, data: &[u8]) -> Result<usize> {
+        if self.raw.version < 2 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        let n = check_val((self.raw.pcm_write)(data.as_ptr(), data.len()))?;
+        Ok(n as usize)
+    }
+
+    /// Empuja muestras `i16` LE (mono o estéreo intercalado) al stream PCM (`IFACE_AUDIO` v2).
+    pub fn pcm_write_i16(&self, samples: &[i16]) -> Result<usize> {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(samples.as_ptr() as *const u8, samples.len() * 2)
+        };
+        let written = self.pcm_write(bytes)?;
+        Ok(written / 2)
+    }
+
+    /// Bytes actualmente en cola en el anillo de salida 44.1 kHz estéreo 16-bit (`IFACE_AUDIO` v2).
+    pub fn pcm_queued(&self) -> Result<usize> {
+        if self.raw.version < 2 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        let n = check_val((self.raw.pcm_queued)())?;
+        Ok(n as usize)
+    }
+
+    /// Cierra el stream PCM y silencia el anillo I2S0 (`IFACE_AUDIO` v2).
+    pub fn pcm_close(&self) -> Result<()> {
+        if self.raw.version < 2 {
+            return Err(PizzaError(ffi::PIZZA_ERR_UNSUPPORTED));
+        }
+        check((self.raw.pcm_close)())
     }
 }
 

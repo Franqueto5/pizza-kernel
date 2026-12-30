@@ -93,6 +93,33 @@ static inline int32_t pizza_blit_rgb565(const PizzaDisplayApi *disp,
     return disp->blit_rgb565(dst_x, dst_y, w, h, src, src_stride_px);
 }
 
+static inline const PizzaDisplayApi *pizza_display_v3(const PizzaApi *api) {
+    return (const PizzaDisplayApi *)api->query_interface(PIZZA_IFACE_DISPLAY, 3u);
+}
+
+static inline int32_t pizza_blit_rgb565_scaled(const PizzaDisplayApi *disp,
+                                               int32_t dst_x, int32_t dst_y,
+                                               int32_t dst_w, int32_t dst_h,
+                                               const uint16_t *src,
+                                               uint16_t src_w, uint16_t src_h,
+                                               uint16_t src_stride_px) {
+    if (!disp || disp->version < 3u || !disp->blit_rgb565_scaled) {
+        return PIZZA_ERR_UNSUPPORTED;
+    }
+    return disp->blit_rgb565_scaled(dst_x, dst_y, dst_w, dst_h, src, src_w, src_h, src_stride_px);
+}
+
+static inline int32_t pizza_present_scaled_rgb565(const PizzaDisplayApi *disp,
+                                                  const uint16_t *src,
+                                                  uint16_t src_w, uint16_t src_h,
+                                                  uint16_t src_stride_px,
+                                                  uint32_t flags) {
+    if (!disp || disp->version < 3u || !disp->present_scaled_rgb565) {
+        return PIZZA_ERR_UNSUPPORTED;
+    }
+    return disp->present_scaled_rgb565(src, src_w, src_h, src_stride_px, flags);
+}
+
 static inline const PizzaInputApi *pizza_get_input(const PizzaApi *api) {
     return (const PizzaInputApi *)api->query_interface(PIZZA_IFACE_INPUT, 1u);
 }
@@ -149,6 +176,43 @@ static inline int32_t pizza_rtc_set(
 
 static inline const PizzaAudioApi *pizza_get_audio(const PizzaApi *api) {
     return (const PizzaAudioApi *)api->query_interface(PIZZA_IFACE_AUDIO, 1u);
+}
+
+static inline const PizzaAudioApi *pizza_audio_v2(const PizzaApi *api) {
+    return (const PizzaAudioApi *)api->query_interface(PIZZA_IFACE_AUDIO, 2u);
+}
+
+static inline int32_t pizza_audio_pcm_open(const PizzaAudioApi *aud,
+                                           uint32_t sample_rate_hz,
+                                           uint8_t channels,
+                                           uint8_t bits) {
+    if (!aud || aud->version < 2u || !aud->pcm_open) {
+        return PIZZA_ERR_UNSUPPORTED;
+    }
+    return aud->pcm_open(sample_rate_hz, channels, bits);
+}
+
+static inline int32_t pizza_audio_pcm_write(const PizzaAudioApi *aud,
+                                            const void *data,
+                                            size_t data_len) {
+    if (!aud || aud->version < 2u || !aud->pcm_write) {
+        return PIZZA_ERR_UNSUPPORTED;
+    }
+    return aud->pcm_write((const uint8_t *)data, data_len);
+}
+
+static inline int32_t pizza_audio_pcm_queued(const PizzaAudioApi *aud) {
+    if (!aud || aud->version < 2u || !aud->pcm_queued) {
+        return PIZZA_ERR_UNSUPPORTED;
+    }
+    return aud->pcm_queued();
+}
+
+static inline int32_t pizza_audio_pcm_close(const PizzaAudioApi *aud) {
+    if (!aud || aud->version < 2u || !aud->pcm_close) {
+        return PIZZA_ERR_UNSUPPORTED;
+    }
+    return aud->pcm_close();
 }
 
 static inline const PizzaSmpApi *pizza_get_smp(const PizzaApi *api) {

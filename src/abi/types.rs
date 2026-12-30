@@ -160,6 +160,24 @@ pub struct PizzaDisplayApi {
         src_ptr: *const u16,
         src_stride_px: u32,
     ) -> i32,
+    // --- Extensión append-only v3 (Fase 38: escalado PPA SRM para juegos / emuladores) ---
+    pub blit_rgb565_scaled: extern "C" fn(
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: i32,
+        dst_h: i32,
+        src_ptr: *const u16,
+        src_w: u16,
+        src_h: u16,
+        src_stride_px: u16,
+    ) -> i32,
+    pub present_scaled_rgb565: extern "C" fn(
+        src_ptr: *const u16,
+        src_w: u16,
+        src_h: u16,
+        src_stride_px: u16,
+        flags: u32,
+    ) -> i32,
 }
 
 #[repr(C)]
@@ -214,6 +232,11 @@ pub struct PizzaAudioApi {
     pub set_mute: extern "C" fn(muted: u8) -> i32,
     pub beep: extern "C" fn(freq_hz: u16, duration_ms: u16) -> i32,
     pub stop: extern "C" fn() -> i32,
+    // --- Extensión append-only v2 (Fase 38: streaming PCM no bloqueante sobre I2S0 GDMA) ---
+    pub pcm_open: extern "C" fn(sample_rate_hz: u32, channels: u8, bits: u8) -> i32,
+    pub pcm_write: extern "C" fn(data_ptr: *const u8, data_len: usize) -> i32,
+    pub pcm_queued: extern "C" fn() -> i32,
+    pub pcm_close: extern "C" fn() -> i32,
 }
 
 #[repr(C)]

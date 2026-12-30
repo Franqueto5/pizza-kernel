@@ -409,6 +409,12 @@ pub enum DisplayCommand {
         w: u16,
         h: u16,
     },
+    /// Escala por hardware PPA desde `APP_DMA_BOUNCE` directo al backbuffer HW (Fase 38, `IFACE_DISPLAY` v3).
+    AppPresentScaled {
+        src_w: u16,
+        src_h: u16,
+        flags: u32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -524,6 +530,8 @@ pub enum AudioCommand {
     },
     VideoPause(bool),
     VideoFlush,
+    /// Puente síncrono de streaming PCM para `/bin` (`IFACE_AUDIO` v2, 0 heap).
+    AppPcmSync,
 }
 
 #[derive(Clone, Copy)]

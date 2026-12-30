@@ -3,7 +3,10 @@
 use esp_hal::peripherals::{DMA_CH0, GPIO30, GPIO31, GPIO32, GPIO33};
 
 use crate::drivers::{es8311, i2s0};
-use crate::kernel::{AudioCommand, Event, EventBus, EventMask, ExpanderCommand, Slice};
+use crate::kernel::{
+    AudioCommand, Event, EventBus, EventMask, ExpanderCommand, Slice,
+    runtime::{self, AudioPcmOp},
+};
 use crate::media::wav::{self, StreamResampler, WavResampler};
 use crate::platform::{console, dma_irq, psram, system};
 
@@ -44,6 +47,65 @@ struct WavStream {
 /// Anillo PCM de 1 MiB en PSRAM (`MEDIA_RAW + 4 MiB`, ~5.9 s @ 44.1 kHz stereo 16-bit).
 const VIDEO_PCM_RING_OFFSET: usize = psram::map::VIDEO_PCM_RING_OFFSET;
 const VIDEO_PCM_RING_CAP: usize = psram::map::VIDEO_PCM_RING_CAP;
+/// Ventana acotada de baja latencia (~185 ms @ 44.1 kHz stereo 16-bit) para `IFACE_AUDIO` v2.
+const APP_PCM_RING_CAP: usize = 32 * 1024;
+/// Arranque de baja latencia: 2 slots I2S0 (`4096 B` ≈ 23 ms).
+const APP_PCM_PRIME_BYTES: usize = i2s0::SLOT_BYTES * 2;
+
+struct AppPcmStream {
+    sample_rate: u32,
+    channels: u8,
+    bits: u8,
+    resampler: StreamResampler,
+    read_pos: usize,
+    write_pos: usize,
+    used: usize,
+    primed: bool,
+    write_idx: usize,
+}
+
+impl AppPcmStream {
+    fn free_bytes(&self) -> usize {
+        APP_PCM_RING_CAP.saturating_sub(self.used)
+    }
+
+    fn push_stereo_44k(&mut self, ring: &mut [u8], data: &[u8]) -> usize {
+        let cap = APP_PCM_RING_CAP.min(ring.len());
+        let free = cap.saturating_sub(self.used);
+        let to_write = data.len().min(free) & !3;
+        if to_write == 0 {
+            return 0;
+        }
+        let first = to_write.min(cap - self.write_pos);
+        ring[self.write_pos..self.write_pos + first].copy_from_slice(&data[..first]);
+        let rem = to_write - first;
+        if rem > 0 {
+            ring[..rem].copy_from_slice(&data[first..to_write]);
+        }
+        self.write_pos = (self.write_pos + to_write) % cap;
+        self.used += to_write;
+        to_write
+    }
+
+    fn pop_stereo_44k(&mut self, ring: &[u8], out: &mut [u8]) -> usize {
+        let cap = APP_PCM_RING_CAP.min(ring.len());
+        let avail = self.used.min(out.len()) & !3;
+        if avail > 0 {
+            let first = avail.min(cap - self.read_pos);
+            out[..first].copy_from_slice(&ring[self.read_pos..self.read_pos + first]);
+            let rem = avail - first;
+            if rem > 0 {
+                out[first..avail].copy_from_slice(&ring[..rem]);
+            }
+            self.read_pos = (self.read_pos + avail) % cap;
+            self.used -= avail;
+        }
+        if avail < out.len() {
+            out[avail..].fill(0);
+        }
+        avail
+    }
+}
 
 struct VideoAudioStream {
     sample_rate: u32,
@@ -110,6 +172,7 @@ pub struct Audio {
     chip_id: [u8; 3],
     stream: Option<WavStream>,
     video_stream: Option<VideoAudioStream>,
+    app_pcm: Option<AppPcmStream>,
 }
 
 impl Audio {
@@ -133,6 +196,7 @@ impl Audio {
             chip_id: [0; 3],
             stream: None,
             video_stream: None,
+            app_pcm: None,
         }
     }
 
@@ -347,7 +411,9 @@ impl Audio {
     }
 
     fn stop_stream(&mut self, quiet: bool) {
-        let had_any = self.stream.take().is_some() || self.video_stream.take().is_some();
+        let had_any = self.stream.take().is_some()
+            || self.video_stream.take().is_some()
+            || self.app_pcm.take().is_some();
         if had_any {
             if self.ready {
                 i2s0::clear_ring_now();
@@ -492,8 +558,159 @@ impl Audio {
         vs.write_idx = write_idx;
     }
 
+    fn handle_app_pcm_sync(&mut self, bus: &mut EventBus) {
+        let Some(op) = runtime::audio_pcm::take_req() else {
+            return;
+        };
+        let rc = match op {
+            AudioPcmOp::Open {
+                sample_rate,
+                channels,
+                bits,
+            } => {
+                if !(8000..=48000).contains(&sample_rate)
+                    || (channels != 1 && channels != 2)
+                    || (bits != 8 && bits != 16)
+                {
+                    -1 // PIZZA_ERR_INVALID
+                } else {
+                    if !self.ready {
+                        self.init(bus);
+                    }
+                    if !self.ready {
+                        -7 // PIZZA_ERR_NOT_READY
+                    } else if unsafe { psram::slice_at(VIDEO_PCM_RING_OFFSET, APP_PCM_RING_CAP) }
+                        .is_none()
+                    {
+                        -5 // PIZZA_ERR_NO_MEM
+                    } else {
+                        self.stop_stream(true);
+                        self.app_pcm = Some(AppPcmStream {
+                            sample_rate,
+                            channels,
+                            bits,
+                            resampler: StreamResampler::new(
+                                sample_rate,
+                                u16::from(channels),
+                                u16::from(bits),
+                                i2s0::SAMPLE_RATE,
+                            ),
+                            read_pos: 0,
+                            write_pos: 0,
+                            used: 0,
+                            primed: false,
+                            write_idx: i2s0::begin_stream(),
+                        });
+                        0
+                    }
+                }
+            }
+            AudioPcmOp::Write { data_ptr, data_len } => {
+                if !self.ready {
+                    -7
+                } else if data_len == 0 {
+                    if self.app_pcm.is_some() { 0 } else { -7 }
+                } else if let Some(ap) = self.app_pcm.as_mut() {
+                    let Some(ring) =
+                        (unsafe { psram::slice_at(VIDEO_PCM_RING_OFFSET, APP_PCM_RING_CAP) })
+                    else {
+                        runtime::audio_pcm::set_result(-5);
+                        return;
+                    };
+                    let in_frame = usize::from(ap.channels) * usize::from(ap.bits / 8);
+                    let aligned_len = data_len - (data_len % in_frame);
+                    if aligned_len == 0 {
+                        0
+                    } else {
+                        let src = unsafe {
+                            core::slice::from_raw_parts(data_ptr as *const u8, aligned_len)
+                        };
+                        let accepted = if ap.sample_rate == i2s0::SAMPLE_RATE
+                            && ap.channels == 2
+                            && ap.bits == 16
+                        {
+                            ap.push_stereo_44k(ring, src)
+                        } else {
+                            // Estimar cuántos bytes de entrada caben en el espacio libre del ring 44.1 kHz
+                            let free_out_frames = ap.free_bytes() / 4;
+                            let max_in_frames = ((free_out_frames as u64)
+                                * u64::from(ap.sample_rate)
+                                / u64::from(i2s0::SAMPLE_RATE))
+                                as usize;
+                            let take_bytes = (max_in_frames * in_frame).min(aligned_len);
+                            if take_bytes > 0 {
+                                let mut resampler = ap.resampler;
+                                resampler.process_chunk(&src[..take_bytes], |out_chunk| {
+                                    let _ = ap.push_stereo_44k(ring, out_chunk);
+                                });
+                                ap.resampler = resampler;
+                            }
+                            take_bytes
+                        };
+                        self.pump_app_pcm();
+                        accepted as i32
+                    }
+                } else {
+                    -7
+                }
+            }
+            AudioPcmOp::Queued => match self.app_pcm.as_ref() {
+                Some(ap) if self.ready => ap.used as i32,
+                _ => -7,
+            },
+            AudioPcmOp::Close => {
+                if self.app_pcm.take().is_some() && self.ready {
+                    i2s0::clear_ring_now();
+                }
+                0
+            }
+        };
+        runtime::audio_pcm::set_result(rc);
+    }
+
+    fn pump_app_pcm(&mut self) {
+        if !self.ready {
+            return;
+        }
+        let Some(ap) = self.app_pcm.as_mut() else {
+            return;
+        };
+        let Some(ring) = (unsafe { psram::slice_at(VIDEO_PCM_RING_OFFSET, APP_PCM_RING_CAP) })
+        else {
+            return;
+        };
+
+        if !ap.primed {
+            if ap.used < APP_PCM_PRIME_BYTES {
+                return;
+            }
+            ap.primed = true;
+            ap.write_idx = i2s0::begin_stream();
+        }
+
+        let muted = self.muted;
+        let mut write_idx = ap.write_idx;
+        // Rellenar siempre los slots libres del anillo circular (silencio si hay underrun breve)
+        // para que AHB-GDMA jamás repita un slot antiguo del anillo.
+        while i2s0::try_write_slot(&mut write_idx, |buf| {
+            if ap.used > 0 {
+                ap.pop_stereo_44k(ring, buf);
+                if muted {
+                    buf.fill(0);
+                }
+            } else {
+                buf.fill(0);
+            }
+        }) {}
+        ap.write_idx = write_idx;
+    }
+
     fn pump_stream(&mut self) {
         if !self.ready {
+            return;
+        }
+        if self.app_pcm.is_some() {
+            self.pump_app_pcm();
             return;
         }
         if self.video_stream.is_some() {
@@ -632,11 +849,15 @@ impl Slice for Audio {
                 }
                 AudioCommand::VideoPause(paused) => self.video_pause(paused),
                 AudioCommand::VideoFlush => self.video_flush(),
+                AudioCommand::AppPcmSync => self.handle_app_pcm_sync(bus),
             },
             _ => {}
         }
         i2s0::set_eof_irq_enabled(
-            self.ready && (self.stream.is_some() || self.video_stream.is_some()),
+            self.ready
+                && (self.stream.is_some()
+                    || self.video_stream.is_some()
+                    || self.app_pcm.is_some()),
         );
     }
 }

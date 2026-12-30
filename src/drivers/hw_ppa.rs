@@ -760,3 +760,184 @@ pub fn try_blit_rect_rgb565(
     )
     .is_ok()
 }
+
+/// Escala y rota por hardware PPA SRM un buffer `RGB565` empaquetado (`src_w × src_h`)
+/// hacia un rectángulo físico destino `(dst_x, dst_y, target_phys_w, target_phys_h)`.
+///
+/// En ESP32-P4 PPA SRM, la rotación ocurre antes del escalado: `scale_x` escala el ancho
+/// post-rotación hacia `target_phys_w` y `scale_y` escala el alto post-rotación hacia
+/// `target_phys_h` en punto fijo 8.4 (unidades de `1/16`).
+///
+/// - Si `uniform_fit` es `true`, usa el menor factor uniforme `min(sx, sy)` y centra el
+///   resultado dentro de `(dst_x..dst_x+target_phys_w, dst_y..dst_y+target_phys_h)`.
+/// - Si `require_exact` es `true`, exige que el tamaño físico producido por PPA coincida
+///   exactamente con `(target_phys_w, target_phys_h)` (evitando bordes de 1 px sin cubrir).
+#[allow(clippy::too_many_arguments)]
+pub fn srm_blit_scaled_rect_rgb565(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u8],
+    dst_stride_px: usize,
+    dst_total_h: usize,
+    dst_x: usize,
+    dst_y: usize,
+    target_phys_w: usize,
+    target_phys_h: usize,
+    orientation: Orientation,
+    uniform_fit: bool,
+    require_exact: bool,
+    src_needs_wb: bool,
+    dst_needs_wb_before: bool,
+    dst_invalidate_after: bool,
+) -> Result<(usize, usize), HwPpaError> {
+    if src_w == 0
+        || src_h == 0
+        || target_phys_w == 0
+        || target_phys_h == 0
+        || src_w > DMA2D_MAX_14BIT
+        || src_h > DMA2D_MAX_14BIT
+        || dst_stride_px == 0
+        || dst_total_h == 0
+        || dst_stride_px > DMA2D_MAX_14BIT
+        || dst_total_h > DMA2D_MAX_14BIT
+        || dst_x.saturating_add(target_phys_w) > dst_stride_px
+        || dst_y.saturating_add(target_phys_h) > dst_total_h
+    {
+        return Err(HwPpaError::UnsupportedGeometry);
+    }
+    if (src.as_ptr() as usize & 3) != 0 || (dst.as_ptr() as usize & 3) != 0 {
+        return Err(HwPpaError::UnsupportedGeometry);
+    }
+    let src_bytes = src_w.saturating_mul(src_h).saturating_mul(2);
+    let dst_bytes = dst_stride_px.saturating_mul(dst_total_h).saturating_mul(2);
+    if src.len() < src_bytes || dst.len() < dst_bytes {
+        return Err(HwPpaError::UnsupportedGeometry);
+    }
+
+    let (rot_bits, swap_wh) = orient_to_ppa_rot(orientation);
+    let (rot_w, rot_h) = if swap_wh {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    };
+
+    let (sx16, sy16) = if uniform_fit {
+        let s = ((target_phys_w * 16) / rot_w).min((target_phys_h * 16) / rot_h);
+        (s, s)
+    } else {
+        ((target_phys_w * 16) / rot_w, (target_phys_h * 16) / rot_h)
+    };
+    if sx16 == 0 || sy16 == 0 || (sx16 >> 4) > 255 || (sy16 >> 4) > 255 {
+        return Err(HwPpaError::UnsupportedGeometry);
+    }
+
+    let sx_int = (sx16 >> 4) as u32;
+    let sx_frag = (sx16 & 0xF) as u32;
+    let sy_int = (sy16 >> 4) as u32;
+    let sy_frag = (sy16 & 0xF) as u32;
+
+    let out_w = (rot_w * sx_int as usize) + (rot_w * sx_frag as usize) / 16;
+    let out_h = (rot_h * sy_int as usize) + (rot_h * sy_frag as usize) / 16;
+    if out_w == 0 || out_h == 0 || out_w > target_phys_w || out_h > target_phys_h {
+        return Err(HwPpaError::UnsupportedGeometry);
+    }
+    if require_exact && (out_w != target_phys_w || out_h != target_phys_h) {
+        return Err(HwPpaError::UnsupportedGeometry);
+    }
+    if out_w.saturating_mul(out_h).saturating_mul(2) < PPA_MIN_BYTES {
+        return Err(HwPpaError::UnsupportedGeometry);
+    }
+
+    let out_x = dst_x + (target_phys_w - out_w) / 2;
+    let out_y = dst_y + (target_phys_h - out_h) / 2;
+
+    let _guard = PpaGuard::try_lock()?;
+    ensure_init();
+
+    let dst_row_bytes = dst_stride_px * 2;
+    let dst_sync_addr = dst.as_mut_ptr() as usize + out_y * dst_row_bytes;
+    let dst_sync_len = out_h * dst_row_bytes;
+
+    unsafe {
+        if src_needs_wb {
+            cache::writeback(src.as_ptr() as usize, src_bytes);
+        }
+        if dst_needs_wb_before {
+            cache::writeback(dst_sync_addr, dst_sync_len);
+        }
+
+        let res = run_srm_dma2d(
+            src.as_ptr() as u32,
+            src_w,
+            src_h,
+            0,
+            0,
+            src_w,
+            src_h,
+            true,
+            dst.as_mut_ptr() as u32,
+            dst_stride_px,
+            dst_total_h,
+            out_x,
+            out_y,
+            out_w,
+            sx_int,
+            sx_frag,
+            sy_int,
+            sy_frag,
+            rot_bits,
+            swap_wh,
+        );
+
+        if res.is_ok() && dst_invalidate_after {
+            cache::invalidate(dst_sync_addr, dst_sync_len);
+        }
+        res.map(|()| (out_w, out_h))
+    }
+}
+
+/// Hook registrado en `kernel::runtime::display` para acelerar `blit_rgb565_scaled` (`IFACE_DISPLAY` v3).
+#[allow(clippy::too_many_arguments)]
+pub fn try_blit_scaled_rgb565(
+    src: &[u16],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    dst_x: usize,
+    dst_y: usize,
+    dst_phys_w: usize,
+    dst_phys_h: usize,
+    orientation: Orientation,
+) -> bool {
+    if src_w == 0 || src_h == 0 || src.len() < src_w.saturating_mul(src_h) {
+        return false;
+    }
+    let src_bytes = unsafe {
+        core::slice::from_raw_parts(
+            src.as_ptr() as *const u8,
+            src_w.saturating_mul(src_h).saturating_mul(2),
+        )
+    };
+    srm_blit_scaled_rect_rgb565(
+        src_bytes,
+        src_w,
+        src_h,
+        dst,
+        dst_w,
+        dst_h,
+        dst_x,
+        dst_y,
+        dst_phys_w,
+        dst_phys_h,
+        orientation,
+        false,
+        true,
+        true,
+        true,
+        true,
+    )
+    .is_ok()
+}

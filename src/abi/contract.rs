@@ -131,7 +131,7 @@ const _: () = {
     assert!(offset_of!(PizzaApi, backlight_set) == 56);
 
     // --- Sub-interfaces versionadas ---
-    assert!(size_of::<PizzaDisplayApi>() == 56);
+    assert!(size_of::<PizzaDisplayApi>() == 64);
     assert!(align_of::<PizzaDisplayApi>() == 4);
     assert!(offset_of!(PizzaDisplayApi, acquire) == 8);
     assert!(offset_of!(PizzaDisplayApi, draw_text) == 36);
@@ -139,6 +139,8 @@ const _: () = {
     assert!(offset_of!(PizzaDisplayApi, draw_text_bg) == 44);
     assert!(offset_of!(PizzaDisplayApi, measure_text) == 48);
     assert!(offset_of!(PizzaDisplayApi, blit_rgb565) == 52);
+    assert!(offset_of!(PizzaDisplayApi, blit_rgb565_scaled) == 56);
+    assert!(offset_of!(PizzaDisplayApi, present_scaled_rgb565) == 60);
 
     assert!(size_of::<PizzaInputApi>() == 20);
     assert!(align_of::<PizzaInputApi>() == 4);
@@ -157,10 +159,14 @@ const _: () = {
     assert!(offset_of!(PizzaTelemetryApi, snapshot) == 8);
     assert!(offset_of!(PizzaTelemetryApi, rtc_set) == 12);
 
-    assert!(size_of::<PizzaAudioApi>() == 28);
+    assert!(size_of::<PizzaAudioApi>() == 44);
     assert!(align_of::<PizzaAudioApi>() == 4);
     assert!(offset_of!(PizzaAudioApi, init) == 8);
     assert!(offset_of!(PizzaAudioApi, stop) == 24);
+    assert!(offset_of!(PizzaAudioApi, pcm_open) == 28);
+    assert!(offset_of!(PizzaAudioApi, pcm_write) == 32);
+    assert!(offset_of!(PizzaAudioApi, pcm_queued) == 36);
+    assert!(offset_of!(PizzaAudioApi, pcm_close) == 40);
 
     assert!(size_of::<PizzaSmpApi>() == 20);
     assert!(align_of::<PizzaSmpApi>() == 4);
